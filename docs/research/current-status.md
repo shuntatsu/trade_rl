@@ -50,8 +50,11 @@ does not add a trainer or change legacy PPO defaults.
 The opt-in `PortfolioObservationTransform` and
 `PortfolioGymObservationWrapper` provide a versioned preprocessing path for the
 joint Gym Dict. Local feature statistics reuse the existing PPO normalizer;
-global feature statistics and per-symbol geometric mark-price references use
-only actor-fit rows `[start_index, agent_stop_index)`. The serialized payload
+global feature statistics use only actor-fit rows
+`[start_index, agent_stop_index)`. The account mark channel is anchored on the
+fit-start row's mark (`log(mark_t) - log(mark_start_index)`), so no observation
+uses a later price; legacy v1 transforms that centred it on the fit-window mean
+log mark are refused and their policies must be retrained. The serialized payload
 binds the source Dataset, symbol and feature ordering, objective/clock window,
 risk and execution context, and fitted statistics; loading requires a trusted
 out-of-band canonical payload digest, which detects metadata mutation but is

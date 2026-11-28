@@ -129,7 +129,7 @@ def test_session_gym_reward_and_clock_literal_oracle():
     assert transform.native_interval_seconds is None
     assert (
         transform.to_payload()["schema"]
-        == "shared_portfolio_session_observation_transform_v1"
+        == "shared_portfolio_session_observation_transform_v2"
     )
     raw, _ = env.reset(seed=42)
     assert transform.transform_observation(raw)["clock"] == pytest.approx(

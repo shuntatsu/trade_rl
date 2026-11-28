@@ -278,6 +278,7 @@ def create_portfolio_scenario_runtime_binding_v2(
         transform.start_index,
         transform.agent_stop_index,
     )
+    transform.validate_reference_marks(dataset)
 
     layout = _strict_object(training_context["policy_layout"], field="policy_layout")
     expected_observation_keys = _strict_string_tuple(

@@ -46,14 +46,18 @@ def _observe(field: str, value: str) -> str:
     return observed
 
 
-@pytest.mark.parametrize("field", ["repository node_id", "Issue node ID", "Issue updated_at"])
+@pytest.mark.parametrize(
+    "field", ["repository node_id", "Issue node ID", "Issue updated_at"]
+)
 @pytest.mark.parametrize("value", ["x\ud800", "x\udfff", "x\ud83d\ude00"])
 def test_rejects_non_scalar_response_text(field: str, value: str) -> None:
     with pytest.raises(ValueError, match=field):
         _observe(field, value)
 
 
-@pytest.mark.parametrize("field", ["repository node_id", "Issue node ID", "Issue updated_at"])
+@pytest.mark.parametrize(
+    "field", ["repository node_id", "Issue node ID", "Issue updated_at"]
+)
 @pytest.mark.parametrize("value", ["plain", "日本語\U0001f600"])
 def test_preserves_scalar_response_text(field: str, value: str) -> None:
     assert _observe(field, value) == value

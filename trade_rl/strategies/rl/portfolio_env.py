@@ -37,6 +37,10 @@ from trade_rl.simulation.orders.model import (
     PendingOrder,
 )
 from trade_rl.simulation.stateful.portfolio_session import SharedPortfolioSession
+from trade_rl.simulation.terminal_residual import (
+    TerminalResidualExitCost,
+    terminal_residual_exit_cost,
+)
 from trade_rl.strategies.portfolio import (
     PortfolioDecisionSnapshot,
     PortfolioPendingOrderSnapshot,
@@ -531,14 +535,17 @@ class SharedPortfolioGymEnv(gym.Env):
                 )
 
             book = session.book
-            reward = net_equity_increment(
-                equity_before,
-                book.portfolio_value,
-                initial_capital=self.initial_capital,
-            )
             terminated = session.finished
+            residual_exit_cost = 0.0
             if terminated:
-                terminal_state = self._terminal_state(session, book)
+                residual = terminal_residual_exit_cost(
+                    self.dataset,
+                    self.execution_cost,
+                    book,
+                    row_index=session.current_index,
+                )
+                residual_exit_cost = residual.total_exit_cost
+                terminal_state = self._terminal_state(session, book, residual)
                 settlement_complete = bool(terminal_state["settlement_complete"])
                 endpoint_valid = bool(terminal_state["objective_endpoint_valid"])
                 observation = self._terminal_observation()
@@ -548,6 +555,14 @@ class SharedPortfolioGymEnv(gym.Env):
                 settlement_complete = False
                 endpoint_valid = False
                 observation = self._encode_snapshot(self._snapshot())
+            # Inventory the reserved settlement could not flatten is never
+            # credited at a free mark: the terminal reward deducts its
+            # conservative modelled exit cost (or full write-off).
+            reward = net_equity_increment(
+                equity_before,
+                book.portfolio_value - residual_exit_cost,
+                initial_capital=self.initial_capital,
+            )
             equity_after = float(book.portfolio_value)
             decision_trace = {
                 "schema": "shared_portfolio_decision_trace_v1",
@@ -579,6 +594,7 @@ class SharedPortfolioGymEnv(gym.Env):
                     "terminal_state": terminal_state,
                     "settlement_complete": settlement_complete,
                     "objective_endpoint_valid": endpoint_valid,
+                    "terminal_residual_exit_cost": residual_exit_cost,
                 },
             )
         except BaseException:
@@ -703,7 +719,10 @@ class SharedPortfolioGymEnv(gym.Env):
         return observation
 
     def _terminal_state(
-        self, session: SharedPortfolioSession, book: BookState
+        self,
+        session: SharedPortfolioSession,
+        book: BookState,
+        residual: TerminalResidualExitCost,
     ) -> dict[str, object]:
         reason = book.termination_reason
         reason_text = (
@@ -721,6 +740,14 @@ class SharedPortfolioGymEnv(gym.Env):
             session.current_index == self.stop_index and flat and not orders
         )
         endpoint_valid = settlement_complete and not book.insolvent and reason is None
+        if book.insolvent or reason is not None:
+            status = "economic_termination"
+        elif settlement_complete:
+            status = "complete"
+        elif not flat:
+            status = "unsettled_residual"
+        else:
+            status = "unsettled_orders"
         return {
             "current_index": session.current_index,
             "cash": float(book.cash),
@@ -737,6 +764,11 @@ class SharedPortfolioGymEnv(gym.Env):
             "termination_reason": reason_text,
             "settlement_complete": settlement_complete,
             "objective_endpoint_valid": endpoint_valid,
+            "settlement_status": status,
+            "terminal_residual_exit_cost": residual.total_exit_cost,
+            "settled_portfolio_value": float(book.portfolio_value)
+            - residual.total_exit_cost,
+            "terminal_residual": residual.payload(),
         }
 
     @staticmethod

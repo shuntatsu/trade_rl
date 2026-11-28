@@ -288,6 +288,35 @@ This replay capability does not make the existing per-symbol PPO training
 environment a joint portfolio learner, and does not change the independent-account
 meaning of the currently frozen v1 Study.
 
+Gym learning rewards never credit an unsettled terminal residual at a free
+mark. When `SharedPortfolioGymEnv` (and `PPOTradingEnv` with
+`settle_terminal_position=True`) ends an episode with nonzero exact
+quantity left after the reserved settlement, `trade_rl.simulation.terminal_residual`
+values a hypothetical exit at the final processed row and the terminal
+reward deducts it. The exit cost is the residual's gross mark notional times
+the cost multiplier times (fee + venue taker fee + full spread +
+impact x sqrt(participation) + expected `|N(0, slippage_std)|` slippage with
+its tail multiplier), using the dataset row rates and the executor's
+capacity-volume basis. Participation is the larger of the mark/open notional
+over the quote pool, and the quantity over the native pool, and is not capped
+at the participation limit, so an oversized residual pays extrapolated impact.
+If no exit is possible at that row (inactive, untradable or side-restricted
+symbol, zero or unavailable capacity, a non-positive participation limit), the
+whole gross mark notional is written off. The terminal transition stays
+`terminated=True, truncated=False` (no bootstrap from the zero terminal
+observation), but it is not a successful settlement: `settlement_complete`
+and `objective_endpoint_valid` stay false, `terminal_state` reports
+`settlement_status` (`complete`, `unsettled_residual`, `unsettled_orders`,
+`economic_termination`), `terminal_residual_exit_cost`,
+`settled_portfolio_value` and the per-symbol `terminal_residual` payload
+(schema `terminal_residual_exit_cost_v1`), and the episode journal records
+them. The raw book, its `portfolio_value`, the decision trace equity and the
+evaluation ledgers are unchanged; this is a conservative modelled reward
+penalty, not a fill, a venue quote or a ledger adjustment. Fully settled
+episodes have zero residual cost and unchanged rewards. Rewards of previously
+trained checkpoints on unsettled episodes were overstated by the residual's
+exit cost; they are not rewritten and are not comparable with new runs.
+
 `run_shared_portfolio_replay` is the opt-in batch consumer over the
 simulation-owned `SharedPortfolioSession`. It invokes one
 `PortfolioPolicy.decide_portfolio` for each eligible native decision row. The
@@ -550,7 +579,7 @@ Directional PPOのfitとdevelopment評価は `DIRECTIONAL_BASE_EXECUTION_COST` �
 
 fit symbolが複数あるsequential trainingでは、requested `total_timesteps` をSB3の`n_steps=2048` rollout単位へ切り上げた実効budgetが、各fit symbolへ最低1回のfull agent episodeを割り当てられることをfit前に要求する。episode長は`policy_stop_index - start_index`であり、terminal settlement用の内部barはagent transition数へ数えない。これは全symbolのnon-zero coverageを保証する下限であり、各symbolのsample数を完全に等しくする契約ではない。single-symbol fitとinterleaved layoutにはこのsequential coverage gateを適用しない。
 
-Directional PPOはfinite-horizon endpointをdevelopment replayと揃えるため `settle_terminal_position=True` を明示する。agent decisionは `stop_index - order_latency_bars - 1` より前だけで行い、その後の予約区間では環境が `FLAT` proposalを同じ `PreTradeRisk` と `MarketExecutor` へ1 barずつ流す。forced settlementをagent actionとして偽装せず、settlement区間はagent transitionではなくepisode末尾のterminal economic costとして1つのterminal transitionへ畳み込む。このためsettlement内部へPPOのdiscount factorを別途適用せず、terminal rewardにはagent intervalのlog returnとsettlement各intervalの実現log wealth changeを加算する。capacity / turnover / venue admissionで完全flatにならない場合は残余を隠さない。normalizerはagentが実際に観測するdecision rowsだけでfit/validateする。これはper-symbol training endpointの補正であり、developmentのshared-cash cross-symbol accountingまで同一になったとは主張しない。generic PPOの既定は `settle_terminal_position=False` のままである。
+Directional PPOはfinite-horizon endpointをdevelopment replayと揃えるため `settle_terminal_position=True` を明示する。agent decisionは `stop_index - order_latency_bars - 1` より前だけで行い、その後の予約区間では環境が `FLAT` proposalを同じ `PreTradeRisk` と `MarketExecutor` へ1 barずつ流す。forced settlementをagent actionとして偽装せず、settlement区間はagent transitionではなくepisode末尾のterminal economic costとして1つのterminal transitionへ畳み込む。このためsettlement内部へPPOのdiscount factorを別途適用せず、terminal rewardにはagent intervalのlog returnとsettlement各intervalの実現log wealth changeを加算する。capacity / turnover / venue admissionで完全flatにならない場合は残余を隠さない。その残余をfree markで報酬に計上せず、terminal rewardから `terminal_residual_exit_cost`（下記Gym学習報酬の残余exit cost）の `log1p(-exit_cost / equity)` を差し引く（wipe-outは執行器と同じ有限下限 `log1p(-1 + 1e-12)`）。infoは `terminal_settlement_complete`、`terminal_settlement_status`（`complete` / `unsettled_residual` / `unsettled_orders` / `economic_termination`）、`terminal_residual_exit_cost_amount`、`terminal_residual_log_return`、`terminal_residual` を返す。`terminal_settlement_log_return` は実行済みsettlement区間だけを表す。A2Cは同じ `PPOTradingEnv` を使うため同じ扱いになる。`settle_terminal_position=False` のgeneric PPOはsettlementを行わずepisode末尾の保有をmarkで評価する既定のままであり、この補正の対象外である。normalizerはagentが実際に観測するdecision rowsだけでfit/validateする。これはper-symbol training endpointの補正であり、developmentのshared-cash cross-symbol accountingまで同一になったとは主張しない。generic PPOの既定は `settle_terminal_position=False` のままである。
 
 Age-aware Observation v3の保有期間比較は、generic PPO既定値をそのまま使わない。candidate-run、resolved-run、candidate-suite、candidate-result各境界は、v3なら `settle_terminal_position=True` と明示的な `PreTradeRiskConfig` を要求し、`drawdown_stop` が20%を超える設定を拒否する。学習と全symbol replayは同じrisk configを受け取る。これは注文前のstopであり、gapや執行損で実現drawdownが20%を超えない保証ではない。
 

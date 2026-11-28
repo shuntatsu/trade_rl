@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import math
 from collections.abc import Callable
+from fractions import Fraction
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
@@ -18,6 +19,7 @@ from trade_rl.risk.pretrade import should_rebind_strategy_proposal
 from trade_rl.simulation import BookState, ExecutionCostConfig, MarketExecutor
 from trade_rl.simulation.accounting import target_quantity_from_weight
 from trade_rl.simulation.native_transition import execute_native_target_transition
+from trade_rl.simulation.terminal_residual import terminal_residual_exit_cost
 from trade_rl.strategies.dataset_scope import (
     validated_symbol_indices,
     validated_training_scope,
@@ -152,6 +154,19 @@ def _weight_for_desired_quantity(
         * multipliers[symbol_index]
         / book.portfolio_value
     )
+
+
+def _residual_log_return(portfolio_value: float, exit_cost: float) -> float:
+    """Log wealth change of deducting a terminal residual exit cost.
+
+    Uses the executor's finite lower bound for a wipe-out, so an unexitable
+    residual worth at least the whole account is a maximal but finite loss.
+    """
+    if exit_cost == 0.0:
+        return 0.0
+    if portfolio_value <= 0.0:
+        return math.log1p(-1.0 + 1e-12)
+    return math.log1p(max(-exit_cost / portfolio_value, -1.0 + 1e-12))
 
 
 def _agent_stop_index(
@@ -506,7 +521,39 @@ class PPOTradingEnv(gym.Env):
             settlement_requested_turnover += execution.requested_turnover
             settlement_filled_turnover += execution.filled_turnover
 
-        return settlement_log_return, {
+        # Inventory the reserved settlement could not flatten is never credited
+        # at a free mark: deduct its conservative modelled exit cost (or full
+        # write-off) from the terminal log wealth change.
+        residual = terminal_residual_exit_cost(
+            self.dataset,
+            self.executor.cost,
+            self.book,
+            row_index=self.index,
+        )
+        residual_log_return = _residual_log_return(
+            self.book.portfolio_value, residual.total_exit_cost
+        )
+        flat = all(Fraction(value) == 0 for value in self.book.exact_quantities)
+        open_orders = bool(self.executor.compatibility_order_book.active_orders)
+        settlement_complete = (
+            self.index == self.stop_index
+            and flat
+            and not open_orders
+            and self.book.termination_reason is None
+            and not self.book.insolvent
+        )
+        if settlement_complete:
+            settlement_status = "complete"
+        elif self.book.insolvent or self.book.termination_reason is not None:
+            settlement_status = "economic_termination"
+        elif not flat:
+            settlement_status = "unsettled_residual"
+        else:
+            settlement_status = "unsettled_orders"
+
+        # The executed settlement intervals stay reported separately; the
+        # returned terminal reward also carries the residual exit cost.
+        return settlement_log_return + residual_log_return, {
             "terminal_settlement_intervals": settlement_intervals,
             "terminal_settlement_start_weight": settlement_start_weight,
             "terminal_settlement_log_return": settlement_log_return,
@@ -521,6 +568,11 @@ class PPOTradingEnv(gym.Env):
             "terminal_settlement_risk_reasons": tuple(settlement_risk_reasons),
             "terminal_settlement_final_weight": float(self.book.weights[symbol_index]),
             "terminal_settlement_termination_reason": self.book.termination_reason,
+            "terminal_settlement_complete": settlement_complete,
+            "terminal_settlement_status": settlement_status,
+            "terminal_residual_exit_cost_amount": residual.total_exit_cost,
+            "terminal_residual_log_return": residual_log_return,
+            "terminal_residual": residual.payload(),
         }
 
     def step(

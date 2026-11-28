@@ -424,6 +424,8 @@ def test_short_gap_preserves_native_insolvency_floor_and_invalid_endpoint() -> N
     assert terminal_state["termination_reason"] == "insolvency"
     assert terminal_state["settlement_complete"] is False
     assert terminal_state["objective_endpoint_valid"] is False
+    assert terminal_state["settlement_status"] == "economic_termination"
+    assert terminal_state["terminal_residual_exit_cost"] == 0.0
     assert gap_reward == pytest.approx(-995.0 / 1_000.0)
     assert entry_reward + gap_reward == pytest.approx(-1.0)
 
@@ -539,6 +541,8 @@ def test_risk_stop_overrides_hold_and_capacity_failure_is_not_settled_success() 
     assert isinstance(terminal_state, dict)
     assert terminal_state["exact_quantities"] != ("0",)
     assert terminal_state["active_orders"]
+    assert terminal_state["settlement_status"] == "unsettled_residual"
+    assert terminal_state["terminal_residual_exit_cost"] > 0.0
 
 
 def test_settled_endpoint_does_not_hide_drawdown_beyond_configured_stop() -> None:

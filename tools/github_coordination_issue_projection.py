@@ -56,6 +56,12 @@ def _positive_id(value: object, label: str) -> int:
     return value
 
 
+def _utf8_text(value: object) -> bool:
+    return type(value) is str and not any(
+        0xD800 <= ord(character) <= 0xDFFF for character in value
+    )
+
+
 def _issue_state(
     api: IssueReadApi, projection: EnrollmentProjection
 ) -> tuple[int, int, str, str, str, int, str]:
@@ -81,7 +87,11 @@ def _issue_state(
     if count > _MAX_ISSUE_COMMENTS:
         raise ValueError("Issue comments exceed bounded enumeration")
     updated_at = issue.get("updated_at")
-    if type(updated_at) is not str or not updated_at.strip():
+    if (
+        type(updated_at) is not str
+        or not updated_at.strip()
+        or not _utf8_text(updated_at)
+    ):
         raise ValueError("Issue updated_at is missing")
     return (
         issue["id"],
@@ -123,6 +133,8 @@ def _comment_rows(
                 type(body) is not str
                 or type(updated_at) is not str
                 or not updated_at.strip()
+                or not _utf8_text(body)
+                or not _utf8_text(updated_at)
             ):
                 raise ValueError("Issue comment body or updated_at is malformed")
             rows.append((comment_id, author_id, body, updated_at))

@@ -240,7 +240,7 @@
       "id": "market-executor",
       "symbol": "trade_rl.simulation.execution.MarketExecutor",
       "kind": "class",
-      "source_sha256": "85bf152d9d0ab8610f12822014836d55a958dbde6a5a0699f4847530aafb4aad",
+      "source_sha256": "7e10ade7ccc131576f7c82e41d89c3c4f547836e98a656fca7fed021c57b661a",
       "label_ja": "約定・会計の所有者",
       "description_ja": "注文、fill、各種コスト、資金調達、borrow、margin、BookState更新を共通の経済モデルで処理します。約定に紐づく非ゼロの料率・費用が浮動小数点の境界でゼロになる場合は帳簿更新前に拒否し、真のゼロ費用や正の極小費用は区別します。 任意のfill_cash_observerは旧ledgerとは別に、実約定直前・直後のcash・exact quantity・費用を通知し、非注文cash flowは含みません。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],

@@ -107,9 +107,14 @@ def test_intrabar_margin_breach_cannot_be_rescued_by_later_funding() -> None:
         stressed, start_index=5, stop_index=9, initial_capital=4000
     )
     assert result["execution_valid"] is False and result["qualified"] is False
-    assert "intrabar_margin_breach" in result["invalid_reasons"]
-    assert result["collateral"][1]["intrabar_before_funding"] < 0
-    assert result["collateral"][1]["close_after_funding"] > 0
+    # The canonical executor now checks maintenance at the adverse intrabar
+    # high itself: equity there is nonpositive, so it terminates and
+    # force-closes before the large close funding credit can be booked. The
+    # research guard keeps the unresolved pre-forced-flat inventory.
+    assert result["invalid_reasons"] == ["canonical_termination:insolvency"]
+    assert result["stop_reason"] == "canonical_termination"
+    assert result["quantities"][-1] == [10.0, -10.0]
+    assert [row["processing_index"] for row in result["collateral"]] == [6]
 
 
 def test_initial_entry_delay_leaves_terminal_exit_timing_unchanged() -> None:

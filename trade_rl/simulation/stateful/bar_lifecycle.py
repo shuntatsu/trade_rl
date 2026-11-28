@@ -136,14 +136,17 @@ class StatefulBarLifecycle:
         open_prices = dataset.open[processing_index]
         runtime.book.revalue(open_prices)
         runtime.book.refresh_drawdown()
-        if gap_year_fraction > 0.0:
-            executor._update_margin(runtime.book)
-            if runtime.book.insolvent:
-                runtime.cancel_active_orders(
-                    processing_index=processing_index,
-                    reason="economic_termination",
-                )
-                executor._flatten_after_termination(runtime.book, open_prices)
+        # Maintenance is checked at every open before any fill: a gap through
+        # the requirement force-closes (costed) at the open, not later.
+        was_terminated = runtime.book.insolvent
+        runtime.record_liquidation_cost(
+            executor._update_margin(runtime.book, market_index=processing_index)
+        )
+        if runtime.book.insolvent and (not was_terminated or gap_year_fraction > 0.0):
+            runtime.cancel_active_orders(
+                processing_index=processing_index,
+                reason="economic_termination",
+            )
 
         tick, lot, minimum = executor._effective_rule_array_views(
             index=processing_index
@@ -216,6 +219,8 @@ class StatefulBarLifecycle:
                 setattr(book, field.name, getattr(staged_book, field.name))
         book.returns_history.extend(staged_book.returns_history)
         runtime.order_book = staged.order_book
+        runtime.liquidation_cost = staged.liquidation_cost
+        runtime.cost_by_symbol = staged.cost_by_symbol
         runtime.total_dividend = staged.total_dividend
         runtime.total_cash_interest = staged.total_cash_interest
         runtime.total_borrow = staged.total_borrow
@@ -237,7 +242,25 @@ class StatefulBarLifecycle:
                 processing_index=processing_index,
                 reason="economic_termination",
             )
-            executor._flatten_after_termination(runtime.book, context.open_prices)
+            runtime.record_liquidation_cost(
+                executor._flatten_after_termination(
+                    runtime.book,
+                    context.open_prices,
+                    market_index=processing_index,
+                )
+            )
+        # The post-fill book must also survive the bar's adverse extremes. This
+        # is a no-op for an already terminated (flattened) book.
+        runtime.record_liquidation_cost(
+            executor._check_intrabar_margin(runtime.book, market_index=processing_index)
+        )
+        if runtime.book.insolvent:
+            runtime.cancel_active_orders(
+                processing_index=processing_index,
+                reason="economic_termination",
+            )
+        if self._finish_retained_termination(runtime, context):
+            return
 
         # Validate the processing marks before any dividend, interest, or borrow
         # writes. A late malformed mark must not leave partial carry in a
@@ -304,16 +327,30 @@ class StatefulBarLifecycle:
             funding_amount=funding_amount,
             observed_equity_before_funding=equity_before_funding,
         )
-        executor._update_margin(runtime.book)
+        liquidation_before_close = runtime.liquidation_cost
+        runtime.record_liquidation_cost(
+            executor._update_margin(runtime.book, market_index=processing_index)
+        )
         if runtime.book.insolvent:
             runtime.cancel_active_orders(
                 processing_index=processing_index,
                 reason="economic_termination",
             )
-            executor._flatten_after_termination(
-                runtime.book,
-                dataset.resolved_array("mark_price")[processing_index],
+            runtime.record_liquidation_cost(
+                executor._flatten_after_termination(
+                    runtime.book,
+                    dataset.resolved_array("mark_price")[processing_index],
+                    market_index=processing_index,
+                )
             )
+        if runtime.liquidation_cost != liquidation_before_close:
+            # A close-mark forced close is charged after the mark-to-market
+            # return was appended; restate this bar's return to include it.
+            retain_debt = executor.insolvency_valuation == "retain_debt"
+            net_return = runtime.book.portfolio_value / context.period_start_value - 1.0
+            if not retain_debt:
+                net_return = max(net_return, -1.0 + 1e-12)
+            runtime.book.returns_history[-1] = float(net_return)
 
     def _finish_retained_termination(
         self,
@@ -327,7 +364,13 @@ class StatefulBarLifecycle:
             processing_index=context.processing_index,
             reason="economic_termination",
         )
-        executor._flatten_after_termination(runtime.book, runtime.book.mark_prices)
+        runtime.record_liquidation_cost(
+            executor._flatten_after_termination(
+                runtime.book,
+                runtime.book.mark_prices,
+                market_index=context.processing_index,
+            )
+        )
         runtime.book.mark_to_market(
             mark_prices=runtime.book.mark_prices,
             funding_amount=0.0,

@@ -406,7 +406,9 @@ def test_actual_early_margin_termination_is_a_completed_prefix():
     )
     assert result.ledger_evidence is not None
     ledger = result.ledger_evidence.intervals
-    assert ledger.termination_reason == "margin_call"
+    # The short gap drives equity below zero: the first termination reason is
+    # insolvency, no longer relabelled by the later maintenance check.
+    assert ledger.termination_reason == "insolvency"
     assert len(ledger.intervals) == 2
     assert ledger.intervals[-1].next_index == 2
     assert result.ledger_evidence.exposure_evidence is not None

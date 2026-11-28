@@ -235,7 +235,9 @@ def test_v7_stored_price_funding_can_trigger_retained_debt_insolvency() -> None:
     assert result.interval_funding == pytest.approx(expected_funding)
     assert result.book.funding_pnl == pytest.approx(expected_funding)
     assert result.book.insolvent is True
-    assert result.book.termination_reason is EconomicTerminationReason.MARGIN_CALL
+    # Funding drives equity to -300: the first termination is an insolvency and
+    # the later maintenance check no longer relabels it as a margin call.
+    assert result.book.termination_reason is EconomicTerminationReason.INSOLVENCY
     assert result.bars_advanced == 1
     assert result.next_index == 1
     assert result.book.cash == pytest.approx(-300.0)

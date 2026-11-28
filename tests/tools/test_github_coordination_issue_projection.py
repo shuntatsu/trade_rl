@@ -500,3 +500,38 @@ def test_projection_constructor_rejects_foreign_identity_text(field, error):
     with pytest.raises(ValueError, match=error):
         replace(PROJECTION, **{field: ForeignText(getattr(PROJECTION, field))})
     assert calls == []
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "text\udfff", "\ud83d\ude00"])
+def test_issue_projection_timestamp_requires_unicode_scalars(bad: str) -> None:
+    api = FakeApi()
+    api.issue["updated_at"] = bad
+    with pytest.raises(ValueError, match="Issue updated_at"):
+        _read(api)
+    assert api.issue_reads == 1
+    assert api.comment_reads == 0
+
+
+@pytest.mark.parametrize("field", ["body", "updated_at"])
+@pytest.mark.parametrize("bad", ["\ud800", "text\udfff", "\ud83d\ude00"])
+def test_issue_projection_comment_requires_unicode_scalars(field: str, bad: str) -> None:
+    api = FakeApi()
+    api.comments[1][field] = bad
+    with pytest.raises(ValueError, match="Issue comment body or updated_at"):
+        _read(api)
+    assert api.issue_reads == 1
+    assert api.comment_reads == 1
+
+
+@pytest.mark.parametrize("body", ["", "日本語", "𠮷😀", "line\nnext", "  "])
+def test_issue_projection_preserves_valid_comment_text(body: str) -> None:
+    api = FakeApi()
+    api.comments[1]["body"] = body
+    result = _read(api)
+    assert result.comment_id == 15
+    assert result.issue_readback_verified is True
+    assert result.authoritative_registry_established is False
+    assert result.task_registry_complete is False
+    assert result.cleanup_authorized is False
+    assert api.issue_reads == 3 and api.comment_reads == 2
+    assert all(method == "GET" for method, _, _ in api.requests)

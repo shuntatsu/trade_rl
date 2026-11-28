@@ -514,7 +514,9 @@ def test_issue_projection_timestamp_requires_unicode_scalars(bad: str) -> None:
 
 @pytest.mark.parametrize("field", ["body", "updated_at"])
 @pytest.mark.parametrize("bad", ["\ud800", "text\udfff", "\ud83d\ude00"])
-def test_issue_projection_comment_requires_unicode_scalars(field: str, bad: str) -> None:
+def test_issue_projection_comment_requires_unicode_scalars(
+    field: str, bad: str
+) -> None:
     api = FakeApi()
     api.comments[1][field] = bad
     with pytest.raises(ValueError, match="Issue comment body or updated_at"):

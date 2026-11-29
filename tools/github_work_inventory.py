@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import re
-from typing import Any
+from typing import Any, TypeGuard
 
 from tools.agent_repo.coordination.github_state import parse_status_comment
 from tools.branch_hygiene import BranchInfo, GitHubApi
@@ -40,7 +40,7 @@ def _number(value: Any, name: str) -> int:
     return value
 
 
-def _scalar_text(value: Any) -> bool:
+def _scalar_text(value: Any) -> TypeGuard[str]:
     return type(value) is str and not any(
         0xD800 <= ord(character) <= 0xDFFF for character in value
     )
@@ -328,17 +328,20 @@ def build_inventory(
         issue = _mapping(item, "open Issue")
         if "pull_request" in issue:
             continue
-        identity = _issue_identity(issue, repository)
-        issue_number = identity[0]
+        issue_identity = _issue_identity(issue, repository)
+        issue_number = issue_identity[0]
         if issue_number in issue_identities:
             raise RuntimeError(f"duplicate open Issue number: {issue_number}")
-        if identity[1] in seen_issue_ids or identity[2] in seen_issue_node_ids:
+        if (
+            issue_identity[1] in seen_issue_ids
+            or issue_identity[2] in seen_issue_node_ids
+        ):
             raise RuntimeError("open Issue identity is duplicated across numbers")
-        seen_issue_ids.add(identity[1])
-        seen_issue_node_ids.add(identity[2])
-        issue_identities[issue_number] = identity
+        seen_issue_ids.add(issue_identity[1])
+        seen_issue_node_ids.add(issue_identity[2])
+        issue_identities[issue_number] = issue_identity
         open_issues += 1
-        comments = _comment_snapshot(api, issue_number, identity[4])
+        comments = _comment_snapshot(api, issue_number, issue_identity[4])
         for comment_id, _author, _body, _timestamp in comments:
             if comment_id in seen_comment_ids:
                 raise RuntimeError("duplicate Issue comment ID across open Issues")

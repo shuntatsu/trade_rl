@@ -10,6 +10,12 @@ import pytest
 from trade_rl.data.market import MarketDataset
 from trade_rl.simulation.accounting import BookState
 from trade_rl.simulation.execution import ExecutionCostConfig, MarketExecutor
+from trade_rl.simulation.orders.model import (
+    OrderBookState,
+    OrderIntent,
+    OrderType,
+    TimeInForce,
+)
 from trade_rl.simulation.terminal_residual import terminal_residual_exit_cost
 
 
@@ -68,7 +74,7 @@ def test_mismatched_account_is_rejected(
 ) -> None:
     book = _book(quantities, multipliers)
     before = book.clone()
-    with pytest.raises(ValueError, match="market symbols|contract_multipliers"):
+    with pytest.raises(ValueError, match="market symbols|contract[_ ]multipliers"):
         terminal_residual_exit_cost(_executor(), book, row_index=3)
     assert book.exact_quantities == before.exact_quantities
     assert book.cash == before.cash
@@ -81,3 +87,82 @@ def test_matched_account_uses_both_contract_multipliers() -> None:
     assert [symbol.notional for symbol in report.symbols] == [200.0, 300.0]
     assert report.total_exit_cost == pytest.approx(5.0)
     assert book.portfolio_value == 1000.0
+
+
+def _close_first_intent(executor: MarketExecutor) -> OrderIntent:
+    return OrderIntent.create(
+        dataset_id=executor.dataset.dataset_id,
+        target_identity="close-first",
+        execution_policy_digest=executor.execution_policy_digest,
+        symbol_index=0,
+        requested_quantity=-1.0,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.GTC,
+        limit_price=None,
+        stop_price=None,
+        submit_index=0,
+        eligible_index=1,
+        expiry_index=None,
+        submission_reference_price=100.0,
+        decision_equity=1000.0,
+    )
+
+
+@pytest.mark.parametrize("multipliers", [(1.0, 3.0), (2.0, 1.0)])
+def test_direct_orders_reject_incompatible_book(
+    multipliers: tuple[float, float],
+) -> None:
+    executor = _executor()
+    book = _book((1.0, -1.0), multipliers)
+    with pytest.raises(ValueError, match="contract multipliers"):
+        executor.execute_orders(
+            book,
+            OrderBookState.empty(),
+            (_close_first_intent(executor),),
+            start_index=0,
+            bars=1,
+        )
+    assert book.portfolio_value == 1000.0
+    assert tuple(book.quantities) == (1.0, -1.0)
+
+
+@pytest.mark.parametrize("multipliers", [(1.0, 3.0), (2.0, 1.0)])
+def test_direct_liquidation_rejects_incompatible_book(
+    multipliers: tuple[float, float],
+) -> None:
+    executor = _executor()
+    book = _book((1.0, -1.0), multipliers)
+    with pytest.raises(ValueError, match="contract multipliers"):
+        executor.liquidate_at_close(book, index=1)
+    assert book.portfolio_value == 1000.0
+    assert tuple(book.quantities) == (1.0, -1.0)
+
+
+def test_direct_orders_preserve_matched_signed_cost() -> None:
+    executor = _executor()
+    book = _book((1.0, -1.0), (2.0, 3.0))
+    result = executor.execute_orders(
+        book,
+        OrderBookState.empty(),
+        (_close_first_intent(executor),),
+        start_index=0,
+        bars=1,
+    )
+    # Independently: close a 1-unit long at 100 with multiplier 2 and 1% fee.
+    assert result.filled_notional == pytest.approx(200.0)
+    assert result.interval_cost == pytest.approx(2.0)
+    assert result.book.portfolio_value == pytest.approx(998.0)
+    assert tuple(result.book.quantities) == (0.0, -1.0)
+    assert book.portfolio_value == 1000.0
+    assert tuple(book.quantities) == (1.0, -1.0)
+
+
+def test_direct_liquidation_preserves_matched_signed_cost() -> None:
+    book = _book((1.0, -1.0), (2.0, 3.0))
+    result = _executor().liquidate_at_close(book, index=1)
+    # Independently: (200 long + 300 short gross notional) * 1% = 5.
+    assert result.interval_cost == pytest.approx(5.0)
+    assert result.book.portfolio_value == pytest.approx(995.0)
+    assert tuple(result.book.quantities) == (0.0, 0.0)
+    assert book.portfolio_value == 1000.0
+    assert tuple(book.quantities) == (1.0, -1.0)

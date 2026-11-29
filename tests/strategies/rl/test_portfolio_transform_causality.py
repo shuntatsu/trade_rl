@@ -385,3 +385,17 @@ def test_current_transform_schemas_are_versioned_for_the_causal_anchor() -> None
     )
     with pytest.raises(ValueError, match="reference log mark"):
         PortfolioObservationRuntimeBinding.create(forged, env.bound, runtime_env)
+
+
+@pytest.mark.parametrize("schema", [[], {}, ["legacy"], {"name": "legacy"}])
+def test_malformed_json_transform_schema_fails_closed(schema: object) -> None:
+    env = _training_env(
+        _build(_market(np.random.default_rng(6)), _dataset_id("malformed-schema"))
+    )
+    payload = fit_portfolio_observation_transform(env).to_payload()
+    payload["schema"] = schema
+
+    with pytest.raises(ValueError, match="schema"):
+        PortfolioObservationTransform.from_payload(
+            payload, expected_digest=content_digest(payload)
+        )

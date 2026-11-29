@@ -17,6 +17,7 @@ from tools.github_coordination_registry_snapshot import (
     _valid_node_id,
     validate_coordination_ref,
 )
+from tools.github_workflow_artifacts import validate_artifact_metadata
 from tools.github_workflow_attempts import (
     validate_attempt_job_states,
     validate_workflow_state,
@@ -202,6 +203,7 @@ def inspect_expired_lease_evidence(
         raise ValueError("open_pr_count differs from current open PR roster")
 
     pairs: dict[int, Mapping[str, Any]] = {}
+    observed_job_ids: set[int] = set()
     for raw in _rows(attempts, "attempt observations"):
         item = _object(raw, "attempt observation")
         run = _id(item.get("run_id"), "workflow run id")
@@ -234,6 +236,9 @@ def inspect_expired_lease_evidence(
         job_ids = [_id(job.get("id"), "job id") for job in job_records]
         if len(job_ids) != len(set(job_ids)):
             raise ValueError("run attempt job ids are duplicated")
+        if observed_job_ids.intersection(job_ids):
+            raise ValueError("duplicate workflow job id across runs")
+        observed_job_ids.update(job_ids)
         validate_attempt_job_states(run_status, run_conclusion, job_records)
         pairs[run] = item
     if (
@@ -244,6 +249,7 @@ def inspect_expired_lease_evidence(
 
     artifact_runs: dict[int, Mapping[str, Any]] = {}
     artifact_ids: set[int] = set()
+    artifact_node_ids: set[str] = set()
     artifact_repository_id: int | None = None
     for raw in _rows(artifacts, "artifact observations"):
         item = _object(raw, "artifact observation")
@@ -293,10 +299,15 @@ def inspect_expired_lease_evidence(
         ):
             raise ValueError("artifact count differs from supplied roster")
         for art in entries:
-            aid = _id(_object(art, "artifact").get("id"), "artifact id")
+            metadata = validate_artifact_metadata(art)
+            aid = metadata["id"]
+            node_id = metadata["node_id"]
             if aid in artifact_ids:
                 raise ValueError("duplicate artifact id across runs")
+            if node_id in artifact_node_ids:
+                raise ValueError("duplicate artifact node_id across runs")
             artifact_ids.add(aid)
+            artifact_node_ids.add(node_id)
         artifact_runs[run] = item
     if set(artifact_runs) != set(pairs):
         raise ValueError("attempt run has no matched artifact observation")

@@ -948,3 +948,55 @@ def test_foreign_workflow_branch_class_hook_never_runs() -> None:
     with pytest.raises(ValueError, match="unfinished workflow branches"):
         _inspect(e)
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bad//ref",
+        "bad/.hidden",
+        "bad/ref.lock",
+        "bad/../ref",
+        "bad/space ref",
+        "bad/ref.",
+        "bad/\ud800",
+        "bad/\udfff",
+        "bad/\nref",
+        "bad/@{ref",
+    ],
+)
+def test_reconciliation_refuses_malformed_inventory_branch(name: str) -> None:
+    e = _evidence()
+    e["inventory"]["branches"].append(  # type: ignore[index]
+        {"name": name, "sha": "f" * 40, "reason": "unclassified"}
+    )
+    with pytest.raises(ValueError, match="branch roster"):
+        _inspect(e)
+
+
+@pytest.mark.parametrize(
+    "name", ["feature/日本語😀", "feature/group./ref", "feature/group.LOCK/ref"]
+)
+def test_reconciliation_preserves_valid_inventory_branch(name: str) -> None:
+    e = _evidence()
+    e["inventory"]["branches"].append(  # type: ignore[index]
+        {"name": name, "sha": "f" * 40, "reason": "unclassified"}
+    )
+    result = _inspect(e)
+    assert result["decision"] == "HOLD"
+    assert result["supplied_evidence_consistent"] is True
+    assert result["lease_reassignment_authorized"] is False
+    assert result["cleanup_authorized"] is False
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reconciliation_refuses_conflicting_inventory_ref_names(reverse: bool) -> None:
+    e = _evidence()
+    names = ["feature/group", "feature/group/child"]
+    if reverse:
+        names.reverse()
+    e["inventory"]["branches"].extend(  # type: ignore[index]
+        {"name": name, "sha": "f" * 40, "reason": "unclassified"} for name in names
+    )
+    with pytest.raises(ValueError, match="branch roster"):
+        _inspect(e)

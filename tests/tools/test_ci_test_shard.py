@@ -359,7 +359,7 @@ def test_measured_module_fixture_runs_once_in_real_shards(tmp_path: Path) -> Non
 # Candidate eight-way placements are derived from the recorded slow-test
 # durations; each expensive module's fixture remains in one pytest process.
 _EIGHT_AFFINITY_CASES = (
-    ("tests/tools/tier_d_nonrl/test_task18_native_recovery.py", 2),
+    ("tests/tools/tier_d_nonrl/test_task18_native_recovery.py", 3),
     ("tests/tools/tier_d_nonrl/test_task18_native_artifact.py", 1),
 )
 

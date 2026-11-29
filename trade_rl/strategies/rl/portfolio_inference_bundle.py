@@ -40,6 +40,7 @@ from trade_rl.strategies.portfolio_policy_codec import (
 )
 from trade_rl.strategies.rl.portfolio_env import SharedPortfolioGymEnv
 from trade_rl.strategies.rl.portfolio_transform import (
+    PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA,
     PortfolioObservationRuntimeBinding,
     PortfolioObservationTransform,
     _datetime_ns,
@@ -931,7 +932,7 @@ def _validated_training_context(
         gym.spaces.MultiDiscrete(np.full(len(symbols), 4, dtype=np.int64))
     )
     expected_layout = {
-        "observation_schema": "shared_portfolio_dict_transform_v1",
+        "observation_schema": PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA,
         "observation_keys": list(transform.observation_keys),
         "observation_space": _space_descriptor(transform.observation_space),
         "symbols": symbols,

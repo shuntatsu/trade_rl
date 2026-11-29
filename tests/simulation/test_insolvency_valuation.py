@@ -59,10 +59,11 @@ def short_entry(executor):
 
 
 @pytest.mark.parametrize(
-    "mode, expected", [("floor_zero", 0.0), ("retain_debt", -501.0)]
+    "mode, expected, total_cost",
+    [("floor_zero", 0.0, 1.0), ("retain_debt", -505.0, 5.0)],
 )
 def test_actual_canonical_short_gap_preserves_declared_terminal_valuation(
-    mode, expected
+    mode, expected, total_cost
 ):
     executor = MarketExecutor(market(), cost(), insolvency_valuation=mode)
     entry = short_entry(executor)
@@ -72,11 +73,14 @@ def test_actual_canonical_short_gap_preserves_declared_terminal_valuation(
     crashed = executor.execute_orders(
         entry.book, entry.order_book, (), start_index=1, bars=1
     )
-    # Cash 1499 less the short liability 5*400 gives debt -501. No second fee.
+    # Cash 1499 less the short liability 5*400 gives -501 at the gap open. The
+    # forced close is a costed taker market close: 0.002 * 2000 = 4 more debt.
+    # floor_zero cannot charge a cost against nonpositive equity.
     assert crashed.book.cash == expected
     assert crashed.book.portfolio_value == expected
     assert crashed.book.exact_quantities == (Fraction(0),)
-    assert crashed.book.total_cost == 1.0
+    assert crashed.book.total_cost == total_cost
+    assert crashed.interval_cost == total_cost - 1.0
     assert crashed.book.fill_count == 1
     assert crashed.book.insolvent and crashed.book.termination_reason is not None
     assert crashed.book.margin_used == 0.0
@@ -89,7 +93,7 @@ def test_actual_canonical_short_gap_preserves_declared_terminal_valuation(
         assert crashed.book.returns_history[-1] == pytest.approx(
             expected_interval_return
         )
-        assert crashed.book.max_drawdown == pytest.approx(1.501)
+        assert crashed.book.max_drawdown == pytest.approx(1.505)
         # Log return is undefined at nonpositive wealth. Keep the legacy finite
         # lower-bound diagnostic rather than fabricating a logarithm of debt.
         assert crashed.interval_log_return == pytest.approx(np.log1p(-1.0 + 1e-12))
@@ -98,7 +102,7 @@ def test_actual_canonical_short_gap_preserves_declared_terminal_valuation(
         assert crashed.book.max_drawdown == pytest.approx(1.0)
         assert np.isfinite(crashed.interval_log_return)
     for _ in range(3):
-        executor._update_margin(crashed.book)
+        executor._update_margin(crashed.book, market_index=2)
         assert (
             crashed.book.cash == expected and crashed.book.portfolio_value == expected
         )
@@ -245,7 +249,8 @@ def test_retained_debt_stops_at_first_termination_without_later_bar_consumption(
         entry.book, entry.order_book, (), start_index=1, bars=2
     )
 
-    assert crashed.book.cash == crashed.book.portfolio_value == -501.0
+    # -501 at the gap open less the 0.002 * 2000 forced-close cost.
+    assert crashed.book.cash == crashed.book.portfolio_value == -505.0
     assert crashed.next_index == 2
     assert crashed.bars_advanced == 1
     assert crashed.book.insolvent
@@ -376,7 +381,8 @@ def test_floor_zero_keeps_historical_full_requested_bar_path(mode):
 
 @pytest.mark.parametrize(
     "cause, expected, interest, dividend",
-    [("dividend", -501.0, 0.0, -1500.0), ("interest", -500.0, -1499.0, 0.0)],
+    # Each includes the 0.002 * 500 forced close of the 5 @ 100 short.
+    [("dividend", -502.0, 0.0, -1500.0), ("interest", -501.0, -1499.0, 0.0)],
 )
 def test_retained_termination_during_cash_flow_stops_remaining_phases(
     cause, expected, interest, dividend
@@ -432,8 +438,9 @@ def test_retained_gap_interest_termination_precedes_borrow_and_open_mark():
         entry.book, entry.order_book, (), start_index=1, bars=2
     )
 
-    assert crashed.book.cash == pytest.approx(-500.0)
-    assert crashed.book.portfolio_value == pytest.approx(-500.0)
+    # -500 after gap interest, less the 0.002 * 500 forced-close cost.
+    assert crashed.book.cash == pytest.approx(-501.0)
+    assert crashed.book.portfolio_value == pytest.approx(-501.0)
     assert crashed.interval_cash_interest == pytest.approx(-1499.0)
     assert crashed.interval_borrow_cost == 0.0
     assert crashed.next_index == 2 and crashed.bars_advanced == 1
@@ -476,9 +483,15 @@ def test_fee_termination_prevents_later_admitted_fills_only_for_retained_mode(
     )
 
     assert result.fill_count == result.book.fill_count == fills
-    assert result.book.total_cost == result.interval_cost == 1500.0 * fills
+    # retain_debt also books the costed forced close of 5 @ 100 at fee 3.0.
+    forced_close_cost = 1500.0 if mode == "retain_debt" else 0.0
+    assert (
+        result.book.total_cost
+        == result.interval_cost
+        == 1500.0 * fills + forced_close_cost
+    )
     assert result.filled_notional == 500.0 * fills
-    assert result.book.cash == (-500.0 if mode == "retain_debt" else 0.0)
+    assert result.book.cash == (-2000.0 if mode == "retain_debt" else 0.0)
     assert (
         result.next_index == result.bars_advanced == (1 if mode == "retain_debt" else 3)
     )
@@ -540,7 +553,9 @@ def test_close_mark_termination_cancels_pending_orders_and_clears_margin():
         for order in result.order_book.terminal_orders
         if order.order_id == pending.order_id
     )
-    assert result.book.cash == result.book.portfolio_value == -501.0
+    # The bar high equals the close mark 400: -501 less the 0.002 * 2000
+    # costed forced close.
+    assert result.book.cash == result.book.portfolio_value == -505.0
     assert result.next_index == 2 and result.bars_advanced == 1
     assert result.book.exact_quantities == (Fraction(0),)
     assert result.book.margin_used == result.book.maintenance_margin == 0.0
@@ -571,15 +586,16 @@ def test_retained_debt_funding_loss_preserves_unbounded_loss_metrics() -> None:
         entry.book, entry.order_book, (), start_index=1, bars=2
     )
 
-    assert crashed.book.cash == crashed.book.portfolio_value == pytest.approx(-501.0)
+    # -501 less the 0.002 * 500 costed forced close of 5 @ 100.
+    assert crashed.book.cash == crashed.book.portfolio_value == pytest.approx(-502.0)
     assert crashed.interval_funding == pytest.approx(-1500.0)
     assert len(crashed.funding_evidence) == 1
     assert crashed.funding_evidence[0].processing_index == 2
     assert crashed.funding_evidence[0].funding_amount == pytest.approx(-1500.0)
     assert crashed.bars_advanced == 1 and crashed.next_index == 2
-    assert crashed.interval_net_return == pytest.approx(-501.0 / 999.0 - 1.0)
+    assert crashed.interval_net_return == pytest.approx(-502.0 / 999.0 - 1.0)
     assert crashed.interval_net_return < -1.0
-    assert crashed.book.max_drawdown == pytest.approx(1.501)
+    assert crashed.book.max_drawdown == pytest.approx(1.502)
     assert crashed.book.returns_history[-1] == pytest.approx(
         crashed.interval_net_return
     )
@@ -616,14 +632,15 @@ def test_retained_debt_borrow_loss_terminates_before_funding_and_mark() -> None:
         entry.book, entry.order_book, (), start_index=1, bars=2
     )
 
-    assert crashed.book.cash == crashed.book.portfolio_value == pytest.approx(-501.0)
+    # -501 less the 0.002 * 500 costed forced close of 5 @ 100.
+    assert crashed.book.cash == crashed.book.portfolio_value == pytest.approx(-502.0)
     assert crashed.interval_borrow_cost == pytest.approx(1500.0)
     assert crashed.interval_funding == 0.0
     assert crashed.funding_evidence == ()
     assert crashed.bars_advanced == 1 and crashed.next_index == 2
     np.testing.assert_array_equal(crashed.book.mark_prices, np.array([100.0]))
-    assert crashed.interval_net_return == pytest.approx(-501.0 / 999.0 - 1.0)
-    assert crashed.book.max_drawdown == pytest.approx(1.501)
+    assert crashed.interval_net_return == pytest.approx(-502.0 / 999.0 - 1.0)
+    assert crashed.book.max_drawdown == pytest.approx(1.502)
     assert crashed.book.returns_history[-1] == pytest.approx(
         crashed.interval_net_return
     )
@@ -646,8 +663,9 @@ def test_shared_session_retains_native_debt_and_refuses_further_advance():
         session.book.weights, hold_current_quantity_symbols=(0,)
     )
     assert execution.interval_net_return < -1.0
-    assert session.book.portfolio_value == -501.0
-    assert session.book.max_drawdown == pytest.approx(1.501)
+    # -501 at the gap open less the 0.002 * 2000 costed forced close.
+    assert session.book.portfolio_value == -505.0
+    assert session.book.max_drawdown == pytest.approx(1.505)
     assert session.finished and session.current_index == 2
     with pytest.raises(RuntimeError, match="not accepting actor"):
         session.advance((0.0,))
@@ -681,5 +699,5 @@ def test_completed_only_portfolio_replay_does_not_clip_retained_terminal_debt():
         )
 
     assert [(v.native_advances, v.next_index) for v in observed] == [(1, 1), (2, 2)]
-    assert observed[-1].portfolio_value == -501.0
-    assert observed[-1].max_drawdown == pytest.approx(1.501)
+    assert observed[-1].portfolio_value == -505.0
+    assert observed[-1].max_drawdown == pytest.approx(1.505)

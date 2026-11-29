@@ -33,6 +33,7 @@ from trade_rl.strategies.rl.portfolio_policy_sample_journal import (
     PortfolioPolicySampleJournal,
 )
 from trade_rl.strategies.rl.portfolio_transform import (
+    PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA,
     PortfolioGymObservationWrapper,
     PortfolioObservationTransform,
 )
@@ -689,7 +690,7 @@ def fit_shared_portfolio_ppo(
             "market_order_profile_digest": None if profile is None else profile.digest,
         },
         "policy_layout": {
-            "observation_schema": "shared_portfolio_dict_transform_v1",
+            "observation_schema": PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA,
             "observation_keys": list(transform.observation_keys),
             "observation_space": _space_descriptor(transform.observation_space),
             "symbols": list(env.dataset.symbols),

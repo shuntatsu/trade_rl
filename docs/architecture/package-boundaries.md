@@ -372,9 +372,11 @@ names as compatibility re-exports, but is not the semantic contract owner.
 `portfolio_transform.py` owns an opt-in versioned Dict transform and Gym
 observation wrapper for `SharedPortfolioGymEnv`. It binds the raw and
 transformed layouts, Dataset/objective/clock/risk/execution context, and fit
-scope. Local features reuse `PPOFeatureNormalizer`; global features and
-per-symbol geometric mark-price references fit only on actor rows
-`[start_index, agent_stop_index)`. Availability masks remain visible, account
+scope. Local features reuse `PPOFeatureNormalizer`; global feature statistics
+fit only on actor rows `[start_index, agent_stop_index)`. The account mark
+channel is anchored on the fit-start row's mark (point-in-time for every served
+decision); legacy v1 payloads that centred it on the fit-window mean fail
+closed. Availability masks remain visible, account
 and order notionals use fixed initial capital, and UTC timestamps are
 subtracted as integers before conversion to floating point. The wrapper keeps
 native actions, rewards, termination, and info unchanged; terminal observations

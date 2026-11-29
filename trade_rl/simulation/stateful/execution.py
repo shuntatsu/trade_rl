@@ -415,7 +415,9 @@ def _execute_stateful_orders_impl(
                 start_index=start_index,
                 next_index=result.next_index,
                 fills=records,
-                interval_cost=result.interval_cost,
+                # Order-fill cost only: a costed forced margin/insolvency close
+                # is a non-order cash movement outside this observation.
+                interval_cost=runtime.total_cost,
             )
         )
     return result

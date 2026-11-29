@@ -80,7 +80,7 @@ def test_signed_session_gym_reward_and_transform_oracle():
     transform = fit_portfolio_observation_transform(env)
     assert transform.native_session_linear_carry
     assert transform.to_payload()["schema"] == (
-        "shared_portfolio_session_linear_carry_observation_transform_v1"
+        "shared_portfolio_session_linear_carry_observation_transform_v2"
     )
     assert (
         PortfolioObservationTransform.from_payload(
@@ -116,7 +116,7 @@ def test_signed_session_mode_is_bound_to_transform_and_forward_clock():
     transform = fit_portfolio_observation_transform(env)
     payload = transform.to_payload()
     spot_payload = payload | {
-        "schema": "shared_portfolio_session_observation_transform_v1"
+        "schema": "shared_portfolio_session_observation_transform_v2"
     }
     wrong = PortfolioObservationTransform.from_payload(
         spot_payload, expected_digest=content_digest(spot_payload)

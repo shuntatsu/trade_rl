@@ -159,9 +159,7 @@ def _book(quantity: float, *, mark: float = 100.0) -> BookState:
 
 def test_exit_cost_formula_matches_executor_taker_rates() -> None:
     # Stochastic slippage is not supported by native fixed execution.
-    dataset = _portfolio_dataset(
-        symbols=("AAA", "BBB"), volume=np.full((6, 2), 4.0)
-    )
+    dataset = _portfolio_dataset(symbols=("AAA", "BBB"), volume=np.full((6, 2), 4.0))
     cost = replace(
         ExecutionCostConfig.zero(),
         fee_rate=0.001,
@@ -191,9 +189,7 @@ def test_exit_cost_formula_matches_executor_taker_rates() -> None:
 
 
 def test_flat_book_has_zero_residual_cost() -> None:
-    valued = terminal_residual_exit_cost(
-        _valuation_executor(), _book(0.0), row_index=5
-    )
+    valued = terminal_residual_exit_cost(_valuation_executor(), _book(0.0), row_index=5)
     assert not valued.has_residual
     assert valued.total_exit_cost == 0.0
     assert valued.payload()["symbols"] == []

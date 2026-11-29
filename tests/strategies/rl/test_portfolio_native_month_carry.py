@@ -115,7 +115,7 @@ def test_signed_month_transform_schema_and_compatibility():
     payload = transform.to_payload()
     assert (
         payload["schema"]
-        == "shared_portfolio_calendar_month_linear_carry_observation_transform_v1"
+        == "shared_portfolio_calendar_month_linear_carry_observation_transform_v2"
     )
     assert (
         PortfolioObservationTransform.from_payload(
@@ -124,7 +124,7 @@ def test_signed_month_transform_schema_and_compatibility():
         == transform
     )
     spot_payload = payload | {
-        "schema": "shared_portfolio_calendar_month_observation_transform_v1"
+        "schema": "shared_portfolio_calendar_month_observation_transform_v2"
     }
     with pytest.raises(ValueError):
         PortfolioObservationTransform.from_payload(

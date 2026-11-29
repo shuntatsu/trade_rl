@@ -48,6 +48,7 @@ class StatefulExecutionRuntime:
     filled_notional: float
     filled_reference_notional: float
     total_cost: float
+    liquidation_cost: float
     total_funding: float
     total_borrow: float
     total_dividend: float
@@ -85,6 +86,7 @@ class StatefulExecutionRuntime:
             filled_notional=0.0,
             filled_reference_notional=0.0,
             total_cost=0.0,
+            liquidation_cost=0.0,
             total_funding=0.0,
             total_borrow=0.0,
             total_dividend=0.0,
@@ -142,6 +144,29 @@ class StatefulExecutionRuntime:
                 raise ValueError("requested reference notional total became non-finite")
             self.requested_notional = requested_total
             self.requested_by_symbol[symbol] = requested_symbol
+
+    def record_liquidation_cost(self, cost_by_symbol: np.ndarray) -> None:
+        """Add a costed forced margin/insolvency close to interval cost.
+
+        Liquidations are not order fills, so they stay outside order events and
+        the order-fill cost total. Arrays are replaced, never mutated in place,
+        so staged bar transitions cannot leak a failed update.
+        """
+
+        vector = np.asarray(cost_by_symbol, dtype=np.float64).reshape(-1)
+        if vector.shape != self.cost_by_symbol.shape or not np.isfinite(vector).all():
+            raise ValueError("liquidation cost does not match symbols")
+        amount = float(np.sum(vector))
+        if amount == 0.0:
+            return
+        if amount < 0.0 or not math.isfinite(self.liquidation_cost + amount):
+            raise ValueError("liquidation cost must be finite and non-negative")
+        self.liquidation_cost += amount
+        self.cost_by_symbol = self.cost_by_symbol + vector
+
+    @property
+    def interval_cost(self) -> float:
+        return self.total_cost + self.liquidation_cost
 
     def record_funding_boundary(
         self,
@@ -317,7 +342,7 @@ class StatefulExecutionRuntime:
         # cash flows from ending equity to recover observed-path price P&L.
         observed_path_gross_value = (
             ending_value
-            + self.total_cost
+            + self.interval_cost
             - self.total_funding
             + self.total_borrow
             - self.total_dividend
@@ -346,7 +371,7 @@ class StatefulExecutionRuntime:
             "order_events": tuple(self.events),
             "capacity_evidence": tuple(self.capacities),
             "funding_evidence": tuple(self.funding_evidence),
-            "interval_cost": self.total_cost,
+            "interval_cost": self.interval_cost,
             "interval_funding": self.total_funding,
             "interval_borrow_cost": self.total_borrow,
             "interval_dividend": self.total_dividend,

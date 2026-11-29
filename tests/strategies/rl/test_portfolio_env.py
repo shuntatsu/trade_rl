@@ -588,7 +588,7 @@ def test_opt_in_portfolio_transform_fits_only_actor_rows_and_round_trips() -> No
     assert restored.observation_space.contains(transformed)
     assert restored.local_normalizer.stop_index == env.stop_index - 1
     assert restored.global_usable_counts == (4,)
-    assert restored.reference_price_counts == (4, 4)
+    assert restored.reference_log_mark == (math.log(100.0), math.log(100.0))
 
 
 def test_transformed_gym_poisoning_blocks_retry_after_post_step_failure(
@@ -671,10 +671,10 @@ def test_portfolio_transform_statistics_ignore_rows_after_actor_fit_scope() -> N
     assert base.local_normalizer.scale == changed_tail.local_normalizer.scale
     assert base.global_mean == changed_tail.global_mean
     assert base.global_scale == changed_tail.global_scale
-    assert base.reference_log_price_mean == changed_tail.reference_log_price_mean
-    assert base.reference_log_price_mean == pytest.approx(
-        (math.fsum(math.log(value) for value in (50.0, 100.0, 200.0, 100.0)) / 4,)
-    )
+    assert base.reference_log_mark == changed_tail.reference_log_mark
+    # The account mark anchor is the fit-start mark, not a fit-window mean that
+    # would encode later in-window prices (100, 200, 100) into row 0.
+    assert base.reference_log_mark == (math.log(50.0),)
 
 
 def test_portfolio_transform_keeps_unavailable_values_zero_and_masks_visible() -> None:

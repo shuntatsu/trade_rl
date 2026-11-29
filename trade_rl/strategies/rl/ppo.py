@@ -525,8 +525,7 @@ class PPOTradingEnv(gym.Env):
         # at a free mark: deduct its conservative modelled exit cost (or full
         # write-off) from the terminal log wealth change.
         residual = terminal_residual_exit_cost(
-            self.dataset,
-            self.executor.cost,
+            self.executor,
             self.book,
             row_index=self.index,
         )

@@ -1146,12 +1146,21 @@ class MarketExecutor:
     def order_minimum_notional(
         self, intent: OrderIntent, ordinary_minimum: float
     ) -> float:
+        return self._order_minimum_notional_for_symbol(
+            intent.symbol_index,
+            reduce_only=intent.reduce_only,
+            ordinary_minimum=ordinary_minimum,
+        )
+
+    def _order_minimum_notional_for_symbol(
+        self, symbol_index: int, *, reduce_only: bool, ordinary_minimum: float
+    ) -> float:
         profile = self.market_order_profile
         if (
             profile is not None
             and profile.reduce_only_exits
-            and intent.reduce_only
-            and profile.rule_for(intent.symbol_index) is not None
+            and reduce_only
+            and profile.rule_for(symbol_index) is not None
         ):
             return self.cost.minimum_notional * self.rule_stress.minimum_notional_factor
         return ordinary_minimum

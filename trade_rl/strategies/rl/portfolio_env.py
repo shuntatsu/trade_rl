@@ -37,10 +37,7 @@ from trade_rl.simulation.orders.model import (
     PendingOrder,
 )
 from trade_rl.simulation.stateful.portfolio_session import SharedPortfolioSession
-from trade_rl.simulation.terminal_residual import (
-    TerminalResidualExitCost,
-    terminal_residual_exit_cost,
-)
+from trade_rl.simulation.terminal_residual import TerminalResidualExitCost
 from trade_rl.strategies.portfolio import (
     PortfolioDecisionSnapshot,
     PortfolioPendingOrderSnapshot,
@@ -538,12 +535,7 @@ class SharedPortfolioGymEnv(gym.Env):
             terminated = session.finished
             residual_exit_cost = 0.0
             if terminated:
-                residual = terminal_residual_exit_cost(
-                    self.dataset,
-                    self.execution_cost,
-                    book,
-                    row_index=session.current_index,
-                )
+                residual = session.terminal_residual_exit_cost()
                 residual_exit_cost = residual.total_exit_cost
                 terminal_state = self._terminal_state(session, book, residual)
                 settlement_complete = bool(terminal_state["settlement_complete"])

@@ -15,7 +15,7 @@ from tests.strategies.rl.test_portfolio_native_fixed import (
     _environment,
     _native_dataset,
 )
-from trade_rl.simulation import ExecutionCostConfig
+from trade_rl.simulation import ExecutionCostConfig, MarketExecutor
 from trade_rl.simulation.accounting import BookState
 from trade_rl.simulation.terminal_residual import terminal_residual_exit_cost
 from trade_rl.strategies.rl.portfolio_env import (
@@ -32,6 +32,13 @@ def _thin_dataset(units_per_bar: float = 2.0):
     return replace(
         base, volume=volume, identity_payload_json=None
     ).with_content_identity({"fixture": "thin-terminal-capacity"})
+
+
+def _valuation_executor(units_per_bar: float = 2.0, **cost_changes) -> MarketExecutor:
+    return MarketExecutor(
+        _thin_dataset(units_per_bar),
+        replace(ExecutionCostConfig.zero(), allow_short=False, **cost_changes),
+    )
 
 
 def _run(env, codes):
@@ -151,7 +158,10 @@ def _book(quantity: float, *, mark: float = 100.0) -> BookState:
 
 
 def test_exit_cost_formula_matches_executor_taker_rates() -> None:
-    dataset = _thin_dataset(units_per_bar=4.0)
+    # Stochastic slippage is not supported by native fixed execution.
+    dataset = _portfolio_dataset(
+        symbols=("AAA", "BBB"), volume=np.full((6, 2), 4.0)
+    )
     cost = replace(
         ExecutionCostConfig.zero(),
         fee_rate=0.001,
@@ -161,7 +171,9 @@ def test_exit_cost_formula_matches_executor_taker_rates() -> None:
         slippage_std=0.001,
     )
     book = _book(3.0)
-    valued = terminal_residual_exit_cost(dataset, cost, book, row_index=5)
+    valued = terminal_residual_exit_cost(
+        MarketExecutor(dataset, cost), book, row_index=5
+    )
     assert valued.has_residual
     (symbol,) = valued.symbols
     assert symbol.exact_quantity == str(Fraction(3))
@@ -180,7 +192,7 @@ def test_exit_cost_formula_matches_executor_taker_rates() -> None:
 
 def test_flat_book_has_zero_residual_cost() -> None:
     valued = terminal_residual_exit_cost(
-        _thin_dataset(), ExecutionCostConfig.zero(), _book(0.0), row_index=5
+        _valuation_executor(), _book(0.0), row_index=5
     )
     assert not valued.has_residual
     assert valued.total_exit_cost == 0.0
@@ -188,9 +200,8 @@ def test_flat_book_has_zero_residual_cost() -> None:
 
 
 def test_zero_capacity_residual_is_written_off() -> None:
-    dataset = _thin_dataset(units_per_bar=0.0)
     valued = terminal_residual_exit_cost(
-        dataset, ExecutionCostConfig.zero(), _book(2.0), row_index=5
+        _valuation_executor(0.0), _book(2.0), row_index=5
     )
     (symbol,) = valued.symbols
     assert symbol.method == "write_off"
@@ -208,10 +219,9 @@ def test_zero_capacity_residual_is_written_off() -> None:
     ],
 )
 def test_no_admissible_residual_exit_is_written_off(units_per_bar, cost_changes):
-    dataset = _thin_dataset(units_per_bar=units_per_bar)
-    cost = replace(ExecutionCostConfig.zero(), **cost_changes)
+    executor = _valuation_executor(units_per_bar, **cost_changes)
     book = _book(2.0)
-    valued = terminal_residual_exit_cost(dataset, cost, book, row_index=5)
+    valued = terminal_residual_exit_cost(executor, book, row_index=5)
     (symbol,) = valued.symbols
     assert symbol.method == "write_off"
     assert symbol.participation is None
@@ -221,9 +231,8 @@ def test_no_admissible_residual_exit_is_written_off(units_per_bar, cost_changes)
 
 
 def test_residual_exit_admitted_at_exact_minimum_notional() -> None:
-    dataset = _thin_dataset(units_per_bar=1.0)
-    cost = replace(ExecutionCostConfig.zero(), minimum_notional=100.0, lot_size=1.0)
-    valued = terminal_residual_exit_cost(dataset, cost, _book(2.0), row_index=5)
+    executor = _valuation_executor(1.0, minimum_notional=100.0, lot_size=1.0)
+    valued = terminal_residual_exit_cost(executor, _book(2.0), row_index=5)
     (symbol,) = valued.symbols
     assert symbol.method == "modelled_taker_exit"
     assert symbol.participation == pytest.approx(2.0)

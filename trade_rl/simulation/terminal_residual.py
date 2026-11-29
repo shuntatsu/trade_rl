@@ -17,8 +17,10 @@ ledger:
   the participation limit, so an oversized residual pays an extrapolated
   impact;
 * when no exit is possible at the final row (inactive, untradable or
-  side-restricted symbol, zero or unavailable capacity), the whole gross mark
-  notional is written off.
+  side-restricted symbol, zero or unavailable capacity, or no feasible fill
+  under effective lot, minimum-notional and quantity rules), the whole gross
+  mark notional is written off. Feasibility uses a hypothetical fresh capacity
+  pool at the final row, not actual remaining liquidity or a new order.
 
 It is a modelled, conservative valuation for reward shaping and diagnostics,
 not a fill, a venue quote or an evaluation ledger adjustment.
@@ -35,7 +37,14 @@ import numpy as np
 from trade_rl.data.market import MarketDataset
 from trade_rl.simulation.accounting import BookState
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
-from trade_rl.simulation.execution import ExecutionCostConfig
+from trade_rl.simulation.execution import ExecutionCostConfig, MarketExecutor
+from trade_rl.simulation.liquidity import (
+    LiquidityPriority,
+    LiquidityRequest,
+    allocate_symbol_capacity,
+)
+from trade_rl.simulation.liquidity import _TOLERANCE as _LIQUIDITY_TOLERANCE
+from trade_rl.simulation.quantities import exact_quantity, project_quantity
 
 TERMINAL_RESIDUAL_EXIT_COST_SCHEMA = "terminal_residual_exit_cost_v1"
 
@@ -109,9 +118,67 @@ def _exit_blocked(
     return not bool(dataset.resolved_array(side)[row, symbol])
 
 
+def _has_admissible_exit(
+    executor: MarketExecutor,
+    *,
+    row_index: int,
+    symbol: int,
+    quantity: Fraction,
+    capacity: tuple[float, float, float, float | None],
+    participation_limit: float,
+) -> bool:
+    """Probe one hypothetical fresh-pool MARKET reduction without placing it."""
+    dataset = executor.dataset
+    _, lot, minimum = executor._effective_rule_array_views(index=row_index)
+    rule = executor.market_order_rule(symbol)
+    size = abs(quantity)
+    if rule is not None:
+        size = min(size, exact_quantity(rule.maximum_quantity))
+    requested = project_quantity(-size if quantity > 0 else size)
+    if abs(requested) <= _LIQUIDITY_TOLERANCE:
+        return False
+    directions = np.zeros(dataset.n_symbols, dtype=np.float64)
+    directions[symbol] = requested
+    price = float(
+        executor._round_prices(
+            dataset.open[row_index], index=row_index, directions=directions
+        )[symbol]
+    )
+    effective_minimum = executor._order_minimum_notional_for_symbol(
+        symbol, reduce_only=True, ordinary_minimum=float(minimum[symbol])
+    )
+    volume, quote_capacity, reference_price, native_capacity = capacity
+    multiplier = float(dataset.resolved_array("contract_multipliers")[symbol])
+    (allocation,), _ = allocate_symbol_capacity(
+        requests=(
+            LiquidityRequest(
+                # Local allocation key only; no real order or receipt is created.
+                order_id="0" * 64,
+                remaining_quantity=requested,
+                execution_price=price,
+                available_volume_fraction=1.0,
+                priority=LiquidityPriority.MARKET,
+                eligible_index=row_index,
+                reduce_only=True,
+                minimum_quantity=0.0 if rule is None else rule.minimum_quantity,
+                maximum_quantity=None if rule is None else rule.maximum_quantity,
+            ),
+        ),
+        processing_volume=volume,
+        processing_market_notional=quote_capacity,
+        processing_quantity_capacity=native_capacity,
+        price=reference_price,
+        contract_multiplier=multiplier,
+        participation_limit=participation_limit,
+        lot_size=float(lot[symbol]),
+        minimum_notional=effective_minimum,
+        initial_position=quantity,
+    )
+    return allocation.filled_quantity != 0.0
+
+
 def terminal_residual_exit_cost(
-    dataset: MarketDataset,
-    execution_cost: ExecutionCostConfig,
+    executor: MarketExecutor,
     book: BookState,
     *,
     row_index: int,
@@ -122,10 +189,10 @@ def terminal_residual_exit_cost(
     returns a zero cost. Non-finite inputs fail closed with ``ValueError``.
     """
 
-    if not isinstance(dataset, MarketDataset):
-        raise TypeError("dataset must be a MarketDataset")
-    if not isinstance(execution_cost, ExecutionCostConfig):
-        raise TypeError("execution_cost must be an ExecutionCostConfig")
+    if not isinstance(executor, MarketExecutor):
+        raise TypeError("executor must be a MarketExecutor")
+    dataset = executor.dataset
+    execution_cost = executor.cost
     if not isinstance(book, BookState):
         raise TypeError("book must be a BookState")
     if (
@@ -160,7 +227,7 @@ def terminal_residual_exit_cost(
         method = "write_off"
         exit_cost = notional
         if not _exit_blocked(dataset, row=row_index, symbol=index, quantity=quantity):
-            _, capacity_notional, _, native_capacity = _capacity_reference_for_symbol(
+            capacity = _capacity_reference_for_symbol(
                 dataset,
                 processing_index=row_index,
                 processing_open_prices=opens,
@@ -169,6 +236,7 @@ def terminal_residual_exit_cost(
                     execution_cost.processing_bar_volume_capacity
                 ),
             )
+            _, capacity_notional, _, native_capacity = capacity
             symbol_limit = float(symbol_limits[index])
             limit = min(execution_cost.max_participation_rate, symbol_limit)
             capacity_ok = (
@@ -181,7 +249,14 @@ def terminal_residual_exit_cost(
                     or (math.isfinite(native_capacity) and native_capacity > 0.0)
                 )
             )
-            if capacity_ok:
+            if capacity_ok and _has_admissible_exit(
+                executor,
+                row_index=row_index,
+                symbol=index,
+                quantity=quantity,
+                capacity=capacity,
+                participation_limit=limit,
+            ):
                 ratio = max(notional, open_notional) / capacity_notional
                 if native_capacity is not None:
                     ratio = max(ratio, abs(float(quantity)) / native_capacity)

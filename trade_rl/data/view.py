@@ -59,6 +59,10 @@ class MarketDatasetView:
                 kwargs[item.name] = self.identity
             elif item.name == "identity_payload_json":
                 kwargs[item.name] = None
+            elif item.name == "contract_multipliers":
+                # Symbol-axis metadata is not time-axis data, even when the
+                # number of symbols happens to equal the number of bars.
+                kwargs[item.name] = value
             elif isinstance(value, np.ndarray) and value.shape[:1] == (
                 self.dataset.n_bars,
             ):

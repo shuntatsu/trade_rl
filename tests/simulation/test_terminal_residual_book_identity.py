@@ -185,7 +185,9 @@ def _assert_book_unchanged(book: BookState, before: BookState) -> None:
         actual = getattr(book, field.name)
         expected = getattr(before, field.name)
         if isinstance(expected, np.ndarray):
-            np.testing.assert_array_equal(actual, expected, err_msg=field.name)
+            np.testing.assert_array_equal(
+                actual, expected, err_msg=field.name, strict=True
+            )
         else:
             assert actual == expected, field.name
 

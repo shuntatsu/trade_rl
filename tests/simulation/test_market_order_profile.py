@@ -33,6 +33,7 @@ from trade_rl.simulation.orders.model import (
 from trade_rl.simulation.orders.reconciliation import reconcile_target
 from trade_rl.simulation.quantities import project_quantity
 from trade_rl.simulation.targets.execution import execute_target_statefully
+from trade_rl.simulation.terminal_residual import terminal_residual_exit_cost
 
 
 def _executor(dataset=None, *, enabled=True, snapshot=None, stress=None, **cost):
@@ -429,3 +430,20 @@ def test_per_request_notional_floor_and_quantity_limits_survive_mixed_allocation
     assert [a.filled_quantity for a in allocations] == [-0.004, 0]
     assert allocations[1].no_fill_reason == "below_minimum_notional"
     assert evidence.consumed_capacity_notional == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "method", "cost"),
+    [(True, "modelled_taker_exit", 0.0004), (False, "write_off", 0.4)],
+)
+def test_terminal_residual_preserves_source_profile_reduce_only_exception(
+    enabled, method, cost
+):
+    executor = _executor(enabled=enabled, fee_rate=0.001)
+    book = _book(quantity=0.004)
+    valued = terminal_residual_exit_cost(executor, book, row_index=1)
+    (symbol,) = valued.symbols
+    assert symbol.method == method
+    assert valued.total_exit_cost == pytest.approx(cost)
+    assert book.exact_quantities == (Fraction("0.004"),)
+    assert book.portfolio_value == pytest.approx(1000.0)

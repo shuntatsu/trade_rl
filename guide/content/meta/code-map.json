@@ -50,7 +50,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "fa08772e56e30d694ee79965f24e9c1e67d98cd8b4a897828290ffe14c10a3d6"
+      "sha256": "66e40b65ace9647ae8690fc99289d2eb7f040f780bef13953fb2d75ee79f345e"
     },
     {
       "path": "docs/architecture/package-boundaries.md",
@@ -60,7 +60,7 @@
     {
       "path": "docs/architecture/lean-core.md",
       "heading": "Strategy contract",
-      "sha256": "4979fbab228b55f4d9878c94461d0bc0181bdc3339b6e57e8506557b1b74a1ed"
+      "sha256": "b01855e1dc0b96518f272c9e2ca9cab9cf8a18c5274ab4080568ad690012976a"
     },
     {
       "path": "docs/architecture/lean-core.md",
@@ -99,7 +99,7 @@
       "id": "market-dataset",
       "symbol": "trade_rl.data.market.MarketDataset",
       "kind": "class",
-      "source_sha256": "fb4991bf6dc5ba106be33e5206ebb52131d6d182377f6355c0ee31b0eafa8c2d",
+      "source_sha256": "a57851b8c1c05744920769b85158be6ce1323faa0060a8457a63d15f34da1543",
       "label_ja": "市場データの共通契約",
       "description_ja": "causalな市場配列、利用可能性、staleness、execution economics、dataset identityを一つの不変データ契約として保持し、timestampsと明示available_atのns範囲・精度をlosslessに検証します。constructor配列の欠損マスクと不明な所有元も正規化前に拒否します。経過時間の履歴・将来検索でも符号付きnsの範囲外を安全に扱います。",
       "variables": [],
@@ -240,7 +240,7 @@
       "id": "market-executor",
       "symbol": "trade_rl.simulation.execution.MarketExecutor",
       "kind": "class",
-      "source_sha256": "774154046c20df77ff79468c8b27d27e27546c92765b3cdcaad6bf0353bb8d6c",
+      "source_sha256": "751cd573adb3f98889cd2882f1404b866433f28b0106f18b00a72a1fb82c013c",
       "label_ja": "約定・会計の所有者",
       "description_ja": "注文、fill、各種コスト、資金調達、borrow、margin、BookState更新を共通の経済モデルで処理します。約定に紐づく非ゼロの料率・費用が浮動小数点の境界でゼロになる場合は帳簿更新前に拒否し、真のゼロ費用や正の極小費用は区別します。 任意のfill_cash_observerは旧ledgerとは別に、実約定直前・直後のcash・exact quantity・費用を通知し、非注文cash flowは含みません。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],
@@ -304,7 +304,7 @@
       "id": "shared-portfolio-session",
       "symbol": "trade_rl.simulation.stateful.portfolio_session.SharedPortfolioSession",
       "kind": "class",
-      "source_sha256": "cfb5da9d555b62512e2fb81351381622bf16f453c76ed9cc3b192b280f5f2937",
+      "source_sha256": "51ee06cbdf6515e162b5e98ec28e8a07ccddd3ee091aedbecbefc1b287a80238",
       "label_ja": "native barごとにportfolio状態を継続",
       "description_ja": "同じBookState・MarketExecutor・native indexを継続し、book viewはcloneを返します。新規判断のない区間は決定論的な成行残注文を現在markでrisk再検査し、許容時はIDと残量を維持、拒否時は通常のHOLD・hard riskへ戻します。終端予約、observer、失敗後の再試行拒否は既存契約のままです。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],
@@ -322,7 +322,7 @@
       "id": "shared-portfolio-gym-adapter",
       "symbol": "trade_rl.strategies.rl.portfolio_env.SharedPortfolioGymEnv",
       "kind": "class",
-      "source_sha256": "2714f9c284e3477b4869f137c1343c7c81c06c050629e3ace9462cd38473755b",
+      "source_sha256": "56f7e92c041a8d8c3aab71d66d84a190e70ae051c63f3103a288faa3c2232866",
       "label_ja": "既存のshared portfolio sessionを使うjoint Gym adapter",
       "description_ja": "各native decisionでsymbol順のMultiDiscrete actionを受け、同じstrategy snapshot builderとsimulation sessionを使います。fixed-shape observationはpartialであり、reserved terminal settlementを含むnet-equity差を固定初期資本で正規化します。Gym adapter自体はtrainerでもlegacy PPO defaultの変更でもありません。 明示UTC暦月は固定秒へ近似せず、実際の月境界と経過時間を使います。 明示固定足・暦月キャリー学習のmodeを別schema/digestで束縛し、既定Spotとの取り違えを拒否します。 明示sessionの時刻列と金融clockを専用schema/digestで束縛し、Spotと明示sessionキャリーを同じ会計で検証します。sessionキャリーは別mode/schema/digestを使います。",
       "variables": [],

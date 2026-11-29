@@ -33,6 +33,10 @@ from trade_rl.simulation.stateful.execution import (
     StatefulExecutionObservation,
     _require_native_execution_rows,
 )
+from trade_rl.simulation.terminal_residual import (
+    TerminalResidualExitCost,
+    terminal_residual_exit_cost,
+)
 
 
 def _finite_real(value: object, *, name: str) -> float:
@@ -231,6 +235,14 @@ class SharedPortfolioSession:
     def book(self) -> BookState:
         """Return a detached current-account view."""
         return self._book.clone()
+
+    def terminal_residual_exit_cost(self) -> TerminalResidualExitCost:
+        """Value terminal residuals using this session's actual execution rules."""
+        if not self.finished or self.poisoned:
+            raise ValueError("terminal residual valuation requires a finished session")
+        return terminal_residual_exit_cost(
+            self._executor, self._book, row_index=self.current_index
+        )
 
     @property
     def active_orders(self) -> tuple[PendingOrder, ...]:

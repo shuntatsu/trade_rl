@@ -1509,8 +1509,12 @@ AI reviewのrun-specific transcriptやmodel reasoningをcurrent treeへcommitし
 vector per native decision into one `SharedPortfolioSession`. It carries the
 same returned book, executor, pending-order state, clock, and hard-risk path
 forward. Reward is the net equity increment divided by fixed initial capital,
-including every interval advanced for reserved terminal settlement. The actor
-cannot bypass risk-owned reductions or emergency flattening.
+including every interval advanced for reserved terminal settlement. Inventory
+the reserved settlement could not flatten is never credited at a free mark:
+the terminal reward deducts its conservative modelled exit cost, or writes off
+its whole notional when no exit is possible, and the endpoint is reported as
+unsettled. The actor cannot bypass risk-owned reductions or emergency
+flattening.
 
 **Counterexample:** Resetting a per-symbol book between decisions, dropping a
 reserved terminal interval, or marking an unsettled/capacity-limited endpoint
@@ -1518,7 +1522,9 @@ as a usable settled valuation.
 
 **Oracle:** A literal synthetic account checks action validation before state
 advancement, continuous native settlement, actual fee/equity reward, and the
-terminal book and active-order state. A price-gap case also verifies that the
+terminal book and active-order state. A thin-capacity case checks that an
+unsettled residual lowers the terminal reward by at least its taker fee and
+that a zero-capacity residual is written off. A price-gap case also verifies that the
 reported maximum drawdown is retained even when it exceeds the configured
 stop.
 

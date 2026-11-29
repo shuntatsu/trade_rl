@@ -17,6 +17,7 @@ EXPECTED_ROOT_FILES = {
     "liquidity.py",
     "native_transition.py",
     "quantities.py",
+    "terminal_residual.py",
     "training_identity.py",
     "depth.py",
     "depth_calibration.py",

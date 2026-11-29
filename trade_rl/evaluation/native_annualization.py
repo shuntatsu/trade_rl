@@ -105,7 +105,7 @@ def _sqrt_exact_variance(variance: Fraction) -> float:
 def _evaluate_duration_annualization(
     values: tuple[float, ...], durations_ns: np.ndarray, total_ns: int
 ) -> NativeAnnualization:
-    if not isinstance(values, tuple) or len(values) != durations_ns.size:
+    if type(values) is not tuple or len(values) != durations_ns.size:
         raise ValueError("one return per native interval is required")
     normalized = _normalize_duration_returns(values, label="native")
     elapsed = Fraction(total_ns, 365 * _NANOSECONDS_PER_DAY)

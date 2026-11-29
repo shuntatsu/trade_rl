@@ -548,3 +548,44 @@ def test_resolved_reader_rejects_huge_integer_as_integrity_error(
         ArtifactIntegrityError, match=rf"candidate_config\.{field} must be finite"
     ):
         _resolved_from_payload(payload, field="candidate_config")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"ppo_minimum_hold_bars": 1}, "must not define duration semantics"),
+        ({"ppo_settle_terminal_position": True}, "must not define duration semantics"),
+        (
+            {
+                "pretrade_risk_config": PreTradeRiskConfig(
+                    max_gross=0.5,
+                    max_abs_weight=0.1,
+                    max_turnover=1.0,
+                    drawdown_start=0.1,
+                    drawdown_stop=0.2,
+                )
+            },
+            "must not define pre-trade risk",
+        ),
+    ],
+)
+def test_resolved_run_v1_refuses_unencoded_semantics(
+    overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ContractViolationError, match=message):
+        replace(resolved_config(), **overrides)
+
+
+def test_resolved_run_v1_default_semantics_round_trip() -> None:
+    config = resolved_config()
+    payload = config.to_payload()
+    assert config.ppo_minimum_hold_bars == 0
+    assert config.ppo_settle_terminal_position is False
+    assert config.pretrade_risk_config is None
+    assert not {
+        "ppo_minimum_hold_bars",
+        "ppo_settle_terminal_position",
+        "pretrade_risk_config",
+    }.intersection(payload)
+    assert _resolved_from_payload(payload, field="legacy").to_payload() == payload
+    assert config.digest == content_digest(payload)

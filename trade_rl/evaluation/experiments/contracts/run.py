@@ -209,6 +209,14 @@ class ResolvedRunConfig:
                 raise ContractViolationError(
                     "resolved_run_config_v1 must not define a PPO training layout"
                 )
+            if self.ppo_minimum_hold_bars != 0 or self.ppo_settle_terminal_position:
+                raise ContractViolationError(
+                    "resolved_run_config_v1 must not define duration semantics"
+                )
+            if self.pretrade_risk_config is not None:
+                raise ContractViolationError(
+                    "resolved_run_config_v1 must not define pre-trade risk"
+                )
             ppo_observation_schema: str | None = None
             ppo_global_feature_names: tuple[str, ...] = ()
         elif schema_version in {

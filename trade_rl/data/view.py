@@ -8,7 +8,7 @@ from typing import Any, Final
 import numpy as np
 
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.data.market import MarketDataset
+from trade_rl.data.market import MarketDataset, _session_close_frequency
 
 DATASET_VIEW_SCHEMA: Final = "market_dataset_view_v1"
 
@@ -65,6 +65,13 @@ class MarketDatasetView:
                 kwargs[item.name] = value[self.start : self.stop]
             else:
                 kwargs[item.name] = value
+        if self.dataset.native_variable_session:
+            closes = (
+                self.dataset.timestamps[self.start : self.stop]
+                .astype("datetime64[ns]")
+                .view(np.int64)
+            )
+            kwargs["periods_per_year"] = _session_close_frequency(closes)
         return MarketDataset(**kwargs)
 
 

@@ -112,6 +112,9 @@ def _source_fingerprint(dataset: MarketDataset) -> str:
         if not field.init:
             continue
         value = getattr(dataset, field.name)
+        if field.name == "session_open_at" and value is None:
+            # The opt-in v10 field must not change legacy source fingerprints.
+            continue
         if isinstance(value, np.ndarray):
             item = {
                 "kind": "array",

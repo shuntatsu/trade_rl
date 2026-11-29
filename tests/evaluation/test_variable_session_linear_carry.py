@@ -51,7 +51,11 @@ def _run(dataset, policy, **changes):
                 "start_index": 0,
                 "stop_index": 5,
                 "expected_boundaries_ns": _ns(dataset.timestamps),
-                "expected_session_open_ns": _ns(dataset.session_open_at),
+                "expected_session_open_ns": (
+                    None
+                    if dataset.session_open_at is None
+                    else _ns(dataset.session_open_at)
+                ),
                 "initial_capital": 1000.0,
                 "execution_cost": _cost(),
                 "native_session_linear_carry": True,
@@ -212,3 +216,137 @@ def test_variable_session_rejects_legacy_paths_and_distinguishes_policy_identity
         native_session_linear_carry=True,
         variable_session_opens=True,
     )
+
+
+def test_variable_session_view_keeps_opens_and_recomputes_exact_frequency():
+    from trade_rl.data.view import MarketDatasetView
+
+    dataset = _dataset()
+    view = MarketDatasetView(dataset, 1, 5)
+    materialized = view.materialize()
+    assert not materialized.identity_verified
+    assert np.array_equal(materialized.session_open_at, dataset.session_open_at[1:5])
+    assert materialized.periods_per_year == Fraction(3 * 8760, 24)
+    assert materialized.session_gap_processing_ns(1) == (
+        45 * 60 * 1_000_000_000,
+        15 * 60 * 1_000_000_000,
+    )
+    assert materialized.with_content_identity().identity_verified
+
+
+@pytest.mark.parametrize("mutation", ["missing", "modified", "numeric", "legacy"])
+def test_variable_session_artifact_rejects_resealed_wrong_open_evidence(
+    tmp_path, mutation
+):
+    from tests.data.test_market_dataset_artifact import _rewrite_artifact_arrays
+    from tests.evaluation.test_session_linear_carry import _dataset as legacy_dataset
+
+    dataset = legacy_dataset() if mutation == "legacy" else _dataset()
+    files = write_market_dataset_files(tmp_path, dataset)
+    with np.load(files.arrays_path, allow_pickle=False) as archive:
+        arrays = {name: archive[name] for name in archive.files}
+    if mutation == "missing":
+        del arrays["session_open_at"]
+    elif mutation == "modified":
+        arrays["session_open_at"][3] += np.timedelta64(5, "m")
+    elif mutation == "numeric":
+        arrays["session_open_at"] = arrays["session_open_at"].view(np.int64)
+    else:
+        assert "session_open_at" not in arrays
+        arrays["session_open_at"] = _dataset().session_open_at
+    _rewrite_artifact_arrays(tmp_path, arrays)
+    with pytest.raises(ValueError):
+        load_dataset_files(tmp_path)
+    with pytest.raises(ValueError):
+        load_dataset_from_verified_bytes(
+            files.manifest_path.read_bytes(), files.arrays_path.read_bytes()
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["calendar", "missing_available", "missing_due", "missing_count", "missing_rate"],
+)
+def test_variable_session_requires_explicit_session_evidence(mutation):
+    from trade_rl.data.contracts import MarketCalendarKind
+
+    values = _values()
+    if mutation == "calendar":
+        values["calendar_kind"] = MarketCalendarKind.CONTINUOUS
+    else:
+        field = {
+            "missing_available": "available_at",
+            "missing_due": "funding_due",
+            "missing_count": "funding_event_count",
+            "missing_rate": "funding_price_rate",
+        }[mutation]
+        values[field] = None
+    with pytest.raises(ValueError, match="variable session"):
+        _dataset(values)
+
+
+def test_variable_session_cannot_be_admitted_by_legacy_clock_or_executor():
+    from tests.evaluation.test_session_linear_carry import _dataset as legacy_dataset
+    from trade_rl.simulation.accounting import BookState
+
+    dataset = _dataset()
+    legacy = legacy_dataset()
+    executor = MarketExecutor(legacy, _cost())
+    executor.dataset = dataset
+    with pytest.raises(ValueError, match="variable session"):
+        _ = executor.execution_policy_digest
+
+    signed = MarketExecutor(dataset, _cost(), native_session_linear_carry=True)
+    book = BookState.zero(
+        1, 1000.0, dataset.close[0], contract_multipliers=np.array([2.0])
+    )
+    with pytest.raises(ValueError, match="next-open"):
+        signed.liquidate_at_close(book, index=1)
+    policy = _HoldAfterEntry(-1)
+    with pytest.raises(ValueError, match="session open sequence"):
+        _run(legacy, policy, expected_session_open_ns=_ns(dataset.session_open_at))
+    assert policy.calls == []
+
+
+def test_variable_session_with_regular_closes_cannot_enter_fixed_clock_gym():
+    from tests.strategies.rl.test_portfolio_env import _dataset as fixed_dataset
+    from tests.strategies.rl.test_portfolio_env import _env
+    from trade_rl.data.contracts import MarketCalendarKind
+
+    base = fixed_dataset()
+    opens = base.timestamps - np.timedelta64(30, "m")
+    data = replace(
+        base,
+        calendar_kind=MarketCalendarKind.SESSION,
+        periods_per_year=Fraction(8760),
+        nominal_bar_hours=None,
+        session_open_at=opens,
+        funding_price_rate=np.zeros_like(base.close),
+        funding_event_count=np.zeros_like(base.close, dtype=np.int32),
+        funding_due=np.zeros_like(base.close, dtype=bool),
+        identity_payload_json=None,
+    ).with_content_identity()
+    assert data.native_variable_session
+    with pytest.raises(ValueError, match="variable session"):
+        _env(data)
+
+
+def test_variable_session_cannot_enter_existing_nominal_session_gym():
+    from tests.strategies.rl.test_portfolio_session_elapsed import _bound
+    from tests.strategies.rl.test_portfolio_session_linear_carry import (
+        _dataset as fixed_session_dataset,
+    )
+    from tests.strategies.rl.test_portfolio_session_linear_carry import _env
+
+    base = fixed_session_dataset()
+    bound = _bound(base, 0, 5)
+    duration = int((base.timestamps[-1] - base.timestamps[0]) / np.timedelta64(1, "s"))
+    data = replace(
+        base,
+        periods_per_year=Fraction((base.n_bars - 1) * 365 * 86400, duration),
+        nominal_bar_hours=None,
+        session_open_at=base.timestamps - np.timedelta64(30, "m"),
+        identity_payload_json=None,
+    ).with_content_identity()
+    with pytest.raises(ValueError, match="variable session"):
+        _env(data, bound=bound)

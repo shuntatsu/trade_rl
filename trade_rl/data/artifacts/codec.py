@@ -22,6 +22,7 @@ from trade_rl.data.identity import (
     MARKET_DATASET_IDENTITY_SCHEMA_V7,
     MARKET_DATASET_IDENTITY_SCHEMA_V8,
     MARKET_DATASET_IDENTITY_SCHEMA_V9,
+    MARKET_DATASET_IDENTITY_SCHEMA_V10,
     parse_identity_json,
 )
 from trade_rl.data.market import MarketDataset
@@ -40,6 +41,7 @@ DATASET_ARTIFACT_SCHEMA: Final = "market_dataset_artifact_v3"
 DATASET_ARTIFACT_SCHEMA_V4: Final = "market_dataset_artifact_v4"
 DATASET_ARTIFACT_SCHEMA_V5: Final = "market_dataset_artifact_v5"
 DATASET_ARTIFACT_SCHEMA_V6: Final = "market_dataset_artifact_v6"
+DATASET_ARTIFACT_SCHEMA_V7: Final = "market_dataset_artifact_v7"
 _FIXED_ZIP_TIMESTAMP: Final = (1980, 1, 1, 0, 0, 0)
 
 
@@ -115,6 +117,7 @@ def _dataset_parts(
         MARKET_DATASET_IDENTITY_SCHEMA_V7,
         MARKET_DATASET_IDENTITY_SCHEMA_V8,
         MARKET_DATASET_IDENTITY_SCHEMA_V9,
+        MARKET_DATASET_IDENTITY_SCHEMA_V10,
     }:
         raise ValueError("unsupported market dataset identity schema")
     arrays: dict[str, np.ndarray] = {}
@@ -125,6 +128,11 @@ def _dataset_parts(
         if (
             item.name == "funding_price_rate"
             and identity_schema == MARKET_DATASET_IDENTITY_SCHEMA
+        ):
+            continue
+        if (
+            item.name == "session_open_at"
+            and identity_schema != MARKET_DATASET_IDENTITY_SCHEMA_V10
         ):
             continue
         if item.name == "native_clock":
@@ -143,6 +151,7 @@ def _dataset_parts(
         if item.name == "periods_per_year" and identity_schema in (
             MARKET_DATASET_IDENTITY_SCHEMA_V8,
             MARKET_DATASET_IDENTITY_SCHEMA_V9,
+            MARKET_DATASET_IDENTITY_SCHEMA_V10,
         ):
             if not isinstance(dataset.periods_per_year, Fraction):
                 raise ValueError("native identity requires exact frequency")
@@ -157,8 +166,9 @@ def _dataset_parts(
         MARKET_DATASET_IDENTITY_SCHEMA_V7,
         MARKET_DATASET_IDENTITY_SCHEMA_V8,
         MARKET_DATASET_IDENTITY_SCHEMA_V9,
+        MARKET_DATASET_IDENTITY_SCHEMA_V10,
     ) and (dataset.funding_price_rate is None):
-        raise ValueError("identity v7/v8/v9 requires funding_price_rate")
+        raise ValueError("event-priced identity requires funding_price_rate")
     return arrays, scalars
 
 
@@ -171,6 +181,8 @@ def _artifact_schema_for_identity(identity_schema: object) -> str:
         return DATASET_ARTIFACT_SCHEMA_V5
     if identity_schema == MARKET_DATASET_IDENTITY_SCHEMA_V9:
         return DATASET_ARTIFACT_SCHEMA_V6
+    if identity_schema == MARKET_DATASET_IDENTITY_SCHEMA_V10:
+        return DATASET_ARTIFACT_SCHEMA_V7
     raise ValueError("unsupported market dataset identity schema")
 
 
@@ -271,6 +283,7 @@ def _load_dataset_files_with_digest(
         DATASET_ARTIFACT_SCHEMA_V4,
         DATASET_ARTIFACT_SCHEMA_V5,
         DATASET_ARTIFACT_SCHEMA_V6,
+        DATASET_ARTIFACT_SCHEMA_V7,
     }:
         raise ValueError("unsupported dataset artifact schema")
     scalar_meta = dict(_mapping(manifest.get("dataset"), field="dataset"))
@@ -296,6 +309,7 @@ def _load_dataset_files_with_digest(
             DATASET_ARTIFACT_SCHEMA_V4,
             DATASET_ARTIFACT_SCHEMA_V5,
             DATASET_ARTIFACT_SCHEMA_V6,
+            DATASET_ARTIFACT_SCHEMA_V7,
         )
         and not has_funding_price_rate
     ):
@@ -355,6 +369,10 @@ def _restore_dataset(
         allowed.remove("funding_price_rate")
     if artifact_schema not in (DATASET_ARTIFACT_SCHEMA_V5, DATASET_ARTIFACT_SCHEMA_V6):
         allowed.remove("native_clock")
+    if artifact_schema != DATASET_ARTIFACT_SCHEMA_V7:
+        allowed.remove("session_open_at")
+    elif "session_open_at" not in arrays:
+        raise ValueError("v7 artifact requires session_open_at array")
     if set(kwargs) != allowed:
         missing = sorted(allowed - set(kwargs))
         extra = sorted(set(kwargs) - allowed)
@@ -368,6 +386,11 @@ def _restore_dataset(
             else execution_clock_from_payload
         )
         kwargs["native_clock"] = decoder(scalar_meta.get("native_clock"))
+    if artifact_schema in (
+        DATASET_ARTIFACT_SCHEMA_V5,
+        DATASET_ARTIFACT_SCHEMA_V6,
+        DATASET_ARTIFACT_SCHEMA_V7,
+    ):
         kwargs["periods_per_year"] = frequency_from_payload(
             scalar_meta.get("periods_per_year")
         )

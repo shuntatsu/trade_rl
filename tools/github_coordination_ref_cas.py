@@ -71,6 +71,8 @@ def _mapping(value: Any, name: str) -> dict[str, Any]:
 def _text(value: Any, name: str) -> str:
     if type(value) is not str or not value.strip():
         raise ValueError(f"{name} must be non-empty text")
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise ValueError(f"{name} must contain valid Unicode text")
     return value
 
 

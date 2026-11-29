@@ -247,11 +247,15 @@ def _require_native_execution_rows(
     )
     if np.any(unavailable):
         # Reuse the common row diagnostics for the earliest unavailable mark.
+        row_index = start_index + int(np.argmax(unavailable))
         _require_available_marks_at_row(
             dataset,
-            row_index=start_index + int(np.argmax(unavailable)),
+            row_index=row_index,
             selected_symbol_indices=tuple(range(dataset.n_symbols)),
         )
+        # SESSION has no NativeBarClock, so the legacy diagnostic can return
+        # for a timely timestamp whose information mask is explicitly false.
+        raise ValueError(f"native decision-time mark unavailable at row {row_index}")
     if (
         (
             not native_linear_carry

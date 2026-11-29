@@ -99,7 +99,7 @@
       "id": "market-dataset",
       "symbol": "trade_rl.data.market.MarketDataset",
       "kind": "class",
-      "source_sha256": "fb4991bf6dc5ba106be33e5206ebb52131d6d182377f6355c0ee31b0eafa8c2d",
+      "source_sha256": "a57851b8c1c05744920769b85158be6ce1323faa0060a8457a63d15f34da1543",
       "label_ja": "市場データの共通契約",
       "description_ja": "causalな市場配列、利用可能性、staleness、execution economics、dataset identityを一つの不変データ契約として保持し、timestampsと明示available_atのns範囲・精度をlosslessに検証します。constructor配列の欠損マスクと不明な所有元も正規化前に拒否します。経過時間の履歴・将来検索でも符号付きnsの範囲外を安全に扱います。",
       "variables": [],

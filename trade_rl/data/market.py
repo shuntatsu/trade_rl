@@ -312,25 +312,6 @@ class MarketDataset:
                 raise ValueError(
                     "native clock requires its exact rational annual frequency"
                 )
-            # A missing/unknown flag must not become true via NumPy's
-            # numeric-to-boolean coercion (including NaN). Preserve legacy
-            # constructor behavior outside the opt-in native contract.
-            for name in (
-                "tradable",
-                "feature_available",
-                "global_feature_available",
-                "borrow_available",
-                "asset_active",
-                "symbol_active",
-                "buy_allowed",
-                "sell_allowed",
-                "information_available",
-            ):
-                mask = getattr(self, name)
-                if mask is None and name not in ("tradable", "feature_available"):
-                    continue
-                if type(mask) is not np.ndarray or mask.dtype != np.dtype(np.bool_):
-                    raise ValueError(f"native clock requires boolean {name} evidence")
             if (
                 self.available_at is None
                 or self.funding_price_rate is None
@@ -348,9 +329,29 @@ class MarketDataset:
             calendar_kind is MarketCalendarKind.SESSION
             and self.funding_price_rate is not None
         ):
-            # Validate supplied event evidence before the int32/bool coercion.
-            # Event-priced sessions do not have a NativeBarClock, but their
-            # funding ledger must not inherit lossy legacy conversions.
+            # Event-priced sessions use the same strict supplied evidence as
+            # native clocks. NaN and numeric masks must not become true.
+            for name in (
+                "tradable",
+                "feature_available",
+                "global_feature_available",
+                "borrow_available",
+                "asset_active",
+                "symbol_active",
+                "buy_allowed",
+                "sell_allowed",
+                "information_available",
+            ):
+                mask = getattr(self, name)
+                if mask is None and name not in ("tradable", "feature_available"):
+                    continue
+                if type(mask) is not np.ndarray or mask.dtype != np.dtype(np.bool_):
+                    raise ValueError(
+                        f"native clock requires boolean {name} evidence"
+                        if self.native_clock is not None
+                        else f"event-priced session requires boolean {name} evidence"
+                    )
+            # Validate supplied funding evidence before the int32/bool coercion.
             if (
                 self.funding_event_count is not None
                 and (

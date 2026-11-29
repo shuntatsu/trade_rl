@@ -11,6 +11,7 @@ from typing import Any
 from tools.agent_repo.coordination.github_state import parse_status_comment
 from tools.branch_hygiene import BranchInfo, GitHubApi
 from tools.github_workflow_ref_guard import (
+    _valid_branch_name,
     _validated_branch_names,
     stable_workflow_branch_refs,
 )
@@ -129,8 +130,8 @@ def classify_ancestry(compare: dict[str, Any]) -> str:
 
 def _pull_identity(
     value: Any, repository: str
-) -> tuple[int, str, str, str, str | None]:
-    """Stable reference identity, ignoring mutable title/updated_at metadata."""
+) -> tuple[int, str, str, str, str | None, str]:
+    """Observed reference identity, including nonlocal heads before projection."""
     pr = _mapping(value, "open PR")
     number = _number(pr.get("number"), "PR number")
     head = _mapping(pr.get("head"), "PR head")
@@ -148,7 +149,7 @@ def _pull_identity(
         raise ValueError("PR base branch missing")
     base_sha = _sha(base.get("sha"), "PR base SHA")
     head_sha = _sha(head.get("sha"), "PR head SHA")
-    head_name: str | None = None
+    head_repository: str | None = None
     if "repo" not in head:
         raise ValueError("PR head repository is missing")
     head_repo = head["repo"]
@@ -160,12 +161,11 @@ def _pull_identity(
             or _REPOSITORY_FULL_NAME.fullmatch(head_full_name) is None
         ):
             raise ValueError("PR head repository requires a native nonblank name")
-        if head_full_name.casefold() == repository.casefold():
-            raw_name = head.get("ref")
-            if type(raw_name) is not str or not raw_name:
-                raise ValueError("local PR head branch missing")
-            head_name = raw_name
-    return number, head_sha, base_name, base_sha, head_name
+        head_repository = head_full_name.casefold()
+    head_ref = head.get("ref")
+    if type(head_ref) is not str or not _valid_branch_name(head_ref):
+        raise ValueError("PR head branch missing or malformed native ref")
+    return number, head_sha, base_name, base_sha, head_repository, head_ref
 
 
 class GitHubWorkApi:
@@ -273,16 +273,16 @@ def build_inventory(
 
     open_names = {default, "provenance/branch-retention"}
     pulls: list[dict[str, Any]] = []
-    pull_identities: list[tuple[int, str, str, str, str | None]] = []
+    pull_identities: list[tuple[int, str, str, str, str | None, str]] = []
     seen_pr_numbers: set[int] = set()
     for item in _native_rows(api.open_pulls(), "open PR roster"):
-        number, head_sha, base_name, base_sha, head_name = _pull_identity(
-            item, repository
-        )
+        identity = _pull_identity(item, repository)
+        number, head_sha, base_name, base_sha, head_repository, head_ref = identity
+        head_name = head_ref if head_repository == repository.casefold() else None
         if number in seen_pr_numbers:
             raise RuntimeError(f"duplicate open PR number: {number}")
         seen_pr_numbers.add(number)
-        pull_identities.append((number, head_sha, base_name, base_sha, head_name))
+        pull_identities.append(identity)
         if base_name not in branch_tips:
             raise RuntimeError(f"PR base ref is absent: #{number}")
         open_names.add(base_name)
@@ -356,9 +356,12 @@ def build_inventory(
     # The second/third Issue reads and full comment reread catch ordinary
     # changes before publication, but are not an atomic GitHub snapshot.
     def check_pull_roster() -> None:
-        if sorted(pull_identities) != sorted(
+        observed = [
             _pull_identity(item, repository)
             for item in _native_rows(api.open_pulls(), "open PR roster")
+        ]
+        if sorted(pull_identities, key=lambda row: row[0]) != sorted(
+            observed, key=lambda row: row[0]
         ):
             raise RuntimeError("open PR refs changed during inventory")
 

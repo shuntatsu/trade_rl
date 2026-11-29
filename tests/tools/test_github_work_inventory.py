@@ -1347,3 +1347,74 @@ def test_inventory_accepts_valid_unicode_and_sibling_refs_without_authority() ->
     assert report["workflow_activity_checked"] is False
     assert report["task_registry_complete"] is False
     assert report["cleanup_authorized"] is False
+
+
+@pytest.mark.parametrize("read_index", [2, 3])
+@pytest.mark.parametrize(
+    ("before_repo", "before_ref", "after_repo", "after_ref", "changed"),
+    [
+        ("other/fork", "feature/one", "other/fork", "feature/two", True),
+        ("other/fork", "feature/one", "another/fork", "feature/one", True),
+        ("other/fork", "feature/one", None, "feature/one", True),
+        (None, "feature/one", "other/fork", "feature/one", True),
+        (None, "feature/one", None, "feature/two", True),
+        ("other/fork", "feature/one", "other/fork", "feature/one", False),
+        ("other/fork", "feature/one", "OTHER/Fork", "feature/one", False),
+        (None, "feature/one", None, "feature/one", False),
+    ],
+)
+def test_nonlocal_pr_roster_preserves_observed_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    read_index: int,
+    before_repo: str | None,
+    before_ref: str,
+    after_repo: str | None,
+    after_ref: str,
+    changed: bool,
+) -> None:
+    api = FakeWorkApi()
+    pull_reads = 0
+
+    def read_pulls() -> list[dict[str, object]]:
+        nonlocal pull_reads
+        pull_reads += 1
+        repo, ref = (
+            (before_repo, before_ref)
+            if pull_reads < read_index
+            else (after_repo, after_ref)
+        )
+        return [
+            {
+                "number": 123,
+                "head": {
+                    "ref": ref,
+                    "sha": "d" * 40,
+                    "repo": None if repo is None else {"full_name": repo},
+                },
+                "base": {
+                    "ref": "main",
+                    "sha": "a" * 40,
+                    "repo": {"full_name": api.repository},
+                },
+            }
+        ]
+
+    def unexpected_compare(head_sha: str, main_sha: str) -> str:
+        raise AssertionError("nonlocal head cannot be compared as a local SHA")
+
+    monkeypatch.setattr(api, "open_pulls", read_pulls)
+    monkeypatch.setattr(api, "compare_head_to_main", unexpected_compare)
+    if changed:
+        with pytest.raises(RuntimeError, match="open PR refs changed"):
+            build_inventory(api, compare_prs=True)  # type: ignore[arg-type]
+        assert pull_reads == read_index
+    else:
+        report = build_inventory(api, compare_prs=True)  # type: ignore[arg-type]
+        assert report["open_pr_count"] == 1
+        assert report["pull_requests"][0]["head_ref"] is None
+        assert (
+            report["pull_requests"][0]["relation_to_main"] == "nonlocal_head_uncompared"
+        )
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False
+        assert pull_reads == 3

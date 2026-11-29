@@ -41,24 +41,25 @@ def test_incomplete_head_repository_is_rejected(fields: dict[str, object]) -> No
 
 
 @pytest.mark.parametrize(
-    ("repo", "expected_ref"),
+    ("repo", "expected_repository"),
     [
         pytest.param(None, None, id="explicitly-unavailable"),
-        pytest.param({"full_name": "other/fork"}, None, id="fork"),
+        pytest.param({"full_name": "other/fork"}, "other/fork", id="fork"),
         pytest.param(
-            {"full_name": "Shuntatsu/Trade_RL"}, "feature/current", id="local"
+            {"full_name": "Shuntatsu/Trade_RL"}, "shuntatsu/trade_rl", id="local"
         ),
     ],
 )
 def test_complete_head_repository_identity_is_preserved(
-    repo: dict[str, str] | None, expected_ref: str | None
+    repo: dict[str, str] | None, expected_repository: str | None
 ) -> None:
     assert _pull_identity(_pr({"repo": repo}), _REPOSITORY) == (
         123,
         "d" * 40,
         "main",
         "a" * 40,
-        expected_ref,
+        expected_repository,
+        "feature/current",
     )
 
 
@@ -102,16 +103,21 @@ def test_malformed_base_repository_name_fails_closed(full_name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("full_name", "expected_head"),
+    ("full_name", "expected_repository"),
     (
-        ("SHUNTATSU/TRADE_RL", "feature/current"),
-        ("organization-with-hyphen/repo.with.dot", None),
-        ("organization/repo_a-b", None),
+        ("SHUNTATSU/TRADE_RL", "shuntatsu/trade_rl"),
+        (
+            "organization-with-hyphen/repo.with.dot",
+            "organization-with-hyphen/repo.with.dot",
+        ),
+        ("organization/repo_a-b", "organization/repo_a-b"),
     ),
 )
 def test_native_ascii_repository_names_keep_local_and_fork_contract(
-    full_name: str, expected_head: str | None
+    full_name: str, expected_repository: str
 ) -> None:
     pull = _pr({"repo": {"full_name": full_name}})
-    actual_head = _pull_identity(pull, _REPOSITORY)[-1]
-    assert actual_head == expected_head
+    assert _pull_identity(pull, _REPOSITORY)[-2:] == (
+        expected_repository,
+        "feature/current",
+    )

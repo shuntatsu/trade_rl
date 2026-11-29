@@ -305,8 +305,17 @@ def _execute_stateful_orders_impl(
 
     executor._validate_native_fixed_configuration()
     native_fixed = dataset.native_clock is not None
-    if native_fixed or executor.native_session_linear_carry:
-        if executor._native_linear_carry:
+    if (
+        native_fixed
+        or executor.native_session_linear_carry
+        or executor.native_variable_session_spot
+    ):
+        if executor.native_variable_session_spot:
+            executor._require_variable_session_spot_window(
+                start_index=start_index, stop_index=start_index + bars
+            )
+            book.require_nonnegative_spot_cash()
+        elif executor._native_linear_carry:
             _require_native_execution_rows(
                 dataset,
                 start_index=start_index,

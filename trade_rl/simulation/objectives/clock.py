@@ -7,7 +7,11 @@ from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from typing import ClassVar, Literal
 
-from trade_rl._validation import _ordered_ns_durations, _require_nominal_session_seconds
+from trade_rl._validation import (
+    _ordered_ns_durations,
+    _require_nominal_session_seconds,
+    _require_session_open_grid,
+)
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.simulation.objectives.contract import _finite
 
@@ -166,16 +170,18 @@ class SessionFinancialClockContract:
 
     Boundaries include the initial mark and all processing closes. They are a
     declaration, not proof of venue calendar completeness. Nominal seconds
-    describe the processing bar, not the elapsed time between closes.
+    describe a fixed processing bar, not elapsed time between closes. A
+    variable-session declaration supplies every processing open instead.
     """
 
     boundaries_ns: tuple[int, ...]
-    nominal_bar_seconds: int
+    nominal_bar_seconds: int | None
     economic_horizon_seconds: int
     rollout_steps: int
     gamma: float
     gae_lambda: float
     reward_schema: Literal["equity_delta_v1"]
+    session_open_ns: tuple[int, ...] = ()
     _digest: str = dataclass_field(init=False, repr=False, compare=False)
 
     decision_interval_seconds: ClassVar[None] = None
@@ -184,7 +190,18 @@ class SessionFinancialClockContract:
 
     def __post_init__(self) -> None:
         durations = _ordered_ns_durations(self.boundaries_ns)
-        _require_nominal_session_seconds(self.nominal_bar_seconds, durations)
+        if type(self.session_open_ns) is not tuple:
+            raise ValueError("session open grid must be an immutable tuple")
+        if self.session_open_ns:
+            if self.nominal_bar_seconds is not None:
+                raise ValueError(
+                    "variable session excludes a nominal processing duration"
+                )
+            _require_session_open_grid(self.boundaries_ns, self.session_open_ns)
+        else:
+            if self.nominal_bar_seconds is None:
+                raise ValueError("variable session requires explicit opens")
+            _require_nominal_session_seconds(self.nominal_bar_seconds, durations)
         if (
             len(durations) < 2
             or any(x % 1_000_000_000 for x in self.boundaries_ns)
@@ -221,9 +238,18 @@ class SessionFinancialClockContract:
 
     def payload(self) -> dict[str, object]:
         return {
-            "schema": "session_financial_clock_v1",
+            "schema": (
+                "variable_session_financial_clock_v1"
+                if self.session_open_ns
+                else "session_financial_clock_v1"
+            ),
             "boundaries_ns": list(self.boundaries_ns),
             "nominal_bar_seconds": self.nominal_bar_seconds,
+            **(
+                {"session_open_ns": list(self.session_open_ns)}
+                if self.session_open_ns
+                else {}
+            ),
             "economic_horizon_seconds": self.economic_horizon_seconds,
             "rollout_steps": self.rollout_steps,
             "gamma": self.gamma,

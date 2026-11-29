@@ -136,6 +136,7 @@ def run_published_portfolio_inference_replay(
             stop_index=stop_index,
             expected_boundaries_ns=bound.clock.boundaries_ns,
             expected_nominal_bar_seconds=bound.clock.nominal_bar_seconds,
+            expected_session_open_ns=bound.clock.session_open_ns or None,
             initial_capital=resolved_capital,
             execution_cost=execution_cost,
             risk=PreTradeRisk(risk_config),

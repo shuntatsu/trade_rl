@@ -16,7 +16,11 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from trade_rl._validation import _ordered_ns_durations, require_sha256
+from trade_rl._validation import (
+    _ordered_ns_durations,
+    _require_session_open_grid,
+    require_sha256,
+)
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.data.market import MarketDataset
@@ -55,6 +59,16 @@ _SESSION_TRANSFORM_SCHEMA = "shared_portfolio_session_observation_transform_v2"
 _SESSION_CARRY_TRANSFORM_SCHEMA = (
     "shared_portfolio_session_linear_carry_observation_transform_v2"
 )
+_VARIABLE_SESSION_TRANSFORM_SCHEMA = (
+    "shared_portfolio_variable_session_observation_transform_v1"
+)
+_VARIABLE_SESSION_CARRY_TRANSFORM_SCHEMA = (
+    "shared_portfolio_variable_session_linear_carry_observation_transform_v1"
+)
+_VARIABLE_SESSION_TRANSFORM_SCHEMAS = (
+    _VARIABLE_SESSION_TRANSFORM_SCHEMA,
+    _VARIABLE_SESSION_CARRY_TRANSFORM_SCHEMA,
+)
 # JSON schema values may be unhashable before validation.
 _LEGACY_TRANSFORM_SCHEMAS = (
     "shared_portfolio_observation_transform_v1",
@@ -67,6 +81,9 @@ _LEGACY_TRANSFORM_SCHEMAS = (
 _LEGACY_TRANSFORMED_OBSERVATION_SCHEMA = "shared_portfolio_dict_transform_v1"
 _SESSION_RUNTIME_BINDING_SCHEMA = (
     "shared_portfolio_session_observation_runtime_binding_v1"
+)
+_VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA = (
+    "shared_portfolio_variable_session_observation_runtime_binding_v1"
 )
 _MONTH_RUNTIME_BINDING_SCHEMA = (
     "shared_portfolio_calendar_month_observation_runtime_binding_v1"
@@ -268,6 +285,22 @@ def _session_clock_boundaries(bound: BoundObjectiveClock) -> tuple[int, ...]:
     )
 
 
+def _session_clock_opens(bound: BoundObjectiveClock) -> tuple[int, ...]:
+    clock = bound.clock
+    return (
+        clock.session_open_ns
+        if isinstance(clock, SessionFinancialClockContract)
+        else ()
+    )
+
+
+def _session_payload_opens(value: dict[str, object]) -> tuple[int, ...]:
+    raw = value.get("session_open_ns")
+    if type(raw) is not list or not raw or any(type(x) is not int for x in raw):
+        raise ValueError("variable session payload requires native integer opens")
+    return tuple(raw)
+
+
 def _session_payload_boundaries(
     value: dict[str, object], schema: str
 ) -> tuple[int, ...]:
@@ -362,6 +395,7 @@ class PortfolioObservationRuntimeBinding:
     runtime_horizon_seconds: int
     native_interval_seconds: int | None
     session_boundaries_ns: tuple[int, ...] = ()
+    session_open_ns: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         for name in (
@@ -392,6 +426,10 @@ class PortfolioObservationRuntimeBinding:
             self.native_interval_seconds,
             session_boundaries_ns=self.session_boundaries_ns,
         )
+        if type(self.session_open_ns) is not tuple:
+            raise ValueError("session opens must be an immutable tuple")
+        if self.session_open_ns:
+            _require_session_open_grid(self.session_boundaries_ns, self.session_open_ns)
 
     @property
     def digest(self) -> str:
@@ -400,7 +438,9 @@ class PortfolioObservationRuntimeBinding:
     def to_payload(self) -> dict[str, object]:
         return {
             "schema": (
-                _SESSION_RUNTIME_BINDING_SCHEMA
+                _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA
+                if self.session_open_ns
+                else _SESSION_RUNTIME_BINDING_SCHEMA
                 if self.session_boundaries_ns
                 else _MONTH_RUNTIME_BINDING_SCHEMA
                 if self.native_interval_seconds is None
@@ -418,6 +458,11 @@ class PortfolioObservationRuntimeBinding:
             **(
                 {"session_boundaries_ns": list(self.session_boundaries_ns)}
                 if self.session_boundaries_ns
+                else {}
+            ),
+            **(
+                {"session_open_ns": list(self.session_open_ns)}
+                if self.session_open_ns
                 else {}
             ),
         }
@@ -438,11 +483,13 @@ class PortfolioObservationRuntimeBinding:
             "runtime_horizon_seconds",
             "native_interval_seconds",
         }
-        if (
-            isinstance(value, dict)
-            and value.get("schema") == _SESSION_RUNTIME_BINDING_SCHEMA
+        if isinstance(value, dict) and value.get("schema") in (
+            _SESSION_RUNTIME_BINDING_SCHEMA,
+            _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA,
         ):
             keys.add("session_boundaries_ns")
+            if value.get("schema") == _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA:
+                keys.add("session_open_ns")
         if not isinstance(value, dict) or set(value) != keys:
             raise ValueError("runtime binding payload has missing or extra fields")
         require_sha256(expected_digest, field="expected_digest")
@@ -452,11 +499,18 @@ class PortfolioObservationRuntimeBinding:
             raise ValueError("runtime binding payload is not canonical JSON") from error
         if payload_digest != expected_digest:
             raise ValueError("runtime binding payload digest differs")
+        variable = value["schema"] == _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA
+        session_opens = _session_payload_opens(value) if variable else ()
         session_boundaries = _session_payload_boundaries(
-            value, _SESSION_RUNTIME_BINDING_SCHEMA
+            value,
+            _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA
+            if variable
+            else _SESSION_RUNTIME_BINDING_SCHEMA,
         )
         expected_schema = (
-            _SESSION_RUNTIME_BINDING_SCHEMA
+            _VARIABLE_SESSION_RUNTIME_BINDING_SCHEMA
+            if session_opens
+            else _SESSION_RUNTIME_BINDING_SCHEMA
             if session_boundaries
             else _MONTH_RUNTIME_BINDING_SCHEMA
             if value["native_interval_seconds"] is None
@@ -475,6 +529,7 @@ class PortfolioObservationRuntimeBinding:
             runtime_horizon_seconds=value["runtime_horizon_seconds"],
             native_interval_seconds=value["native_interval_seconds"],
             session_boundaries_ns=session_boundaries,
+            session_open_ns=session_opens,
         )
 
     @classmethod
@@ -517,6 +572,12 @@ class PortfolioObservationRuntimeBinding:
             training_session
         ) != bool(runtime_session):
             raise ValueError("session runtime mode or training boundaries differ")
+        training_opens = _session_clock_opens(training_bound)
+        runtime_opens = _session_clock_opens(runtime_env.bound)
+        if transform.session_open_ns != training_opens or bool(training_opens) != bool(
+            runtime_opens
+        ):
+            raise ValueError("variable session runtime mode or training opens differ")
         if training_session:
             runtime_env._validate_native_learning_window()
             timestamps = runtime_env.dataset.timestamps[
@@ -527,6 +588,21 @@ class PortfolioObservationRuntimeBinding:
                 raise ValueError(
                     "session training boundaries differ from the runtime Dataset"
                 )
+            if training_opens:
+                opens = runtime_env.dataset.session_open_at
+                if (
+                    opens is None
+                    or tuple(
+                        int(x)
+                        for x in opens[
+                            transform.start_index : transform.stop_index + 1
+                        ].view(np.int64)
+                    )
+                    != training_opens
+                ):
+                    raise ValueError(
+                        "session training opens differ from the runtime Dataset"
+                    )
         if transform.native_fixed_linear_carry != runtime_env.native_fixed_linear_carry:
             raise ValueError(
                 "native fixed linear carry runtime mode differs from training"
@@ -572,6 +648,8 @@ class PortfolioObservationRuntimeBinding:
         runtime_clock.pop("economic_horizon_months", None)
         training_clock.pop("boundaries_ns", None)
         runtime_clock.pop("boundaries_ns", None)
+        training_clock.pop("session_open_ns", None)
+        runtime_clock.pop("session_open_ns", None)
         if canonical_json_bytes(training_clock) != canonical_json_bytes(runtime_clock):
             raise ValueError("runtime clock semantics differ from training")
 
@@ -628,6 +706,7 @@ class PortfolioObservationRuntimeBinding:
             runtime_horizon_seconds=runtime_env.bound.clock.economic_horizon_seconds,
             native_interval_seconds=runtime_env.bound.clock.decision_interval_seconds,
             session_boundaries_ns=runtime_session,
+            session_open_ns=runtime_opens,
         )
 
     def validate_environment(
@@ -815,6 +894,7 @@ class PortfolioObservationTransform:
     session_boundaries_ns: tuple[int, ...] = ()
     native_calendar_month_linear_carry: bool = False
     native_session_linear_carry: bool = False
+    session_open_ns: tuple[int, ...] = ()
     _session_digest: str | None = dataclass_field(
         init=False, repr=False, compare=False, default=None
     )
@@ -853,6 +933,10 @@ class PortfolioObservationTransform:
             self.native_interval_seconds,
             session_boundaries_ns=self.session_boundaries_ns,
         )
+        if type(self.session_open_ns) is not tuple:
+            raise ValueError("session opens must be an immutable tuple")
+        if self.session_open_ns:
+            _require_session_open_grid(self.session_boundaries_ns, self.session_open_ns)
         if type(self.native_fixed_linear_carry) is not bool:
             raise ValueError("native_fixed_linear_carry must be boolean")
         if self.native_fixed_linear_carry and (
@@ -1045,7 +1129,11 @@ class PortfolioObservationTransform:
     def to_payload(self) -> dict[str, object]:
         return {
             "schema": (
-                _SESSION_CARRY_TRANSFORM_SCHEMA
+                _VARIABLE_SESSION_CARRY_TRANSFORM_SCHEMA
+                if self.session_open_ns and self.native_session_linear_carry
+                else _VARIABLE_SESSION_TRANSFORM_SCHEMA
+                if self.session_open_ns
+                else _SESSION_CARRY_TRANSFORM_SCHEMA
                 if self.native_session_linear_carry
                 else _SESSION_TRANSFORM_SCHEMA
                 if self.session_boundaries_ns
@@ -1086,6 +1174,11 @@ class PortfolioObservationTransform:
             **(
                 {"session_boundaries_ns": list(self.session_boundaries_ns)}
                 if self.session_boundaries_ns
+                else {}
+            ),
+            **(
+                {"session_open_ns": list(self.session_open_ns)}
+                if self.session_open_ns
                 else {}
             ),
         }
@@ -1136,8 +1229,11 @@ class PortfolioObservationTransform:
         if isinstance(value, dict) and value.get("schema") in (
             _SESSION_TRANSFORM_SCHEMA,
             _SESSION_CARRY_TRANSFORM_SCHEMA,
+            *_VARIABLE_SESSION_TRANSFORM_SCHEMAS,
         ):
             keys.add("session_boundaries_ns")
+            if value.get("schema") in _VARIABLE_SESSION_TRANSFORM_SCHEMAS:
+                keys.add("session_open_ns")
         if not isinstance(value, dict) or set(value) != keys:
             raise ValueError("transform payload has missing or extra fields")
         require_sha256(expected_digest, field="expected_digest")
@@ -1151,15 +1247,30 @@ class PortfolioObservationTransform:
         native_calendar_month_linear_carry = (
             value["schema"] == _MONTH_CARRY_TRANSFORM_SCHEMA
         )
-        native_session_linear_carry = value["schema"] == _SESSION_CARRY_TRANSFORM_SCHEMA
-        session_boundaries = _session_payload_boundaries(
-            value,
-            _SESSION_CARRY_TRANSFORM_SCHEMA
-            if native_session_linear_carry
-            else _SESSION_TRANSFORM_SCHEMA,
+        native_session_linear_carry = value["schema"] in (
+            _SESSION_CARRY_TRANSFORM_SCHEMA,
+            _VARIABLE_SESSION_CARRY_TRANSFORM_SCHEMA,
         )
+        variable = value["schema"] in _VARIABLE_SESSION_TRANSFORM_SCHEMAS
+        session_opens = _session_payload_opens(value) if variable else ()
+        session_schema = (
+            (
+                _VARIABLE_SESSION_CARRY_TRANSFORM_SCHEMA
+                if native_session_linear_carry
+                else _VARIABLE_SESSION_TRANSFORM_SCHEMA
+            )
+            if variable
+            else (
+                _SESSION_CARRY_TRANSFORM_SCHEMA
+                if native_session_linear_carry
+                else _SESSION_TRANSFORM_SCHEMA
+            )
+        )
+        session_boundaries = _session_payload_boundaries(value, session_schema)
         expected_schema = (
-            _SESSION_CARRY_TRANSFORM_SCHEMA
+            session_schema
+            if session_opens
+            else _SESSION_CARRY_TRANSFORM_SCHEMA
             if native_session_linear_carry
             else _SESSION_TRANSFORM_SCHEMA
             if session_boundaries
@@ -1217,6 +1328,7 @@ class PortfolioObservationTransform:
                 reference_log_mark=tuple(value["reference_log_mark"]),
                 native_fixed_linear_carry=native_fixed_linear_carry,
                 session_boundaries_ns=session_boundaries,
+                session_open_ns=session_opens,
                 native_calendar_month_linear_carry=native_calendar_month_linear_carry,
                 native_session_linear_carry=native_session_linear_carry,
             )
@@ -1228,6 +1340,10 @@ class PortfolioObservationTransform:
             raise TypeError("environment must be SharedPortfolioGymEnv")
         if self.session_boundaries_ns != _session_clock_boundaries(env.bound):
             raise ValueError("session transform boundaries differ from the environment")
+        if self.session_open_ns != _session_clock_opens(env.bound):
+            raise ValueError(
+                "variable session transform opens differ from the environment"
+            )
         if self.session_boundaries_ns:
             env._validate_native_learning_window()
         if self.native_fixed_linear_carry != env.native_fixed_linear_carry:
@@ -1320,6 +1436,8 @@ class PortfolioObservationTransform:
                 runtime_binding.session_boundaries_ns
             ):
                 raise ValueError("session runtime binding mode differs")
+            if bool(self.session_open_ns) != bool(runtime_binding.session_open_ns):
+                raise ValueError("variable session runtime binding mode differs")
             if self.session_boundaries_ns:
                 endpoint = self.session_boundaries_ns[-1]
                 if runtime_binding.runtime_start_ns < endpoint or (
@@ -1883,6 +2001,7 @@ def fit_portfolio_observation_transform(
         reference_log_mark=reference_log_mark,
         native_fixed_linear_carry=env.native_fixed_linear_carry,
         session_boundaries_ns=_session_clock_boundaries(env.bound),
+        session_open_ns=_session_clock_opens(env.bound),
         native_calendar_month_linear_carry=env.native_calendar_month_linear_carry,
         native_session_linear_carry=env.native_session_linear_carry,
     )

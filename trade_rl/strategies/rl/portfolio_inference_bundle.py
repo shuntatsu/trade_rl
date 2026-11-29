@@ -46,6 +46,7 @@ from trade_rl.strategies.rl.portfolio_transform import (
     _datetime_ns,
     _native_timestamp_ns_after,
     _session_clock_boundaries,
+    _session_clock_opens,
 )
 
 _SOURCE_MODULES = (
@@ -98,6 +99,12 @@ _CARRY_TRAINING_CONTEXT_SCHEMA = (
 _SESSION_TRAINING_CONTEXT_SCHEMA = "shared_portfolio_session_training_context_v1"
 _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA = (
     "shared_portfolio_session_linear_carry_training_context_v1"
+)
+_VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA = (
+    "shared_portfolio_variable_session_training_context_v1"
+)
+_VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA = (
+    "shared_portfolio_variable_session_linear_carry_training_context_v1"
 )
 _MONTH_CARRY_TRAINING_CONTEXT_SCHEMA = (
     "shared_portfolio_calendar_month_linear_carry_training_context_v1"
@@ -557,7 +564,11 @@ def _clock_from_payload(
     | SessionFinancialClockContract
 ):
     clock = _strict_object(value, field="financial_clock")
-    if clock.get("schema") == "session_financial_clock_v1":
+    if clock.get("schema") in (
+        "session_financial_clock_v1",
+        "variable_session_financial_clock_v1",
+    ):
+        variable = clock["schema"] == "variable_session_financial_clock_v1"
         _exact_keys(
             clock,
             {
@@ -569,7 +580,8 @@ def _clock_from_payload(
                 "gamma",
                 "gae_lambda",
                 "reward_schema",
-            },
+            }
+            | ({"session_open_ns"} if variable else set()),
             field="session financial_clock",
         )
         boundaries = clock["boundaries_ns"]
@@ -580,10 +592,20 @@ def _clock_from_payload(
             or clock["reward_schema"] != "equity_delta_v1"
         ):
             raise ValueError("session clock reward schema is unsupported")
+        opens = clock.get("session_open_ns", [])
+        if type(opens) is not list or any(type(x) is not int for x in opens):
+            raise ValueError("variable session clock requires integer opens")
+        if variable and clock["nominal_bar_seconds"] is not None:
+            raise ValueError("variable session clock excludes nominal duration")
         session = SessionFinancialClockContract(
             boundaries_ns=tuple(boundaries),
-            nominal_bar_seconds=_strict_int(
-                clock["nominal_bar_seconds"], field="nominal_bar_seconds", minimum=1
+            session_open_ns=tuple(opens),
+            nominal_bar_seconds=(
+                None
+                if variable
+                else _strict_int(
+                    clock["nominal_bar_seconds"], field="nominal_bar_seconds", minimum=1
+                )
             ),
             economic_horizon_seconds=_strict_int(
                 clock["economic_horizon_seconds"],
@@ -733,18 +755,27 @@ def _validated_training_context(
         _MONTH_CARRY_TRAINING_CONTEXT_SCHEMA,
         _SESSION_TRAINING_CONTEXT_SCHEMA,
         _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
     ):
         raise ValueError("training context schema differs")
     native_fixed_linear_carry = context["schema"] == _CARRY_TRAINING_CONTEXT_SCHEMA
     native_calendar_month_linear_carry = (
         context["schema"] == _MONTH_CARRY_TRAINING_CONTEXT_SCHEMA
     )
-    native_session_linear_carry = (
-        context["schema"] == _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA
+    native_session_linear_carry = context["schema"] in (
+        _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
+    )
+    variable_session_context = context["schema"] in (
+        _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
     )
     session_context = context["schema"] in (
         _SESSION_TRAINING_CONTEXT_SCHEMA,
         _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
+        _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
     )
     declared_context = _strict_object(
         context["context"], field="training_context.context"
@@ -823,6 +854,10 @@ def _validated_training_context(
     bound = BoundObjectiveClock(objective, clock)
     if session_context != isinstance(clock, SessionFinancialClockContract):
         raise ValueError("session training context differs from its financial clock")
+    if variable_session_context != bool(_session_clock_opens(bound)):
+        raise ValueError(
+            "variable session training context differs from its open-grid clock"
+        )
     if native_calendar_month_linear_carry and not isinstance(
         clock, CalendarMonthFinancialClockContract
     ):
@@ -860,6 +895,7 @@ def _validated_training_context(
         or transform.objective_digest != objective.digest
         or transform.clock_digest != clock.digest
         or transform.session_boundaries_ns != _session_clock_boundaries(bound)
+        or transform.session_open_ns != _session_clock_opens(bound)
         or transform.native_fixed_linear_carry != native_fixed_linear_carry
         or transform.native_calendar_month_linear_carry
         != native_calendar_month_linear_carry

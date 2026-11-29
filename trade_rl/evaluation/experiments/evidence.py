@@ -129,14 +129,26 @@ class EvidenceSet:
             raise ArtifactIntegrityError(str(error)) from error
         if self.schema_version != _EVIDENCE_SCHEMA:
             raise ArtifactIntegrityError("unsupported EvidenceSet schema")
-        if len(self.ppo_seeds) < 2 or len(set(self.ppo_seeds)) != len(self.ppo_seeds):
-            raise ArtifactIntegrityError("EvidenceSet seed roster must be unique")
-        if any(
-            isinstance(seed, bool) or not isinstance(seed, int) or seed < 0
-            for seed in self.ppo_seeds
+        # Validate before hashing, unpacking or comparing: equality alone
+        # conflates booleans/floats with integers and mutable rows can drift.
+        if type(self.ppo_seeds) is not tuple or any(
+            type(seed) is not int or seed < 0 for seed in self.ppo_seeds
         ):
             raise ArtifactIntegrityError(
-                "EvidenceSet seeds must be non-negative integers"
+                "EvidenceSet seeds must be a native integer tuple"
+            )
+        if len(self.ppo_seeds) < 2 or len(set(self.ppo_seeds)) != len(self.ppo_seeds):
+            raise ArtifactIntegrityError("EvidenceSet seed roster must be unique")
+        if type(self.run_digests) is not tuple or any(
+            type(row) is not tuple
+            or len(row) != 2
+            or type(row[0]) is not int
+            or row[0] < 0
+            or type(row[1]) is not str
+            for row in self.run_digests
+        ):
+            raise ArtifactIntegrityError(
+                "EvidenceSet run digest roster must contain immutable integer/string pairs"
             )
         if tuple(seed for seed, _ in self.run_digests) != self.ppo_seeds:
             raise ArtifactIntegrityError(
@@ -779,6 +791,18 @@ def _read_manifest(root: Path) -> dict[str, object]:
 def _parse_evidence(
     manifest: dict[str, object],
 ) -> tuple[EvidenceSet, dict[str, object]]:
+    # All supported writers emit this exact v1 field roster. Unknown members
+    # would otherwise be dropped before the semantic fingerprint is checked.
+    if set(manifest) != {
+        "schema_version",
+        "fingerprint",
+        "semantic_config_digest",
+        "ppo_seeds",
+        "run_digests",
+        "research_context_digest",
+        "semantic_config",
+    }:
+        raise ArtifactIntegrityError("EvidenceSet manifest has missing or extra fields")
     semantic_config = manifest.get("semantic_config")
     seeds_raw = manifest.get("ppo_seeds")
     run_digests_raw = manifest.get("run_digests")
@@ -799,8 +823,13 @@ def _parse_evidence(
 
     run_digests: list[tuple[int, str]] = []
     for entry in run_digests_raw:
-        if not isinstance(entry, dict):
-            raise ArtifactIntegrityError("EvidenceSet run digest entry is malformed")
+        if not isinstance(entry, dict) or set(entry) != {
+            "ppo_seed",
+            "artifact_digest",
+        }:
+            raise ArtifactIntegrityError(
+                "EvidenceSet run digest entry has missing or extra fields"
+            )
         seed = entry.get("ppo_seed")
         digest = entry.get("artifact_digest")
         if (

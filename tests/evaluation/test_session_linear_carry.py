@@ -366,3 +366,55 @@ def test_signed_session_refuses_numeric_funding_due_before_actor(raw_due):
     with pytest.raises(ValueError, match="boolean due flags"):
         _run(_dataset(values), policy)
     assert not policy.calls
+
+
+@pytest.mark.parametrize(
+    ("field", "shape"),
+    [
+        ("tradable", (6, 1)),
+        ("feature_available", (6, 1, 2)),
+        ("global_feature_available", (6, 1)),
+        ("borrow_available", (6, 1)),
+        ("asset_active", (6, 1)),
+        ("symbol_active", (6, 1)),
+        ("buy_allowed", (6, 1)),
+        ("sell_allowed", (6, 1)),
+        ("information_available", (6, 1)),
+    ],
+)
+def test_event_priced_session_refuses_numeric_boolean_evidence(field, shape):
+    values = _session_values()
+    values[field] = np.full(shape, np.nan)
+    policy = _HoldAfterEntry(-1)
+    with pytest.raises(ValueError, match=f"boolean {field} evidence"):
+        _run(_dataset(values), policy)
+    assert not policy.calls
+
+
+@pytest.mark.parametrize("row", [0, 2, 5])
+@pytest.mark.parametrize("entrypoint", ["explicit", "direct"])
+def test_signed_session_refuses_unavailable_on_time_row_before_actor(row, entrypoint):
+    values = _session_values()
+    mask = np.ones((6, 1), dtype=bool)
+    mask[row, 0] = False
+    values["information_available"] = mask
+    dataset = _dataset(values)
+    assert dataset.available_at[row, 0] == dataset.timestamps[row]
+    assert not dataset.resolved_array("information_available")[row, 0]
+    policy = _HoldAfterEntry(-1)
+    with pytest.raises(ValueError, match="mark unavailable"):
+        if entrypoint == "explicit":
+            _run(dataset, policy)
+        else:
+            run_shared_portfolio_replay(
+                dataset,
+                policy,
+                start_index=0,
+                stop_index=5,
+                initial_capital=1000,
+                execution_cost=_cost(),
+                settle_terminal_position=True,
+                capture_ledger_evidence=True,
+                native_session_linear_carry=True,
+            )
+    assert not policy.calls

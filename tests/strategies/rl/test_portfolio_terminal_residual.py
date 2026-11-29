@@ -277,7 +277,7 @@ def test_unrepresentable_terminal_residual_cost_fails_closed(price, volume, chan
     )
     book = BookState(
         quantities=np.ones(1),
-        cash=1000.0,
+        cash=1000.0 - price,
         mark_prices=np.array([price]),
         peak_value=1000.0,
     )
@@ -295,3 +295,27 @@ def test_unrepresentable_terminal_residual_cost_fails_closed(price, volume, chan
     )
     assert control.total_exit_cost == 0.0
     assert control.symbols[0].method == "modelled_taker_exit"
+
+
+def test_representable_subnormal_terminal_residual_cost_is_not_erased() -> None:
+    from trade_rl.data.contracts import VolumeUnit
+
+    price = 1e-120
+    dataset = replace(
+        _portfolio_dataset(
+            close=np.full((6, 1), price), volume=np.full((6, 1), 1e100)
+        ),
+        volume_units=(VolumeUnit.QUOTE_NOTIONAL,),
+    )
+    book = BookState(
+        quantities=np.ones(1),
+        cash=1000.0 - price,
+        mark_prices=np.array([price]),
+        peak_value=1000.0,
+    )
+    executor = MarketExecutor(
+        dataset, replace(ExecutionCostConfig.zero(), fee_rate=1e-200)
+    )
+    valued = terminal_residual_exit_cost(executor, book, row_index=5)
+    assert valued.total_exit_cost == 1e-320
+    assert valued.symbols[0].method == "modelled_taker_exit"

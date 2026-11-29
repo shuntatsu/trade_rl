@@ -409,3 +409,73 @@ def test_native_dataset_requires_explicit_required_masks(field):
     values[field] = None
     with pytest.raises(ValueError, match="native.*boolean"):
         MarketDataset(**values)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "root_key",
+        "schema",
+        "dataset",
+        "stop",
+        "kind",
+        "clock_proxy",
+        "clock_key",
+        "clock_kind",
+        "frequency_proxy",
+        "frequency_key",
+        "frequency_value",
+        "elapsed_value",
+    ],
+)
+def test_native_fixed_return_payload_rejects_non_native_members(mutation):
+    from types import MappingProxyType
+
+    from trade_rl.evaluation.native_fixed_returns import (
+        load_native_fixed_return_payload,
+        native_fixed_return_payload,
+    )
+
+    class TextAlias(str):
+        pass
+
+    class IntAlias(int):
+        pass
+
+    dataset = MarketDataset(**native_values()).with_content_identity()
+    returns = ReturnSeries((-0.0, 0.125), ReturnKind.BASE_BAR, Fraction(365, 7))
+    payload = native_fixed_return_payload(dataset, returns, start_index=1)
+    decoded = load_native_fixed_return_payload(dataset, json.loads(json.dumps(payload)))
+    assert decoded == returns
+    assert np.signbit(decoded.values[0])
+    if mutation == "root_key":
+        payload = {TextAlias(k) if k == "kind" else k: v for k, v in payload.items()}
+    elif mutation in {"schema", "dataset", "kind"}:
+        key = {"schema": "schema_version", "dataset": "dataset_id", "kind": "kind"}[
+            mutation
+        ]
+        payload[key] = TextAlias(payload[key])
+    elif mutation == "stop":
+        payload["stop_index"] = IntAlias(payload["stop_index"])
+    elif mutation == "clock_proxy":
+        payload["clock"] = MappingProxyType(payload["clock"])
+    elif mutation == "clock_key":
+        payload["clock"] = {TextAlias(k): v for k, v in payload["clock"].items()}
+    elif mutation == "clock_kind":
+        payload["clock"]["kind"] = TextAlias(payload["clock"]["kind"])
+    elif mutation == "frequency_proxy":
+        payload["periods_per_year"] = MappingProxyType(payload["periods_per_year"])
+    elif mutation == "frequency_key":
+        payload["periods_per_year"] = {
+            TextAlias(k): v for k, v in payload["periods_per_year"].items()
+        }
+    elif mutation == "frequency_value":
+        payload["periods_per_year"]["numerator"] = IntAlias(365)
+    elif mutation == "elapsed_value":
+        payload["elapsed_years"]["denominator"] = IntAlias(
+            payload["elapsed_years"]["denominator"]
+        )
+    else:
+        pytest.fail(f"unknown mutation {mutation}")
+    with pytest.raises(ValueError):
+        load_native_fixed_return_payload(dataset, payload)

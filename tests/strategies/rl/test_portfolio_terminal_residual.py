@@ -254,3 +254,44 @@ def test_terminal_minimum_notional_change_cannot_reward_a_free_mark() -> None:
     assert state["settlement_status"] == "unsettled_residual"
     assert state["terminal_residual_exit_cost"] == pytest.approx(200.0)
     assert sum(rewards) == pytest.approx(-0.2)
+
+
+@pytest.mark.parametrize(
+    ("price", "volume", "changes"),
+    [
+        (1e-200, 1e200, {"impact_rate": 1e200}),
+        (1e-100, 1e100, {"impact_rate": 1e-300}),
+        (100.0, 1000.0, {"fee_rate": 1e-200, "multiplier": 1e-200}),
+        (1e-200, 1e100, {"fee_rate": 1e-200}),
+        (100.0, 1000.0, {"fee_rate": 1e308, "multiplier": 1e308}),
+    ],
+)
+def test_unrepresentable_terminal_residual_cost_fails_closed(price, volume, changes):
+    from trade_rl.data.contracts import VolumeUnit
+
+    dataset = replace(
+        _portfolio_dataset(
+            close=np.full((6, 1), price), volume=np.full((6, 1), volume)
+        ),
+        volume_units=(VolumeUnit.QUOTE_NOTIONAL,),
+    )
+    book = BookState(
+        quantities=np.ones(1),
+        cash=1000.0,
+        mark_prices=np.array([price]),
+        peak_value=1000.0,
+    )
+    executor = MarketExecutor(dataset, replace(ExecutionCostConfig.zero(), **changes))
+    before = book.portfolio_value
+    with pytest.raises(
+        ValueError, match="terminal residual .*cost|terminal residual .*participation"
+    ):
+        terminal_residual_exit_cost(executor, book, row_index=5)
+    assert book.exact_quantities == (Fraction(1),)
+    assert book.portfolio_value == before
+
+    control = terminal_residual_exit_cost(
+        MarketExecutor(dataset, ExecutionCostConfig.zero()), book, row_index=5
+    )
+    assert control.total_exit_cost == 0.0
+    assert control.symbols[0].method == "modelled_taker_exit"

@@ -38,12 +38,12 @@ from trade_rl.data.market import MarketDataset
 from trade_rl.simulation.accounting import BookState
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.execution import ExecutionCostConfig, MarketExecutor
+from trade_rl.simulation.liquidity import _TOLERANCE as _LIQUIDITY_TOLERANCE
 from trade_rl.simulation.liquidity import (
     LiquidityPriority,
     LiquidityRequest,
     allocate_symbol_capacity,
 )
-from trade_rl.simulation.liquidity import _TOLERANCE as _LIQUIDITY_TOLERANCE
 from trade_rl.simulation.quantities import exact_quantity, project_quantity
 
 TERMINAL_RESIDUAL_EXIT_COST_SCHEMA = "terminal_residual_exit_cost_v1"

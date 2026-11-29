@@ -93,10 +93,13 @@ def test_short_gap_raw_debt_is_reconstructed_from_actual_fill_event() -> None:
     terminal = executor.execute_orders(
         entry.book, entry.order_book, (), start_index=1, bars=2
     )
-    assert terminal.book.portfolio_value == float(equity)
-    assert terminal.book.cash == float(equity)
+    # The non-event forced close is a costed taker close of 5 @ 400.
+    forced_close_fee = Decimal("5") * Decimal("400") * Decimal("0.002")
+    assert terminal.book.portfolio_value == float(equity - forced_close_fee)
+    assert terminal.book.cash == float(equity - forced_close_fee)
     assert terminal.book.exact_quantities == (Fraction(0),)
-    assert terminal.book.total_cost == float(fee)
+    assert terminal.book.total_cost == float(fee + forced_close_fee)
+    assert terminal.interval_cost == float(forced_close_fee)
     assert not any(
         event.event_type in {"filled", "partial_fill"}
         for event in terminal.order_events
@@ -154,10 +157,12 @@ def test_cross_symbol_debt_uses_only_first_realized_fill_in_event_ledger() -> No
     assert fee == Decimal("1500")
     assert quantities == (Decimal("5"), Decimal("0"))
     assert count == 1
+    # The non-event forced close of 5 @ 100 is charged the same fee rate.
+    forced_close_fee = Decimal("5") * Decimal("100") * Decimal("3")
     assert result.fill_count == count
-    assert result.interval_cost == float(fee)
-    assert result.book.cash == float(equity)
-    assert result.book.portfolio_value == float(equity)
+    assert result.interval_cost == float(fee + forced_close_fee)
+    assert result.book.cash == float(equity - forced_close_fee)
+    assert result.book.portfolio_value == float(equity - forced_close_fee)
     assert result.book.exact_quantities == (Fraction(0), Fraction(0))
     assert result.order_book.active_orders == ()
 

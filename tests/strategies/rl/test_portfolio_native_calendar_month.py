@@ -141,7 +141,7 @@ def test_monthly_gym_uses_actual_close_and_settles():
     transform = fit_portfolio_observation_transform(env)
     assert transform.native_interval_seconds is None
     payload = transform.to_payload()
-    assert payload["schema"] != "shared_portfolio_observation_transform_v1"
+    assert payload["schema"] != "shared_portfolio_observation_transform_v2"
     assert (
         PortfolioObservationTransform.from_payload(
             payload, expected_digest=transform.digest
@@ -322,7 +322,7 @@ def test_monthly_clock_rejects_invalid_fields(field, value):
 @pytest.mark.parametrize(
     "change",
     [
-        {"schema": "shared_portfolio_observation_transform_v1"},
+        {"schema": "shared_portfolio_observation_transform_v2"},
         {"economic_horizon_seconds": 150 * 86400},
         {"objective_start_ns": 1704067200000000001},
         {"native_interval_seconds": 30 * 86400},

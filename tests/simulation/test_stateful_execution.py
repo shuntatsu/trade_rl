@@ -996,6 +996,7 @@ def test_later_symbol_fill_preserves_prior_symbol_fill_mark_for_margin() -> None
     high = open_price.copy()
     high[1:, 0] = 120.0
     low = open_price.copy()
+    low[1:, 1] = 90.0
     close = open_price.copy()
     close[1:, 0] = 120.0
     dataset = MarketDataset(
@@ -1076,11 +1077,17 @@ def test_later_symbol_fill_preserves_prior_symbol_fill_mark_for_margin() -> None
         bars=1,
     )
 
-    np.testing.assert_allclose(result.book.quantities, [10.0, 5.0])
-    np.testing.assert_allclose(result.book.mark_prices, [120.0, 100.0])
-    assert result.book.cash == pytest.approx(-700.0)
-    assert result.book.portfolio_value == pytest.approx(1_000.0)
-    assert result.termination_reason is None
+    # After the later MARKET fill the STOP symbol keeps its 120 fill mark:
+    # equity 1000 >= 0.56 * 1700, so the fill-time check must not liquidate.
+    # (Valuing it at the open 100 would breach and force-close at [100, 100],
+    # leaving cash 800.) The post-fill book then breaches at its adverse
+    # intrabar lows [100, 90]: -700 + 1000 + 450 = 750 < 0.56 * 1450, and the
+    # zero-cost forced close fills at those lows.
+    assert result.fill_count == 2
+    np.testing.assert_allclose(result.book.quantities, [0.0, 0.0])
+    assert result.book.cash == pytest.approx(750.0)
+    assert result.book.portfolio_value == pytest.approx(750.0)
+    assert result.termination_reason == "margin_call"
 
 
 def test_processing_bar_volume_not_preceding_bar_controls_capacity() -> None:

@@ -19,6 +19,7 @@ from gymnasium import spaces
 from trade_rl._validation import _ordered_ns_durations, require_sha256
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
+from trade_rl.data.market import MarketDataset
 from trade_rl.risk.pretrade import PreTradeRiskConfig
 from trade_rl.simulation.accounting import EconomicTerminationReason
 from trade_rl.simulation.execution import ExecutionCostConfig
@@ -41,16 +42,29 @@ from trade_rl.strategies.rl.ppo_normalization import (
     fit_ppo_feature_normalizer,
 )
 
-PORTFOLIO_OBSERVATION_TRANSFORM_SCHEMA = "shared_portfolio_observation_transform_v1"
-_MONTH_TRANSFORM_SCHEMA = "shared_portfolio_calendar_month_observation_transform_v1"
-_CARRY_TRANSFORM_SCHEMA = "shared_portfolio_fixed_linear_carry_observation_transform_v1"
+# v2 anchors the account mark channel on the fit-start mark. v1 centred it on
+# the mean log mark over the whole actor fit window, so each training
+# observation encoded where the price sat relative to its future average.
+PORTFOLIO_OBSERVATION_TRANSFORM_SCHEMA = "shared_portfolio_observation_transform_v2"
+_MONTH_TRANSFORM_SCHEMA = "shared_portfolio_calendar_month_observation_transform_v2"
+_CARRY_TRANSFORM_SCHEMA = "shared_portfolio_fixed_linear_carry_observation_transform_v2"
 _MONTH_CARRY_TRANSFORM_SCHEMA = (
-    "shared_portfolio_calendar_month_linear_carry_observation_transform_v1"
+    "shared_portfolio_calendar_month_linear_carry_observation_transform_v2"
 )
-_SESSION_TRANSFORM_SCHEMA = "shared_portfolio_session_observation_transform_v1"
+_SESSION_TRANSFORM_SCHEMA = "shared_portfolio_session_observation_transform_v2"
 _SESSION_CARRY_TRANSFORM_SCHEMA = (
-    "shared_portfolio_session_linear_carry_observation_transform_v1"
+    "shared_portfolio_session_linear_carry_observation_transform_v2"
 )
+# JSON schema values may be unhashable before validation.
+_LEGACY_TRANSFORM_SCHEMAS = (
+    "shared_portfolio_observation_transform_v1",
+    "shared_portfolio_calendar_month_observation_transform_v1",
+    "shared_portfolio_fixed_linear_carry_observation_transform_v1",
+    "shared_portfolio_calendar_month_linear_carry_observation_transform_v1",
+    "shared_portfolio_session_observation_transform_v1",
+    "shared_portfolio_session_linear_carry_observation_transform_v1",
+)
+_LEGACY_TRANSFORMED_OBSERVATION_SCHEMA = "shared_portfolio_dict_transform_v1"
 _SESSION_RUNTIME_BINDING_SCHEMA = (
     "shared_portfolio_session_observation_runtime_binding_v1"
 )
@@ -63,7 +77,7 @@ PORTFOLIO_OBSERVATION_RUNTIME_BINDING_SCHEMA = (
 PORTFOLIO_SCENARIO_OBSERVATION_RUNTIME_BINDING_SCHEMA = (
     "shared_portfolio_scenario_observation_runtime_binding_v2"
 )
-PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA = "shared_portfolio_dict_transform_v1"
+PORTFOLIO_TRANSFORMED_OBSERVATION_SCHEMA = "shared_portfolio_dict_transform_v2"
 PORTFOLIO_TRANSFORMED_OBSERVATION_KEYS = PORTFOLIO_GYM_OBSERVATION_KEYS
 
 _FLOAT_KEYS = (
@@ -123,7 +137,7 @@ _PORTFOLIO_OUTPUT_FIELDS = (
 _ACCOUNT_OUTPUT_FIELDS = (
     "signed_marked_notional_over_initial_capital",
     "weight",
-    "log_mark_relative_to_fit_geometric_mean",
+    "log_mark_relative_to_fit_start_mark",
     "log_contract_multiplier",
 )
 _CLOCK_OUTPUT_FIELDS = (
@@ -298,6 +312,25 @@ def _log_marked_notional(
     if not math.isfinite(magnitude):
         raise ValueError(f"{field} is not finite")
     return math.copysign(magnitude, quantity)
+
+
+def _fit_start_log_marks(dataset: MarketDataset, index: int) -> tuple[float, ...]:
+    """Return the log mark of the first actor row, observable at that row.
+
+    The account mark channel is ``log(mark_t) - log(mark_fit_start)``. Its
+    anchor row is never after any decision row the transform serves: training
+    decisions start there and forward runtimes start at or after the training
+    stop, so the channel is point-in-time for every observation.
+    """
+
+    marks = np.asarray(dataset.resolved_array("mark_price")[index], dtype=np.float64)
+    if (
+        marks.shape != (dataset.n_symbols,)
+        or not np.isfinite(marks).all()
+        or np.any(marks <= 0.0)
+    ):
+        raise ValueError("fit-start mark prices must be finite and positive")
+    return tuple(math.log(float(mark)) for mark in marks)
 
 
 def _risk_payload(config: PreTradeRiskConfig) -> dict[str, object]:
@@ -580,6 +613,7 @@ class PortfolioObservationRuntimeBinding:
             transform.start_index,
             transform.agent_stop_index,
         )
+        transform.validate_reference_marks(runtime_env.dataset)
         runtime_agent_stop = (
             runtime_env.stop_index - runtime_env.execution_cost.order_latency_bars - 1
         )
@@ -776,8 +810,7 @@ class PortfolioObservationTransform:
     global_mean: tuple[float, ...]
     global_scale: tuple[float, ...]
     global_usable_counts: tuple[int, ...]
-    reference_log_price_mean: tuple[float, ...]
-    reference_price_counts: tuple[int, ...]
+    reference_log_mark: tuple[float, ...]
     native_fixed_linear_carry: bool = False
     session_boundaries_ns: tuple[int, ...] = ()
     native_calendar_month_linear_carry: bool = False
@@ -889,20 +922,12 @@ class PortfolioObservationTransform:
             for count in counts
         ):
             raise ValueError("global usable counts must be within the fit scope")
-        reference_means = tuple(
-            _finite_real(value, field="reference_log_price_mean")
-            for value in self.reference_log_price_mean
+        reference_marks = tuple(
+            _finite_real(value, field="reference_log_mark")
+            for value in self.reference_log_mark
         )
-        reference_counts = tuple(self.reference_price_counts)
-        if len(reference_means) != len(symbols) or len(reference_counts) != len(
-            symbols
-        ):
-            raise ValueError("reference price statistics must match symbols")
-        fit_count = self.agent_stop_index - self.start_index
-        if any(
-            type(count) is not int or count != fit_count for count in reference_counts
-        ):
-            raise ValueError("reference price counts must cover actor training rows")
+        if len(reference_marks) != len(symbols):
+            raise ValueError("reference log marks must match symbols")
         for name in (
             "bound_digest",
             "objective_digest",
@@ -924,8 +949,7 @@ class PortfolioObservationTransform:
         object.__setattr__(self, "global_mean", means)
         object.__setattr__(self, "global_scale", scales)
         object.__setattr__(self, "global_usable_counts", counts)
-        object.__setattr__(self, "reference_log_price_mean", reference_means)
-        object.__setattr__(self, "reference_price_counts", reference_counts)
+        object.__setattr__(self, "reference_log_mark", reference_marks)
         # The immutable session grid must not be rehashed on every decision.
         if self.session_boundaries_ns:
             object.__setattr__(
@@ -1058,8 +1082,7 @@ class PortfolioObservationTransform:
             "global_mean": list(self.global_mean),
             "global_scale": list(self.global_scale),
             "global_usable_counts": list(self.global_usable_counts),
-            "reference_log_price_mean": list(self.reference_log_price_mean),
-            "reference_price_counts": list(self.reference_price_counts),
+            "reference_log_mark": list(self.reference_log_mark),
             **(
                 {"session_boundaries_ns": list(self.session_boundaries_ns)}
                 if self.session_boundaries_ns
@@ -1098,9 +1121,18 @@ class PortfolioObservationTransform:
             "global_mean",
             "global_scale",
             "global_usable_counts",
-            "reference_log_price_mean",
-            "reference_price_counts",
+            "reference_log_mark",
         }
+        if isinstance(value, dict) and (
+            value.get("schema") in _LEGACY_TRANSFORM_SCHEMAS
+            or value.get("output_schema") == _LEGACY_TRANSFORMED_OBSERVATION_SCHEMA
+        ):
+            raise ValueError(
+                "legacy observation transform is refused: its account mark "
+                "channel was centred on the full actor-fit-window mean log mark, "
+                "which leaks future prices into training observations; refit the "
+                "transform and retrain the policy"
+            )
         if isinstance(value, dict) and value.get("schema") in (
             _SESSION_TRANSFORM_SCHEMA,
             _SESSION_CARRY_TRANSFORM_SCHEMA,
@@ -1154,8 +1186,7 @@ class PortfolioObservationTransform:
             "global_mean",
             "global_scale",
             "global_usable_counts",
-            "reference_log_price_mean",
-            "reference_price_counts",
+            "reference_log_mark",
         )
         if any(type(value[key]) is not list for key in sequence_keys):
             raise ValueError("transform sequences must be JSON arrays")
@@ -1183,8 +1214,7 @@ class PortfolioObservationTransform:
                 global_mean=tuple(value["global_mean"]),
                 global_scale=tuple(value["global_scale"]),
                 global_usable_counts=tuple(value["global_usable_counts"]),
-                reference_log_price_mean=tuple(value["reference_log_price_mean"]),
-                reference_price_counts=tuple(value["reference_price_counts"]),
+                reference_log_mark=tuple(value["reference_log_mark"]),
                 native_fixed_linear_carry=native_fixed_linear_carry,
                 session_boundaries_ns=session_boundaries,
                 native_calendar_month_linear_carry=native_calendar_month_linear_carry,
@@ -1257,6 +1287,15 @@ class PortfolioObservationTransform:
             self.start_index,
             self.agent_stop_index,
         )
+        self.validate_reference_marks(env.dataset)
+
+    def validate_reference_marks(self, dataset: MarketDataset) -> None:
+        """Require the serialized anchor to be the Dataset's fit-start mark."""
+
+        if dataset.dataset_id != self.source_dataset_id:
+            raise ValueError("reference log mark Dataset binding differs")
+        if self.reference_log_mark != _fit_start_log_marks(dataset, self.start_index):
+            raise ValueError("reference log mark differs from the fit-start mark")
 
     def transform_observation(
         self,
@@ -1610,7 +1649,7 @@ class PortfolioObservationTransform:
                     field="account marked notional",
                 ),
                 float(weight),
-                math.log(float(mark)) - self.reference_log_price_mean[index],
+                math.log(float(mark)) - self.reference_log_mark[index],
                 math.log(float(multiplier)),
             )
         return output
@@ -1817,12 +1856,7 @@ def fit_portfolio_observation_transform(
         scales.append(scale if scale > 1e-12 else 1.0)
         counts.append(int(selected.size))
 
-    marks = np.asarray(dataset.resolved_array("mark_price"), dtype=np.float64)
-    log_means = tuple(
-        math.fsum(math.log(float(mark)) for mark in marks[start:agent_stop, symbol])
-        / (agent_stop - start)
-        for symbol in symbols
-    )
+    reference_log_mark = _fit_start_log_marks(dataset, start)
     profile = env.market_order_profile
     return PortfolioObservationTransform(
         source_dataset_id=dataset.dataset_id,
@@ -1846,8 +1880,7 @@ def fit_portfolio_observation_transform(
         global_mean=tuple(means),
         global_scale=tuple(scales),
         global_usable_counts=tuple(counts),
-        reference_log_price_mean=log_means,
-        reference_price_counts=(agent_stop - start,) * dataset.n_symbols,
+        reference_log_mark=reference_log_mark,
         native_fixed_linear_carry=env.native_fixed_linear_carry,
         session_boundaries_ns=_session_clock_boundaries(env.bound),
         native_calendar_month_linear_carry=env.native_calendar_month_linear_carry,

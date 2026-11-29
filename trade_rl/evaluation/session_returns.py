@@ -115,7 +115,8 @@ def run_session_elapsed_portfolio_replay(
     start_index: int,
     stop_index: int,
     expected_boundaries_ns: tuple[int, ...],
-    expected_nominal_bar_seconds: int,
+    expected_nominal_bar_seconds: int | None = None,
+    expected_session_open_ns: tuple[int, ...] | None = None,
     initial_capital: float,
     execution_cost: ExecutionCostConfig,
     risk: PreTradeRisk | None = None,
@@ -132,7 +133,9 @@ def run_session_elapsed_portfolio_replay(
     admits verified contract-unit data with one declared funding event per
     processing close, available borrow, and the same deterministic restrictions
     as native calendar carry. Only complete settled windows with whole-second
-    nominal processing bars are admitted.
+    processing bars are admitted. A variable session Dataset requires signed
+    carry and independently pinned opens for all rows in the declared window
+    (including the initial row), instead of a nominal processing duration.
     """
     boundaries = _preflight_session_execution_window(
         dataset,
@@ -141,6 +144,7 @@ def run_session_elapsed_portfolio_replay(
         stop_index=stop_index,
         expected_boundaries_ns=expected_boundaries_ns,
         expected_nominal_bar_seconds=expected_nominal_bar_seconds,
+        expected_session_open_ns=expected_session_open_ns,
         native_session_linear_carry=native_session_linear_carry,
     )
     replay = run_shared_portfolio_replay(

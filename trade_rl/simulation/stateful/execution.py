@@ -227,7 +227,7 @@ def _require_native_execution_rows(
         raise ValueError("native execution window is outside the Dataset")
     span = slice(start_index, stop_index + 1)
     processing = slice(start_index + 1, stop_index + 1)
-    if native_session_linear_carry:
+    if native_session_linear_carry and not dataset.native_variable_session:
         nominal_hours = dataset.bar_hours
         seconds = nominal_hours * 3600
         if not math.isfinite(seconds):

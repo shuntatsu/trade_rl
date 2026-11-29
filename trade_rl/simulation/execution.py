@@ -291,6 +291,7 @@ def _runtime_execution_policy_digest(
     native_fixed_linear_carry: bool = False,
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
+    variable_session_opens: bool = False,
 ) -> str:
     """Single owner of the historical native digest composition."""
     if market_order_profile_digest is not None:
@@ -361,6 +362,14 @@ def _runtime_execution_policy_digest(
                     if native_session_linear_carry
                     else "post_open_short_mark_actual_act365f"
                 ),
+            }
+        )
+    if variable_session_opens:
+        digest = content_digest(
+            {
+                "schema_version": "variable_session_open_execution_v1",
+                "base_policy_digest": digest,
+                "duration_semantics": "explicit_utc_open_gap_and_processing_act365f",
             }
         )
     return digest
@@ -437,6 +446,7 @@ def runtime_execution_policy_digest(
     native_fixed_linear_carry: bool = False,
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
+    variable_session_opens: bool = False,
 ) -> str:
     """Compute native execution identity from independently admitted metadata.
 
@@ -460,6 +470,10 @@ def runtime_execution_policy_digest(
         raise ValueError("native_fixed_linear_carry must be boolean")
     if type(native_calendar_month_linear_carry) is not bool:
         raise ValueError("native_calendar_month_linear_carry must be boolean")
+    if type(variable_session_opens) is not bool or (
+        variable_session_opens and not native_session_linear_carry
+    ):
+        raise ValueError("variable session opens require signed session linear carry")
     if native_fixed_linear_carry and native_calendar_month_linear_carry:
         raise ValueError("fixed and calendar month linear carry modes are exclusive")
     _require_session_carry_mode(
@@ -524,6 +538,7 @@ def runtime_execution_policy_digest(
         native_fixed_linear_carry=native_fixed_linear_carry,
         native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         native_session_linear_carry=native_session_linear_carry,
+        variable_session_opens=variable_session_opens,
     )
 
 
@@ -631,8 +646,9 @@ def _preflight_session_execution_window(
     start_index: int,
     stop_index: int,
     expected_boundaries_ns: tuple[int, ...],
-    expected_nominal_bar_seconds: int,
+    expected_nominal_bar_seconds: int | None,
     native_session_linear_carry: bool = False,
+    expected_session_open_ns: tuple[int, ...] | None = None,
 ) -> tuple[int, ...]:
     """Match a caller-established session grid before entering execution."""
     if (
@@ -655,9 +671,40 @@ def _preflight_session_execution_window(
     durations = _ordered_ns_durations(expected_boundaries_ns)
     if boundaries != expected_boundaries_ns:
         raise ValueError("session Dataset differs from the expected boundary sequence")
-    _require_nominal_session_seconds(expected_nominal_bar_seconds, durations)
-    if dataset.bar_hours != expected_nominal_bar_seconds / 3600:
-        raise ValueError("session nominal processing duration differs from the Dataset")
+    if dataset.native_variable_session:
+        if native_session_linear_carry is not True:
+            raise ValueError("variable session currently requires signed linear carry")
+        if expected_nominal_bar_seconds is not None:
+            raise ValueError("variable session excludes a nominal processing duration")
+        if (
+            type(expected_session_open_ns) is not tuple
+            or any(type(x) is not int for x in expected_session_open_ns)
+            or len(expected_session_open_ns) != len(boundaries)
+        ):
+            raise ValueError(
+                "variable session requires an independent session open sequence"
+            )
+        assert dataset.session_open_at is not None
+        opens = tuple(
+            int(x)
+            for x in dataset.session_open_at[start_index : stop_index + 1].view(
+                np.int64
+            )
+        )
+        if opens != expected_session_open_ns:
+            raise ValueError("session open sequence differs from the Dataset")
+    else:
+        if expected_session_open_ns is not None:
+            raise ValueError(
+                "session open sequence requires an explicit variable session Dataset"
+            )
+        if expected_nominal_bar_seconds is None:
+            raise ValueError("session nominal processing duration is required")
+        _require_nominal_session_seconds(expected_nominal_bar_seconds, durations)
+        if dataset.bar_hours != expected_nominal_bar_seconds / 3600:
+            raise ValueError(
+                "session nominal processing duration differs from the Dataset"
+            )
     if type(execution_cost) is not ExecutionCostConfig:
         raise ValueError("expected explicit session execution cost")
     if type(native_session_linear_carry) is not bool:
@@ -715,13 +762,13 @@ def _require_session_linear_carry_dataset(dataset: MarketDataset) -> None:
         or dataset.calendar_kind is not MarketCalendarKind.SESSION
         or dataset.native_clock is not None
         or not dataset.identity_verified
-        or dataset.nominal_bar_hours is None
+        or (dataset.nominal_bar_hours is None and not dataset.native_variable_session)
         or dataset.funding_price_rate is None
         or any(unit is not VolumeUnit.CONTRACTS for unit in dataset.volume_units)
     ):
         raise ValueError(
             "native session linear carry requires a verified session contract-unit Dataset "
-            "with explicit nominal bar duration and event-price rates"
+            "with explicit processing duration and event-price rates"
         )
 
 
@@ -753,6 +800,10 @@ def _preflight_native_learning_execution_window(
     market_order_profile_present: bool = False,
 ) -> None:
     """Refuse unsupported native learning inputs before reserving work."""
+    if dataset.native_variable_session:
+        raise ValueError(
+            "variable session learning requires a separate explicit clock contract"
+        )
     if (
         type(native_calendar_month) is not bool
         or native_calendar_month != dataset.native_calendar_month
@@ -837,6 +888,8 @@ class MarketExecutor:
             native_fixed_linear_carry=native_fixed_linear_carry,
             native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         )
+        if dataset.native_variable_session and not native_session_linear_carry:
+            raise ValueError("variable session requires signed session linear carry")
         if native_session_linear_carry:
             if strict_spot_cash:
                 raise ValueError("native session linear carry excludes strict Spot")
@@ -900,6 +953,7 @@ class MarketExecutor:
                 bool,
                 bool,
                 bool,
+                bool,
             ]
             | None
         ) = None
@@ -957,6 +1011,11 @@ class MarketExecutor:
         )
 
     def _validate_native_fixed_configuration(self) -> None:
+        if (
+            self.dataset.native_variable_session
+            and not self.native_session_linear_carry
+        ):
+            raise ValueError("variable session requires signed session linear carry")
         if (
             self._native_fixed_dataset is not None
             and self.dataset is not self._native_fixed_dataset
@@ -1959,7 +2018,11 @@ class MarketExecutor:
 
     @property
     def execution_policy_digest(self) -> str:
-        if self.native_calendar_month_linear_carry or self.native_session_linear_carry:
+        if (
+            self.native_calendar_month_linear_carry
+            or self.native_session_linear_carry
+            or self.dataset.native_variable_session
+        ):
             self._validate_native_fixed_configuration()
         trigger_fraction_snapshot = tuple(
             f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"
@@ -1981,6 +2044,7 @@ class MarketExecutor:
             self.native_fixed_linear_carry,
             self.native_calendar_month_linear_carry,
             self.native_session_linear_carry,
+            self.dataset.native_variable_session,
         )
         previous_inputs = self._execution_policy_digest_cache_inputs
         cached_digest = self._execution_policy_digest_cache
@@ -1997,6 +2061,7 @@ class MarketExecutor:
             and previous_inputs[7] == self.native_fixed_linear_carry
             and previous_inputs[8] == self.native_calendar_month_linear_carry
             and previous_inputs[9] == self.native_session_linear_carry
+            and previous_inputs[10] == self.dataset.native_variable_session
         ):
             return cached_digest
 
@@ -2014,6 +2079,7 @@ class MarketExecutor:
             native_fixed_linear_carry=self.native_fixed_linear_carry,
             native_calendar_month_linear_carry=self.native_calendar_month_linear_carry,
             native_session_linear_carry=self.native_session_linear_carry,
+            variable_session_opens=self.dataset.native_variable_session,
         )
 
         self._execution_policy_digest_cache_inputs = cache_inputs
@@ -2198,6 +2264,8 @@ class MarketExecutor:
         return compatibility
 
     def liquidate_at_close(self, book: BookState, *, index: int) -> ExecutionResult:
+        if self.dataset.native_variable_session:
+            raise ValueError("variable session requires next-open stateful settlement")
         if self.dataset.native_clock is not None:
             raise ValueError(
                 "native fixed execution requires next-open stateful settlement"

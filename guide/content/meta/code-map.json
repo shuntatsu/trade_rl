@@ -50,7 +50,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "66e40b65ace9647ae8690fc99289d2eb7f040f780bef13953fb2d75ee79f345e"
+      "sha256": "034a0b1a69276c94fe7697010a95b39763a84e4f89df77747898c12492ff4cb7"
     },
     {
       "path": "docs/architecture/package-boundaries.md",
@@ -99,7 +99,7 @@
       "id": "market-dataset",
       "symbol": "trade_rl.data.market.MarketDataset",
       "kind": "class",
-      "source_sha256": "a57851b8c1c05744920769b85158be6ce1323faa0060a8457a63d15f34da1543",
+      "source_sha256": "752b8fbbb426a14533db014f8be4e9649c4b22274ba20c5c04e36b0a2a45199e",
       "label_ja": "市場データの共通契約",
       "description_ja": "causalな市場配列、利用可能性、staleness、execution economics、dataset identityを一つの不変データ契約として保持し、timestampsと明示available_atのns範囲・精度をlosslessに検証します。constructor配列の欠損マスクと不明な所有元も正規化前に拒否します。経過時間の履歴・将来検索でも符号付きnsの範囲外を安全に扱います。",
       "variables": [],
@@ -240,7 +240,7 @@
       "id": "market-executor",
       "symbol": "trade_rl.simulation.execution.MarketExecutor",
       "kind": "class",
-      "source_sha256": "751cd573adb3f98889cd2882f1404b866433f28b0106f18b00a72a1fb82c013c",
+      "source_sha256": "eadad577e06f26025810c56033315d57a7acb55f320943b7b6215a24e7b27ca7",
       "label_ja": "約定・会計の所有者",
       "description_ja": "注文、fill、各種コスト、資金調達、borrow、margin、BookState更新を共通の経済モデルで処理します。約定に紐づく非ゼロの料率・費用が浮動小数点の境界でゼロになる場合は帳簿更新前に拒否し、真のゼロ費用や正の極小費用は区別します。 任意のfill_cash_observerは旧ledgerとは別に、実約定直前・直後のcash・exact quantity・費用を通知し、非注文cash flowは含みません。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],

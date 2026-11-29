@@ -35,7 +35,7 @@ from fractions import Fraction
 import numpy as np
 
 from trade_rl.data.market import MarketDataset
-from trade_rl.simulation.accounting import BookState
+from trade_rl.simulation.accounting import BookState, _require_market_book_contract
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.execution import ExecutionCostConfig, MarketExecutor
 from trade_rl.simulation.liquidity import _TOLERANCE as _LIQUIDITY_TOLERANCE
@@ -246,16 +246,11 @@ def terminal_residual_exit_cost(
         or not 0 <= row_index < dataset.n_bars
     ):
         raise ValueError("row_index must be a Dataset row")
-    position_values = np.asarray(book.position_values, dtype=np.float64)
     multipliers = dataset.resolved_array("contract_multipliers")
-    # Mark notionals and exit capacity must describe the same account universe.
-    if position_values.shape != (dataset.n_symbols,):
-        raise ValueError("book quantities do not match market symbols")
-    book_multipliers = book.contract_multipliers
-    if book_multipliers is None or not np.array_equal(book_multipliers, multipliers):
-        raise ValueError(
-            "book contract_multipliers do not match market contract_multipliers"
-        )
+    _require_market_book_contract(
+        book, n_symbols=dataset.n_symbols, contract_multipliers=multipliers
+    )
+    position_values = np.asarray(book.position_values, dtype=np.float64)
     opens = dataset.open[row_index]
     fee_rates = dataset.resolved_array("fee_rate")[row_index]
     taker_fee_rates = dataset.resolved_array("taker_fee_rate")[row_index]

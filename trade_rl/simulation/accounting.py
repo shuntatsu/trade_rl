@@ -183,6 +183,19 @@ def _project_drawdown(
     return projected_peak, projected_drawdown
 
 
+def _require_market_book_contract(
+    book: BookState, *, n_symbols: int, contract_multipliers: np.ndarray
+) -> None:
+    """Refuse account vectors belonging to different market dimensions or units."""
+    if book.quantities.shape != (n_symbols,):
+        raise ValueError("book quantities do not match market symbols")
+    book_multipliers = book.contract_multipliers
+    if book_multipliers is None or not np.array_equal(
+        book_multipliers, contract_multipliers
+    ):
+        raise ValueError("book contract multipliers do not match market dataset")
+
+
 class SpotCashAdmissionError(ValueError):
     """A proposed native fill cannot be funded by the strict spot book."""
 

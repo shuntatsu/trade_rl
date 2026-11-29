@@ -1032,12 +1032,21 @@ def test_reconciliation_preserves_scalar_repository_node_id(node_id: str) -> Non
     [
         ("node_id", ""),
         ("node_id", "\ud800"),
+        ("node_id", "\udfff"),
+        ("node_id", "\ud800\udc00"),
         ("name", ""),
         ("name", "\ud800"),
+        ("name", "\udfff"),
+        ("name", "\ud800\udc00"),
         ("size_in_bytes", True),
         ("size_in_bytes", -1),
         ("expired", 0),
         ("digest", "invalid"),
+        ("digest", "sha256:" + "A" * 64),
+        ("digest", "sha256:" + "a" * 63),
+        ("digest", "sha256:" + "a" * 65),
+        ("digest", "sha512:" + "a" * 64),
+        ("digest", 123),
     ],
 )
 def test_artifact_metadata_must_match_producer_contract(
@@ -1080,7 +1089,9 @@ def test_artifact_distinct_ids_and_nodes_with_same_name_still_hold() -> None:
     assert result["cleanup_authorized"] is False
 
 
-@pytest.mark.parametrize("field", ["node_id", "name", "size_in_bytes", "expired"])
+@pytest.mark.parametrize(
+    "field", ["node_id", "name", "size_in_bytes", "expired", "digest"]
+)
 def test_missing_artifact_metadata_refuses(field: str) -> None:
     e = _evidence()
     del e["artifacts"][0]["artifacts"][0][field]  # type: ignore[index]

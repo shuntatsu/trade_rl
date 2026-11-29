@@ -17,7 +17,7 @@ from tools.github_coordination_registry_snapshot import (
     _valid_node_id,
     validate_coordination_ref,
 )
-from tools.github_workflow_artifacts import _artifact_metadata
+from tools.github_workflow_artifacts import validate_artifact_metadata
 from tools.github_workflow_attempts import (
     validate_attempt_job_states,
     validate_workflow_state,
@@ -295,7 +295,7 @@ def inspect_expired_lease_evidence(
         ):
             raise ValueError("artifact count differs from supplied roster")
         for art in entries:
-            metadata = _artifact_metadata(art)
+            metadata = validate_artifact_metadata(art)
             aid = metadata["id"]
             node_id = metadata["node_id"]
             if aid in artifact_ids:

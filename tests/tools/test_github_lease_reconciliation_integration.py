@@ -158,7 +158,10 @@ def test_real_lease_head_drift_refuses_even_with_stable_inventory() -> None:
         )
 
 
-def test_native_producer_observations_with_jobs_and_artifacts_still_hold() -> None:
+@pytest.mark.parametrize("digest_mode", ["present", "null", "absent"])
+def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
+    digest_mode: str,
+) -> None:
     from copy import deepcopy
 
     from tools.github_workflow_artifacts import observe_workflow_artifacts
@@ -204,6 +207,11 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold() -> No
         },
     }
 
+    if digest_mode == "absent":
+        del artifact["digest"]
+    elif digest_mode == "null":
+        artifact["digest"] = None
+
     class WorkflowGet:
         def _request_json(
             self, method: str, suffix: str, *, query: dict[str, str] | None = None
@@ -225,6 +233,7 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold() -> No
     artifacts = observe_workflow_artifacts(
         api, expected_repository=REPOSITORY, run_id=run_id
     )
+    assert artifacts["artifacts"][0]["digest"] == artifact.get("digest")
     report = inspect_expired_lease_evidence(
         snapshot,
         lease,
@@ -245,3 +254,15 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold() -> No
         "cleanup_authorized",
     ):
         assert report[flag] is False
+
+    del artifacts["artifacts"][0]["digest"]
+    with pytest.raises(ValueError, match="artifact digest"):
+        inspect_expired_lease_evidence(
+            snapshot,
+            lease,
+            inventory,
+            expected_main_sha=BASE,
+            attempts=[attempt],
+            artifacts=[artifacts],
+            now=NOW,
+        )

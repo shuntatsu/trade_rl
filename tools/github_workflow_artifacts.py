@@ -11,7 +11,7 @@ import argparse
 import json
 import os
 import re
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypedDict
 
 from tools.github_workflow_attempts import _scalar_text, validate_workflow_state
 from tools.github_workflow_ref_guard import _valid_branch_name
@@ -103,8 +103,16 @@ def _run(api: ArtifactReadApi, run_id: int, repository_id: int) -> _Run:
     )
 
 
-def _artifact_metadata(raw: Any) -> dict[str, Any]:
-    item = _mapping(raw, "artifact")
+class ArtifactMetadata(TypedDict):
+    id: int
+    node_id: str
+    name: str
+    size_in_bytes: int
+    expired: bool
+    digest: str | None
+
+
+def _artifact_metadata(item: dict[str, Any]) -> ArtifactMetadata:
     artifact_id = _positive(item.get("id"), "artifact id")
     node_id = _scalar_text(item.get("node_id"), "artifact node_id")
     name = _scalar_text(item.get("name"), "artifact name")
@@ -129,7 +137,15 @@ def _artifact_metadata(raw: Any) -> dict[str, Any]:
     }
 
 
-def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
+def validate_artifact_metadata(raw: object) -> ArtifactMetadata:
+    """Validate a producer observation; an unknown digest must be explicit null."""
+    item = _mapping(raw, "artifact")
+    if "digest" not in item:
+        raise ValueError("artifact digest is missing from observation")
+    return _artifact_metadata(item)
+
+
+def _artifact(raw: Any, run: _Run) -> ArtifactMetadata:
     item = _mapping(raw, "artifact")
     metadata = _artifact_metadata(item)
     origin = _mapping(item.get("workflow_run"), "artifact workflow identity")
@@ -150,9 +166,9 @@ def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
     return metadata
 
 
-def _scan_artifacts(api: ArtifactReadApi, run: _Run) -> list[dict[str, Any]]:
+def _scan_artifacts(api: ArtifactReadApi, run: _Run) -> list[ArtifactMetadata]:
     endpoint = f"actions/runs/{run.run_id}/artifacts"
-    artifacts: list[dict[str, Any]] = []
+    artifacts: list[ArtifactMetadata] = []
     seen: set[int] = set()
     seen_nodes: set[str] = set()
     expected_total: int | None = None

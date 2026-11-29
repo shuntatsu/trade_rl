@@ -103,7 +103,7 @@ def _run(api: ArtifactReadApi, run_id: int, repository_id: int) -> _Run:
     )
 
 
-def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
+def _artifact_metadata(raw: Any) -> dict[str, Any]:
     item = _mapping(raw, "artifact")
     artifact_id = _positive(item.get("id"), "artifact id")
     node_id = _scalar_text(item.get("node_id"), "artifact node_id")
@@ -119,6 +119,19 @@ def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
         type(digest) is not str or not _DIGEST.fullmatch(digest)
     ):
         raise ValueError("artifact digest is malformed")
+    return {
+        "id": artifact_id,
+        "node_id": node_id,
+        "name": name,
+        "size_in_bytes": size,
+        "expired": expired,
+        "digest": digest,
+    }
+
+
+def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
+    item = _mapping(raw, "artifact")
+    metadata = _artifact_metadata(item)
     origin = _mapping(item.get("workflow_run"), "artifact workflow identity")
     origin_branch = origin.get("head_branch")
     origin_sha = origin.get("head_sha")
@@ -134,14 +147,7 @@ def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
         or origin_sha != run.sha
     ):
         raise ValueError("artifact workflow identity differs from pinned run")
-    return {
-        "id": artifact_id,
-        "node_id": node_id,
-        "name": name,
-        "size_in_bytes": size,
-        "expired": expired,
-        "digest": digest,
-    }
+    return metadata
 
 
 def _scan_artifacts(api: ArtifactReadApi, run: _Run) -> list[dict[str, Any]]:

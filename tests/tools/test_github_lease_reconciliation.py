@@ -128,7 +128,16 @@ def _evidence() -> dict[str, object]:
         "scope": "single_run_all_attempts_current_artifacts",
         "artifact_metadata_double_read": True,
         "artifact_count": 1,
-        "artifacts": [{"id": 21, "name": "receipt"}],
+        "artifacts": [
+            {
+                "id": 21,
+                "node_id": "A_21",
+                "name": "receipt",
+                "size_in_bytes": 128,
+                "expired": False,
+                "digest": None,
+            }
+        ],
         "artifact_attempt_binding_verified": False,
         "artifact_bytes_verified": False,
         "artifact_history_complete": False,
@@ -1016,3 +1025,78 @@ def test_reconciliation_preserves_scalar_repository_node_id(node_id: str) -> Non
     expected = _inspect(e)
     e["snapshot"].repository_node_id = node_id  # type: ignore[attr-defined]
     assert _inspect(e) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("node_id", ""),
+        ("node_id", "\ud800"),
+        ("name", ""),
+        ("name", "\ud800"),
+        ("size_in_bytes", True),
+        ("size_in_bytes", -1),
+        ("expired", 0),
+        ("digest", "invalid"),
+    ],
+)
+def test_artifact_metadata_must_match_producer_contract(
+    field: str, value: object
+) -> None:
+    e = _evidence()
+    e["artifacts"][0]["artifacts"][0][field] = value  # type: ignore[index]
+    with pytest.raises(ValueError, match=field):
+        _inspect(e)
+
+
+def test_duplicate_artifact_node_id_across_distinct_ids_refuses() -> None:
+    e = _evidence()
+    report = e["artifacts"][0]  # type: ignore[index]
+    second = deepcopy(report["artifacts"][0])
+    second["id"] = 22
+    report["artifacts"].append(second)
+    report["artifact_count"] = 2
+    with pytest.raises(ValueError, match="duplicate artifact node_id"):
+        _inspect(e)
+
+
+def test_artifact_distinct_ids_and_nodes_with_same_name_still_hold() -> None:
+    e = _evidence()
+    report = e["artifacts"][0]  # type: ignore[index]
+    second = deepcopy(report["artifacts"][0])
+    second.update(
+        id=22,
+        node_id="A_22",
+        size_in_bytes=0,
+        expired=True,
+        digest="sha256:" + "f" * 64,
+    )
+    report["artifacts"].append(second)
+    report["artifact_count"] = 2
+    result = _inspect(e)
+    assert result["sampled_artifact_ids"] == [21, 22]
+    assert result["decision"] == "HOLD"
+    assert result["lease_reassignment_authorized"] is False
+    assert result["cleanup_authorized"] is False
+
+
+@pytest.mark.parametrize("field", ["node_id", "name", "size_in_bytes", "expired"])
+def test_missing_artifact_metadata_refuses(field: str) -> None:
+    e = _evidence()
+    del e["artifacts"][0]["artifacts"][0][field]  # type: ignore[index]
+    with pytest.raises(ValueError, match=field):
+        _inspect(e)
+
+
+def test_duplicate_artifact_node_id_across_run_observations_refuses() -> None:
+    e = _evidence()
+    second_run = deepcopy(e["attempts"][0])  # type: ignore[index]
+    second_run["run_id"] = RUN + 1
+    second_run["jobs"][0]["id"] = 111
+    e["attempts"].append(second_run)  # type: ignore[index]
+    second_artifact = deepcopy(e["artifacts"][0])  # type: ignore[index]
+    second_artifact["run_id"] = RUN + 1
+    second_artifact["artifacts"][0]["id"] = 22
+    e["artifacts"].append(second_artifact)  # type: ignore[index]
+    with pytest.raises(ValueError, match="duplicate artifact node_id"):
+        _inspect(e)

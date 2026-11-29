@@ -17,6 +17,7 @@ from tools.github_coordination_registry_snapshot import (
     _valid_node_id,
     validate_coordination_ref,
 )
+from tools.github_workflow_artifacts import _artifact_metadata
 from tools.github_workflow_attempts import (
     validate_attempt_job_states,
     validate_workflow_state,
@@ -244,6 +245,7 @@ def inspect_expired_lease_evidence(
 
     artifact_runs: dict[int, Mapping[str, Any]] = {}
     artifact_ids: set[int] = set()
+    artifact_node_ids: set[str] = set()
     artifact_repository_id: int | None = None
     for raw in _rows(artifacts, "artifact observations"):
         item = _object(raw, "artifact observation")
@@ -293,10 +295,15 @@ def inspect_expired_lease_evidence(
         ):
             raise ValueError("artifact count differs from supplied roster")
         for art in entries:
-            aid = _id(_object(art, "artifact").get("id"), "artifact id")
+            metadata = _artifact_metadata(art)
+            aid = metadata["id"]
+            node_id = metadata["node_id"]
             if aid in artifact_ids:
                 raise ValueError("duplicate artifact id across runs")
+            if node_id in artifact_node_ids:
+                raise ValueError("duplicate artifact node_id across runs")
             artifact_ids.add(aid)
+            artifact_node_ids.add(node_id)
         artifact_runs[run] = item
     if set(artifact_runs) != set(pairs):
         raise ValueError("attempt run has no matched artifact observation")

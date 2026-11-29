@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import re
-from typing import Any
+from typing import Any, TypeGuard
 
 from tools.agent_repo.coordination.github_state import parse_status_comment
 from tools.branch_hygiene import BranchInfo, GitHubApi
@@ -40,6 +40,12 @@ def _number(value: Any, name: str) -> int:
     return value
 
 
+def _scalar_text(value: Any) -> TypeGuard[str]:
+    return type(value) is str and not any(
+        0xD800 <= ord(character) <= 0xDFFF for character in value
+    )
+
+
 def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, int, str]:
     """Fix Issue identity, current state and comment count for later readback."""
 
@@ -59,7 +65,7 @@ def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, in
     count = issue.get("comments")
     updated_at = issue.get("updated_at")
     if (
-        type(node_id) is not str
+        not _scalar_text(node_id)
         or not node_id.strip()
         or type(state) is not str
         or state != "open"
@@ -67,7 +73,7 @@ def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, in
         raise ValueError("open Issue identity or state is invalid")
     if type(count) is not int or count < 0 or count > _MAX_TASK_ISSUE_COMMENTS:
         raise ValueError("open Issue comments count is invalid or unbounded")
-    if type(updated_at) is not str or not updated_at.strip():
+    if not _scalar_text(updated_at) or not updated_at.strip():
         raise ValueError("open Issue updated_at is missing")
     return (number, issue_id, node_id, state, count, updated_at)
 
@@ -93,8 +99,8 @@ def _comment_snapshot(
         body = comment.get("body")
         updated_at = comment.get("updated_at")
         if (
-            type(body) is not str
-            or type(updated_at) is not str
+            not _scalar_text(body)
+            or not _scalar_text(updated_at)
             or not updated_at.strip()
         ):
             raise ValueError("Issue comment body or updated_at is malformed")
@@ -322,17 +328,20 @@ def build_inventory(
         issue = _mapping(item, "open Issue")
         if "pull_request" in issue:
             continue
-        identity = _issue_identity(issue, repository)
-        issue_number = identity[0]
+        issue_identity = _issue_identity(issue, repository)
+        issue_number = issue_identity[0]
         if issue_number in issue_identities:
             raise RuntimeError(f"duplicate open Issue number: {issue_number}")
-        if identity[1] in seen_issue_ids or identity[2] in seen_issue_node_ids:
+        if (
+            issue_identity[1] in seen_issue_ids
+            or issue_identity[2] in seen_issue_node_ids
+        ):
             raise RuntimeError("open Issue identity is duplicated across numbers")
-        seen_issue_ids.add(identity[1])
-        seen_issue_node_ids.add(identity[2])
-        issue_identities[issue_number] = identity
+        seen_issue_ids.add(issue_identity[1])
+        seen_issue_node_ids.add(issue_identity[2])
+        issue_identities[issue_number] = issue_identity
         open_issues += 1
-        comments = _comment_snapshot(api, issue_number, identity[4])
+        comments = _comment_snapshot(api, issue_number, issue_identity[4])
         for comment_id, _author, _body, _timestamp in comments:
             if comment_id in seen_comment_ids:
                 raise RuntimeError("duplicate Issue comment ID across open Issues")

@@ -10,9 +10,7 @@ class _ReadOnlyGraphQL:
         self.node_id = node_id
         self.calls = 0
 
-    def execute(
-        self, document: str, variables: dict[str, object]
-    ) -> dict[str, object]:
+    def execute(self, document: str, variables: dict[str, object]) -> dict[str, object]:
         assert document.startswith("query CoordinationRefState(")
         assert variables == {
             "owner": "owner",

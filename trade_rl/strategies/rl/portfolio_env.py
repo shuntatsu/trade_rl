@@ -208,6 +208,9 @@ class SharedPortfolioGymEnv(gym.Env):
         self._session_elapsed_mode = isinstance(
             bound.clock, SessionFinancialClockContract
         )
+        self._variable_session_mode = isinstance(
+            bound.clock, SessionFinancialClockContract
+        ) and bool(bound.clock.session_open_ns)
         self._native_execution_dataset = (
             dataset
             if dataset.native_clock is not None or self._session_elapsed_mode
@@ -314,6 +317,13 @@ class SharedPortfolioGymEnv(gym.Env):
                 raise ValueError(
                     "dataset window must use one regular whole-second cadence"
                 )
+        if dataset.native_variable_session != (
+            isinstance(clock, SessionFinancialClockContract)
+            and bool(clock.session_open_ns)
+        ):
+            raise ValueError(
+                "variable session Dataset requires matching explicit open-grid clock"
+            )
         if isinstance(clock, SessionFinancialClockContract):
             session_timestamps = dataset.timestamps[start : stop + 1].astype(
                 "datetime64[ns]"
@@ -355,6 +365,7 @@ class SharedPortfolioGymEnv(gym.Env):
         if (
             self._native_execution_dataset is not None
             or self.dataset.native_clock is not None
+            or self.dataset.native_variable_session
         ) and self.dataset is not self._native_execution_dataset:
             raise ValueError(
                 "native fixed Gym requires its original verified Dataset identity; "
@@ -372,6 +383,13 @@ class SharedPortfolioGymEnv(gym.Env):
             raise ValueError(
                 "session financial clock mode cannot change within an environment"
             )
+        if self._variable_session_mode != (
+            isinstance(clock, SessionFinancialClockContract)
+            and bool(clock.session_open_ns)
+        ):
+            raise ValueError(
+                "variable session clock mode cannot change within an environment"
+            )
         if isinstance(clock, SessionFinancialClockContract):
             if (
                 self.native_fixed_linear_carry
@@ -388,7 +406,11 @@ class SharedPortfolioGymEnv(gym.Env):
                 stop_index=self.stop_index,
                 expected_boundaries_ns=clock.boundaries_ns,
                 expected_nominal_bar_seconds=clock.nominal_bar_seconds,
+                expected_session_open_ns=clock.session_open_ns or None,
                 native_session_linear_carry=self.native_session_linear_carry,
+                native_variable_session_spot=(
+                    self._variable_session_mode and not self.native_session_linear_carry
+                ),
             )
         else:
             if self.native_session_linear_carry:
@@ -472,6 +494,9 @@ class SharedPortfolioGymEnv(gym.Env):
             native_fixed_linear_carry=self.native_fixed_linear_carry,
             native_calendar_month_linear_carry=self.native_calendar_month_linear_carry,
             native_session_linear_carry=self.native_session_linear_carry,
+            native_variable_session_spot=(
+                self._variable_session_mode and not self.native_session_linear_carry
+            ),
         )
         self._session = session
         self._episode_done = False

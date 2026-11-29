@@ -78,6 +78,32 @@ def _require_nominal_session_seconds(
         )
 
 
+def _require_session_open_grid(
+    boundaries_ns: tuple[int, ...], opens_ns: tuple[int, ...]
+) -> None:
+    """Validate explicit, whole-second processing opens against ordered closes."""
+    _ordered_ns_durations(boundaries_ns)
+    if (
+        type(opens_ns) is not tuple
+        or len(opens_ns) != len(boundaries_ns)
+        or any(
+            type(x) is not int or not -(2**63) < x < 2**63 or x % 1_000_000_000
+            for x in opens_ns
+        )
+        or any(x % 1_000_000_000 for x in boundaries_ns)
+    ):
+        raise ValueError(
+            "variable session requires whole-second native open/close grids"
+        )
+    for i, (opened, closed) in enumerate(zip(opens_ns, boundaries_ns, strict=True)):
+        if not 0 < closed - opened <= 2**63 - 1 or (
+            i and opened < boundaries_ns[i - 1]
+        ):
+            raise ValueError(
+                "variable session open overlaps or violates processing duration"
+            )
+
+
 __all__ = [
     "require_aware_datetime",
     "require_git_sha",

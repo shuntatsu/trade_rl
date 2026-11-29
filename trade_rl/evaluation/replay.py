@@ -978,6 +978,7 @@ def _run_shared_cash_replay_core(
     native_fixed_linear_carry: bool = False,
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
+    native_variable_session_spot: bool = False,
     on_native_advance: Callable[[NativeReplayAdvance], None] | None = None,
     fill_cash_observer: Callable[[NativeFillCashObservation], None] | None = None,
 ) -> tuple[SharedCashReplayResult, tuple[SharedCashPortfolioReplayDecision, ...]]:
@@ -1020,6 +1021,18 @@ def _run_shared_cash_replay_core(
     ):
         raise ValueError(
             "native session linear carry requires explicit settled portfolio replay without a sparse schedule"
+        )
+    if type(native_variable_session_spot) is not bool or (
+        native_variable_session_spot
+        and (
+            not portfolio_mode
+            or not settle_terminal_position
+            or _actor_decision_indices is not None
+            or strict_spot_cash is not True
+        )
+    ):
+        raise ValueError(
+            "variable session Spot requires explicit settled strict Spot portfolio replay without a sparse schedule"
         )
     if (
         type(native_calendar_month) is not bool
@@ -1180,6 +1193,7 @@ def _run_shared_cash_replay_core(
             native_fixed_linear_carry=native_fixed_linear_carry,
             native_calendar_month_linear_carry=native_calendar_month_linear_carry,
             native_session_linear_carry=native_session_linear_carry,
+            native_variable_session_spot=native_variable_session_spot,
             execution_observer=retain_latest_execution_observation,
             fill_cash_observer=fill_cash_observer,
         )
@@ -1788,7 +1802,7 @@ def _run_shared_cash_replay_core(
                         .view(np.int64)
                     ),
                 )
-                if native_session_linear_carry
+                if native_session_linear_carry or native_variable_session_spot
                 else ReturnSeries(
                     values=tuple(returns),
                     kind=ReturnKind.BASE_BAR,
@@ -1859,6 +1873,7 @@ def run_shared_portfolio_replay(
     native_fixed_linear_carry: bool = False,
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
+    native_variable_session_spot: bool = False,
     on_native_advance: Callable[[NativeReplayAdvance], None] | None = None,
     fill_cash_observer: Callable[[NativeFillCashObservation], None] | None = None,
 ) -> SharedCashPortfolioReplayResult:
@@ -1898,6 +1913,9 @@ def run_shared_portfolio_replay(
     event, with pre-open gap carry on previous inventory and post-open
     processing carry, actual session returns and an explicit nominal bar
     duration. The separate session wrapper pins an independent boundary list.
+    Variable-session Spot is separately opt-in, uses strict Spot cash,
+    the declared opens, duration-bound returns and terminal settlement.
+    The session elapsed wrapper independently pins both grids.
     Terminal settlement is required for all signed modes.
     Defaults preserve existing replay behavior and v1 ledger bytes.
     """
@@ -1947,6 +1965,7 @@ def run_shared_portfolio_replay(
         native_fixed_linear_carry=native_fixed_linear_carry,
         native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         native_session_linear_carry=native_session_linear_carry,
+        native_variable_session_spot=native_variable_session_spot,
         on_native_advance=on_native_advance,
         fill_cash_observer=fill_cash_observer,
     )

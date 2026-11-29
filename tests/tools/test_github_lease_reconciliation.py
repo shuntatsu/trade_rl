@@ -1000,3 +1000,19 @@ def test_reconciliation_refuses_conflicting_inventory_ref_names(reverse: bool) -
     )
     with pytest.raises(ValueError, match="branch roster"):
         _inspect(e)
+
+
+@pytest.mark.parametrize("node_id", ["R_\ud800", "R_\udfff", "R_\ud800\udc00"])
+def test_reconciliation_refuses_non_scalar_repository_node_id(node_id: str) -> None:
+    e = _evidence()
+    e["snapshot"].repository_node_id = node_id  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="registry snapshot"):
+        _inspect(e)
+
+
+@pytest.mark.parametrize("node_id", ["R_repository", "R_日本語", "R_🚀"])
+def test_reconciliation_preserves_scalar_repository_node_id(node_id: str) -> None:
+    e = _evidence()
+    expected = _inspect(e)
+    e["snapshot"].repository_node_id = node_id  # type: ignore[attr-defined]
+    assert _inspect(e) == expected

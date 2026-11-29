@@ -13,7 +13,10 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from tools.github_coordination_registry_snapshot import validate_coordination_ref
+from tools.github_coordination_registry_snapshot import (
+    _valid_node_id,
+    validate_coordination_ref,
+)
 from tools.github_workflow_attempts import (
     validate_attempt_job_states,
     validate_workflow_state,
@@ -105,8 +108,7 @@ def inspect_expired_lease_evidence(
         or snapshot.cleanup_authorized is not False
         or snapshot.registry.repository != snapshot.repository
         or snapshot.registry.digest() != snapshot.registry_digest
-        or type(snapshot.repository_node_id) is not str
-        or not snapshot.repository_node_id.strip()
+        or not _valid_node_id(snapshot.repository_node_id)
     ):
         raise ValueError("registry snapshot is malformed or claims authority")
     _sha(snapshot.ref_oid, "registry ref_oid")

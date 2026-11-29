@@ -18,6 +18,7 @@ from tools.github_workflow_attempts import (
     validate_attempt_job_states,
     validate_workflow_state,
 )
+from tools.github_workflow_ref_guard import _validated_branch_names
 
 if TYPE_CHECKING:
     from tools.agent_repo.coordination.leases import LeaseRecord
@@ -158,6 +159,9 @@ def inspect_expired_lease_evidence(
         if type(name) is not str or not name.strip() or name in seen:
             raise ValueError("branch roster is malformed or duplicated")
         seen[name] = _sha(branch.get("sha"), "branch tip")
+    _validated_branch_names(
+        frozenset(seen), invalid_message="branch roster is malformed or conflicting"
+    )
     if seen.get("main") != expected_main_sha:
         raise ValueError("main branch tip is missing or changed")
     if seen.get(lease.lease_branch) != lease.head_sha:

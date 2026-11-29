@@ -1,28 +1,15 @@
-"""Review-trigger concurrency contract; GitHub scheduler behavior is separate."""
+"""Review-only CI must not repeat Full or weaken the software gate."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
-
-
-def _policy_terms() -> tuple[str, ...]:
-    text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("\nconcurrency:\n") == 1
-    section = text.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
-    assert "group: ci-${{ github.workflow }}-" in section
-    assert "-${{ github.ref }}-${{ github.event_name }}" in section
-    lines = [
-        line.strip().removeprefix("cancel-in-progress: ")
-        for line in section.splitlines()
-        if line.strip().startswith("cancel-in-progress: ")
-    ]
-    assert len(lines) == 1
-    assert lines[0].startswith("${{ ") and lines[0].endswith(" }}")
-    return tuple(lines[0][4:-3].split(" || "))
 
 
 def _concurrency_group(event_name: str, ref: str = "refs/pull/42/merge") -> str:
@@ -47,54 +34,19 @@ def _concurrency_group(event_name: str, ref: str = "refs/pull/42/merge") -> str:
     return group
 
 
-def _would_cancel(event: str, action: str | None, state: str | None) -> bool:
-    fields = {
-        "github.event_name": event,
-        "github.event.action": action,
-        "github.event.review.state": state,
-    }
-    terms = _policy_terms()
-    assert set(terms) == {
-        "github.event_name != 'pull_request_review'",
-        "github.event.action != 'submitted'",
-        "github.event.review.state != 'commented'",
-    }
-    evaluated: list[bool] = []
-    for term in terms:
-        field, value = term.split(" != ", 1)
-        assert field in fields and value.startswith("'") and value.endswith("'")
-        evaluated.append(fields[field] != value[1:-1])
-    return any(evaluated)
+def test_latest_event_supersedes_only_its_own_group() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    section = text.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
+    assert section.count("cancel-in-progress:") == 1
+    assert "  cancel-in-progress: true\n" in section
 
 
-@pytest.mark.parametrize(
-    ("event", "action", "review_state", "must_cancel"),
-    [
-        ("pull_request_review", "submitted", "commented", False),
-        ("pull_request_review", "edited", "commented", True),
-        ("pull_request_review", "dismissed", "commented", True),
-        ("pull_request_review", "submitted", "changes_requested", True),
-        ("pull_request_review", "submitted", "approved", True),
-        ("pull_request_review", "submitted", None, True),
-        ("pull_request", "synchronize", None, True),
-        ("pull_request", "opened", None, True),
-        ("push", None, None, True),
-    ],
-)
-def test_only_submitted_comment_preserves_running_full(
-    event: str, action: str | None, review_state: str | None, must_cancel: bool
-) -> None:
-    assert _would_cancel(event, action, review_state) is must_cancel
-
-
-def test_review_and_ordinary_pr_full_ci_use_independent_pending_groups() -> None:
-    """Avoid review pending runs being evicted by ordinary PR reruns."""
+def test_review_and_ordinary_pr_ci_use_independent_pending_groups() -> None:
     ordinary = _concurrency_group("pull_request")
     review = _concurrency_group("pull_request_review")
     assert ordinary == "ci-CI-refs/pull/42/merge-pull_request"
     assert review == "ci-CI-refs/pull/42/merge-pull_request_review"
     assert ordinary != review
-    assert review == _concurrency_group("pull_request_review")
     assert ordinary != _concurrency_group("pull_request", "refs/pull/43/merge")
     assert ordinary != _concurrency_group("push")
 
@@ -109,24 +61,31 @@ def test_review_triggers_and_required_gate_roster_are_preserved() -> None:
         "PPO Runtime",
         "Human Guide",
         "Market Store PostgreSQL",
+        "PR Software Verification",
         "Generic Independent Research Review",
     ):
         assert f"name: {job}" in text
 
 
-def test_generic_review_requires_all_four_job_results_without_exceptions() -> None:
-    """All four Full lanes are mandatory; the historical optional lane path is gone."""
-    import textwrap
-
+def _software_gate() -> str:
     text = WORKFLOW.read_text(encoding="utf-8")
-    generic = text.split("  independent-review:\n", 1)[1].split(
-        "  ppo-4h-independent-review:\n", 1
+    gate = text.split("  pr-software-verification:\n", 1)[1].split(
+        "  independent-review:\n", 1
     )[0]
-    assert "needs: [core, ppo-runtime, guide, market-store]" in generic
-    gate = generic.split("      - name: Require comprehensive verification\n", 1)[
-        1
-    ].split("      - name:", 1)[0]
-    env, run = gate.split("        run: |\n", 1)
+    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert (
+        "if: always() && github.event_name == 'pull_request' "
+        "&& github.event.pull_request.base.ref == 'main'"
+    ) in gate
+    assert "continue-on-error" not in gate
+    assert "permissions: {}" in gate
+    return gate.split("      - name: Require comprehensive verification\n", 1)[1].split(
+        "\n  # Review edits", 1
+    )[0]
+
+
+def test_pr_software_gate_requires_all_four_job_results_without_exceptions() -> None:
+    env, run = _software_gate().split("        run: |\n", 1)
     assert textwrap.dedent(env).splitlines() == [
         "env:",
         "  CORE_RESULT: ${{ needs.core.result }}",
@@ -141,3 +100,49 @@ def test_generic_review_requires_all_four_job_results_without_exceptions() -> No
         'test "$GUIDE_RESULT" = "success"',
         'test "$MARKET_STORE_RESULT" = "success"',
     ]
+
+
+@pytest.mark.parametrize(
+    "lane", ["CORE_RESULT", "PPO_RESULT", "GUIDE_RESULT", "MARKET_STORE_RESULT"]
+)
+@pytest.mark.parametrize("bad_result", ["failure", "cancelled", "skipped", "", None])
+def test_pr_software_gate_refuses_incomplete_lanes(
+    lane: str, bad_result: str | None
+) -> None:
+    run = textwrap.dedent(_software_gate().split("        run: |\n", 1)[1])
+    env = {
+        **os.environ,
+        "CORE_RESULT": "success",
+        "PPO_RESULT": "success",
+        "GUIDE_RESULT": "success",
+        "MARKET_STORE_RESULT": "success",
+    }
+    good = subprocess.run(["bash", "-c", run], env=env, check=False)
+    assert good.returncode == 0
+    if bad_result is None:
+        del env[lane]
+    else:
+        env[lane] = bad_result
+    bad = subprocess.run(["bash", "-c", run], env=env, check=False)
+    assert bad.returncode != 0
+
+
+def test_review_event_runs_only_review_validation_on_exact_head() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    review = text.split("  independent-review:\n", 1)[1]
+    assert (
+        "if: github.event_name == 'pull_request_review' "
+        "&& github.event.pull_request.base.ref == 'main'"
+    ) in review
+    assert "needs:" not in review
+    assert "continue-on-error" not in review
+    assert "ref: ${{ github.event.pull_request.head.sha }}" in review
+    assert "HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in review
+    assert 'gh api "repos/${REPO}/pulls/${PR_NUMBER}"' in review
+    assert 'gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews"' in review
+    assert '--expected-head "$HEAD_SHA"' in review
+    assert 'if [ "$OUTCOME" = "APPROVED" ]; then' in review
+    assert 'elif [ "$OUTCOME" = "BLOCKED" ]; then' in review
+    assert 'elif [ "$OUTCOME" = "PENDING" ]; then' in review
+    assert "uv sync" not in review
+    assert "pytest" not in review

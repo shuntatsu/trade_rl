@@ -53,8 +53,12 @@ def calendar_month_clock_from_payload(value: object) -> NativeBarClock:
     clock = NativeBarClock(NativeClockKind.UTC_MONTH)
     if (
         type(value) is not dict
-        or type(value.get("kind")) is not str
-        or value != calendar_month_clock_payload(clock)
+        or any(type(key) is not str for key in value)
+        or set(value) != {"kind", "fixed_seconds", "fixed_anchor_ns"}
+        or type(value["kind"]) is not str
+        or value["kind"] != NativeClockKind.UTC_MONTH.value
+        or value["fixed_seconds"] is not None
+        or value["fixed_anchor_ns"] is not None
     ):
         raise ValueError("invalid calendar month execution clock payload")
     return clock

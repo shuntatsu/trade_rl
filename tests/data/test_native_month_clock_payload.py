@@ -47,3 +47,46 @@ def test_calendar_month_payload_controls(change):
             calendar_month_clock_from_payload(payload)
     else:
         assert calendar_month_clock_from_payload(payload) == clock
+
+
+@pytest.mark.parametrize("field", ["kind", "fixed_seconds", "fixed_anchor_ns"])
+def test_calendar_month_requires_all_fields(field):
+    payload = calendar_month_clock_payload(NativeBarClock(NativeClockKind.UTC_MONTH))
+    del payload[field]
+    with pytest.raises(ValueError, match="calendar month execution clock payload"):
+        calendar_month_clock_from_payload(payload)
+
+
+class _ForeignDict(dict):
+    pass
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        _ForeignDict(kind="utc_month", fixed_seconds=None, fixed_anchor_ns=None),
+        {
+            "kind": _ForeignKey("utc_month"),
+            "fixed_seconds": None,
+            "fixed_anchor_ns": None,
+        },
+        {"kind": "utc_month", "fixed_seconds": None, "fixed_anchor_ns": 0},
+    ],
+)
+def test_calendar_month_rejects_non_native_shapes(payload):
+    with pytest.raises(ValueError, match="calendar month execution clock payload"):
+        calendar_month_clock_from_payload(payload)
+
+
+def test_calendar_month_json_roundtrip():
+    import json
+
+    clock = NativeBarClock(NativeClockKind.UTC_MONTH)
+    assert (
+        calendar_month_clock_from_payload(
+            json.loads(json.dumps(calendar_month_clock_payload(clock)))
+        )
+        == clock
+    )

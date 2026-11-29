@@ -50,9 +50,9 @@ def calendar_month_clock_payload(clock: NativeBarClock) -> dict[str, object]:
 
 
 def calendar_month_clock_from_payload(value: object) -> NativeBarClock:
-    clock = NativeBarClock(NativeClockKind.UTC_MONTH)
     if (
         type(value) is not dict
+        or len(value) != 3
         or any(type(key) is not str for key in value)
         or set(value) != {"kind", "fixed_seconds", "fixed_anchor_ns"}
         or type(value["kind"]) is not str
@@ -61,7 +61,7 @@ def calendar_month_clock_from_payload(value: object) -> NativeBarClock:
         or value["fixed_anchor_ns"] is not None
     ):
         raise ValueError("invalid calendar month execution clock payload")
-    return clock
+    return NativeBarClock(NativeClockKind.UTC_MONTH)
 
 
 def frequency_payload(value: Fraction) -> dict[str, int]:
@@ -77,7 +77,12 @@ def frequency_payload(value: Fraction) -> dict[str, int]:
 
 
 def frequency_from_payload(value: object) -> Fraction:
-    if type(value) is not dict or set(value) != {"numerator", "denominator"}:
+    if (
+        type(value) is not dict
+        or len(value) != 2
+        or any(type(key) is not str for key in value)
+        or set(value) != {"numerator", "denominator"}
+    ):
         raise ValueError("expected exact annual frequency payload")
     numerator, denominator = value["numerator"], value["denominator"]
     if (
@@ -105,11 +110,12 @@ def execution_clock_payload(clock: NativeBarClock) -> dict[str, object]:
 
 
 def execution_clock_from_payload(value: object) -> NativeBarClock:
-    if type(value) is not dict or set(value) != {
-        "kind",
-        "fixed_seconds",
-        "fixed_anchor_ns",
-    }:
+    if (
+        type(value) is not dict
+        or len(value) != 3
+        or any(type(key) is not str for key in value)
+        or set(value) != {"kind", "fixed_seconds", "fixed_anchor_ns"}
+    ):
         raise ValueError("invalid native execution clock payload")
     if type(value["kind"]) is not str:
         raise ValueError("invalid native clock kind")

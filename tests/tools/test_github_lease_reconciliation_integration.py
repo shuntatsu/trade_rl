@@ -158,9 +158,10 @@ def test_real_lease_head_drift_refuses_even_with_stable_inventory() -> None:
         )
 
 
-@pytest.mark.parametrize("digest_mode", ["present", "null", "absent"])
+@pytest.mark.parametrize("digest_mode", ["present", "null", "absent", "mixed"])
 def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
     digest_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from copy import deepcopy
 
@@ -212,6 +213,17 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
     elif digest_mode == "null":
         artifact["digest"] = None
 
+    raw_artifacts = [artifact]
+    if digest_mode == "mixed":
+        explicit_null = deepcopy(artifact)
+        explicit_null.update(id=43, node_id="A_43", digest=None)
+        absent = deepcopy(artifact)
+        absent.update(id=44, node_id="A_44")
+        del absent["digest"]
+        raw_artifacts.extend([explicit_null, absent])
+        # Exercise the real producer across a page boundary with three modes.
+        monkeypatch.setattr("tools.github_workflow_artifacts._PAGE_SIZE", 2)
+
     class WorkflowGet:
         def _request_json(
             self, method: str, suffix: str, *, query: dict[str, str] | None = None
@@ -221,11 +233,18 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
                 return {"id": repo_id, "node_id": "R_123", "full_name": REPOSITORY}
             if suffix == f"actions/runs/{run_id}":
                 return deepcopy(run)
-            assert query == {"page": "1", "per_page": "100"}
             if suffix == f"actions/runs/{run_id}/attempts/2/jobs":
+                assert query == {"page": "1", "per_page": "100"}
                 return {"total_count": 1, "jobs": [deepcopy(job)]}
             if suffix == f"actions/runs/{run_id}/artifacts":
-                return {"total_count": 1, "artifacts": [deepcopy(artifact)]}
+                assert query is not None
+                page_size = 2 if digest_mode == "mixed" else 100
+                assert query["per_page"] == str(page_size)
+                start = (int(query["page"]) - 1) * page_size
+                return {
+                    "total_count": len(raw_artifacts),
+                    "artifacts": deepcopy(raw_artifacts[start : start + page_size]),
+                }
             raise AssertionError(f"Unexpected endpoint: {suffix}")
 
     api = WorkflowGet()
@@ -233,7 +252,10 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
     artifacts = observe_workflow_artifacts(
         api, expected_repository=REPOSITORY, run_id=run_id
     )
-    assert artifacts["artifacts"][0]["digest"] == artifact.get("digest")
+    assert len(artifacts["artifacts"]) == len(raw_artifacts)
+    for normalized, raw in zip(artifacts["artifacts"], raw_artifacts, strict=True):
+        assert "digest" in normalized
+        assert normalized["digest"] == raw.get("digest")
     report = inspect_expired_lease_evidence(
         snapshot,
         lease,
@@ -244,7 +266,7 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
         now=NOW,
     )
     assert report["sampled_run_ids"] == [run_id]
-    assert report["sampled_artifact_ids"] == [42]
+    assert report["sampled_artifact_ids"] == [raw["id"] for raw in raw_artifacts]
     assert report["supplied_evidence_consistent"] is True
     assert report["decision"] == "HOLD"
     for flag in (

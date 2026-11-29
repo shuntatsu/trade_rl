@@ -203,6 +203,7 @@ def inspect_expired_lease_evidence(
         raise ValueError("open_pr_count differs from current open PR roster")
 
     pairs: dict[int, Mapping[str, Any]] = {}
+    observed_job_ids: set[int] = set()
     for raw in _rows(attempts, "attempt observations"):
         item = _object(raw, "attempt observation")
         run = _id(item.get("run_id"), "workflow run id")
@@ -235,6 +236,9 @@ def inspect_expired_lease_evidence(
         job_ids = [_id(job.get("id"), "job id") for job in job_records]
         if len(job_ids) != len(set(job_ids)):
             raise ValueError("run attempt job ids are duplicated")
+        if observed_job_ids.intersection(job_ids):
+            raise ValueError("duplicate workflow job id across runs")
+        observed_job_ids.update(job_ids)
         validate_attempt_job_states(run_status, run_conclusion, job_records)
         pairs[run] = item
     if (

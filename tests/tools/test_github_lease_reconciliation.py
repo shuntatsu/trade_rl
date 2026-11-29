@@ -360,6 +360,7 @@ def test_artifact_count_and_duplicate_id_across_runs_refuse() -> None:
     # Same artifact id must not be claimed by different run-scoped observations.
     second_run = deepcopy(e["attempts"][0])  # type: ignore[index]
     second_run["run_id"] = RUN + 1
+    second_run["jobs"][0]["id"] = 111
     e["attempts"].append(second_run)  # type: ignore[index]
     second_artifact = deepcopy(e["artifacts"][0])  # type: ignore[index]
     second_artifact["run_id"] = RUN + 1
@@ -391,6 +392,7 @@ def test_artifact_run_attempt_requires_native_integer_and_repository_identity() 
     e = _evidence()
     second = deepcopy(e["attempts"][0])  # type: ignore[index]
     second["run_id"] = RUN + 1
+    second["jobs"][0]["id"] = 111
     e["attempts"].append(second)  # type: ignore[index]
     art = deepcopy(e["artifacts"][0])  # type: ignore[index]
     art["run_id"] = RUN + 1
@@ -1030,6 +1032,11 @@ def test_reconciliation_preserves_scalar_repository_node_id(node_id: str) -> Non
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        ("id", 0),
+        ("id", -1),
+        ("id", True),
+        ("id", "21"),
+        ("id", 21.0),
         ("node_id", ""),
         ("node_id", "\ud800"),
         ("node_id", "\udfff"),
@@ -1090,7 +1097,7 @@ def test_artifact_distinct_ids_and_nodes_with_same_name_still_hold() -> None:
 
 
 @pytest.mark.parametrize(
-    "field", ["node_id", "name", "size_in_bytes", "expired", "digest"]
+    "field", ["id", "node_id", "name", "size_in_bytes", "expired", "digest"]
 )
 def test_missing_artifact_metadata_refuses(field: str) -> None:
     e = _evidence()
@@ -1111,3 +1118,32 @@ def test_duplicate_artifact_node_id_across_run_observations_refuses() -> None:
     e["artifacts"].append(second_artifact)  # type: ignore[index]
     with pytest.raises(ValueError, match="duplicate artifact node_id"):
         _inspect(e)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_job_id_cannot_belong_to_distinct_runs(reverse: bool) -> None:
+    e = _evidence()
+    second_run = deepcopy(e["attempts"][0])  # type: ignore[index]
+    second_run["run_id"] = RUN + 1
+    second_artifact = deepcopy(e["artifacts"][0])  # type: ignore[index]
+    second_artifact["run_id"] = RUN + 1
+    second_artifact["artifacts"][0].update(id=22, node_id="A_22")
+    e["attempts"].append(second_run)  # type: ignore[attr-defined]
+    e["artifacts"].append(second_artifact)  # type: ignore[attr-defined]
+    if reverse:
+        e["attempts"].reverse()  # type: ignore[attr-defined]
+        e["artifacts"].reverse()  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="job id across runs"):
+        _inspect(e)
+    second_run["jobs"][0]["id"] = 111
+    report = _inspect(e)
+    assert report["sampled_run_ids"] == [RUN, RUN + 1]
+    assert report["sampled_artifact_ids"] == [21, 22]
+    assert report["decision"] == "HOLD"
+    for flag in (
+        "trusted_roster_complete",
+        "authoritative_registry_established",
+        "lease_reassignment_authorized",
+        "cleanup_authorized",
+    ):
+        assert report[flag] is False

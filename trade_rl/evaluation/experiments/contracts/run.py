@@ -209,7 +209,11 @@ class ResolvedRunConfig:
                 raise ContractViolationError(
                     "resolved_run_config_v1 must not define a PPO training layout"
                 )
-            if self.ppo_minimum_hold_bars != 0 or self.ppo_settle_terminal_position:
+            if (
+                type(self.ppo_minimum_hold_bars) is not int
+                or self.ppo_minimum_hold_bars != 0
+                or self.ppo_settle_terminal_position is not False
+            ):
                 raise ContractViolationError(
                     "resolved_run_config_v1 must not define duration semantics"
                 )

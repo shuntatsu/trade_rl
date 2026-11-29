@@ -340,21 +340,37 @@ class MarketDataset:
                 raise ValueError(
                     "native clock requires explicit availability and funding evidence"
                 )
-            if (
-                type(self.funding_event_count) is not np.ndarray
-                or self.funding_event_count.dtype.kind not in "iu"
-                or np.any(self.funding_event_count < 0)
-                or np.any(self.funding_event_count > np.iinfo(np.int32).max)
-                or type(self.funding_due) is not np.ndarray
-                or self.funding_due.dtype != np.dtype(np.bool_)
-            ):
-                raise ValueError(
-                    "native clock requires exact integer funding counts and boolean due flags"
-                )
         try:
             calendar_kind = MarketCalendarKind(self.calendar_kind)
         except ValueError as error:
             raise ValueError("calendar_kind is not supported") from error
+        if self.native_clock is not None or (
+            calendar_kind is MarketCalendarKind.SESSION
+            and self.funding_price_rate is not None
+        ):
+            # Validate supplied event evidence before the int32/bool coercion.
+            # Event-priced sessions do not have a NativeBarClock, but their
+            # funding ledger must not inherit lossy legacy conversions.
+            if (
+                self.funding_event_count is not None
+                and (
+                    type(self.funding_event_count) is not np.ndarray
+                    or self.funding_event_count.dtype.kind not in "iu"
+                    or np.any(self.funding_event_count < 0)
+                    or np.any(self.funding_event_count > np.iinfo(np.int32).max)
+                )
+            ) or (
+                self.funding_due is not None
+                and (
+                    type(self.funding_due) is not np.ndarray
+                    or self.funding_due.dtype != np.dtype(np.bool_)
+                )
+            ):
+                raise ValueError(
+                    "native clock requires exact integer funding counts and boolean due flags"
+                    if self.native_clock is not None
+                    else "event-priced session requires exact integer funding counts and boolean due flags"
+                )
 
         timestamps = _readonly_array(self.timestamps)
         features = _readonly_array(self.features, dtype=np.dtype(np.float32))

@@ -27,6 +27,7 @@ from trade_rl.simulation.accounting import (
     BookState,
     EconomicTerminationReason,
 )
+from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
 from trade_rl.simulation.orders.model import (
     OrderBookState,
@@ -1347,60 +1348,319 @@ class MarketExecutor:
         result[~available] = np.maximum(result[~available], lower_bound[~available])
         return result
 
-    def _flatten_after_termination(self, book: BookState, prices: np.ndarray) -> None:
-        value = book.portfolio_value
+    def _liquidation_participation(
+        self,
+        quantities: np.ndarray,
+        notional: np.ndarray,
+        *,
+        market_index: int,
+    ) -> np.ndarray:
+        """Impact participation of a forced close on the fill capacity basis.
+
+        The same causal capacity reference as ordinary stateful fills is used
+        (the previous completed bar, or the processing bar only when
+        ``processing_bar_volume_capacity`` is explicitly enabled). Impact uses
+        the larger of the quote-notional and native-quantity participation. A
+        forced liquidation is not capped by participation; a pool without a
+        positive capacity reference is charged unit participation.
+        """
+
+        participation = np.zeros(self.dataset.n_symbols, dtype=np.float64)
+        open_prices = self.dataset.open[market_index]
+        for symbol in np.flatnonzero(notional != 0.0):
+            _, capacity_notional, _, native_capacity = _capacity_reference_for_symbol(
+                self.dataset,
+                processing_index=market_index,
+                processing_open_prices=open_prices,
+                symbol=int(symbol),
+                processing_bar_volume_capacity=(
+                    self.cost.processing_bar_volume_capacity
+                ),
+            )
+            rates = [
+                float(notional[symbol]) / capacity_notional
+                if capacity_notional > 0.0
+                else 1.0
+            ]
+            if native_capacity is not None:
+                rates.append(
+                    abs(float(quantities[symbol])) / native_capacity
+                    if native_capacity > 0.0
+                    else 1.0
+                )
+            rate = max(rates)
+            if not math.isfinite(rate):
+                raise ValueError("liquidation participation became non-finite")
+            if (
+                rate == 0.0
+                and self.cost.impact_rate != 0.0
+                and self.cost.multiplier != 0.0
+            ):
+                raise ValueError("nonzero execution cost rate cannot be represented")
+            participation[symbol] = rate
+        return participation
+
+    def _flatten_after_termination(
+        self,
+        book: BookState,
+        prices: np.ndarray,
+        *,
+        market_index: int,
+    ) -> np.ndarray:
+        """Force-close every position as a costed taker market close.
+
+        Held symbols fill at ``prices``, tick-rounded like ordinary fills
+        (against the closing side under adverse tick-rounding stress). Like a venue liquidation, the close ignores lot, minimum-notional
+        and participation limits, and it charges the canonical fill cost model
+        with taker fee, full spread and impact. ``floor_zero`` cannot charge
+        more than the remaining nonnegative equity; ``retain_debt`` keeps the
+        full charge as debt. Returns the charged cost by symbol.
+        """
+
+        price_vector = np.asarray(prices, dtype=np.float64).reshape(-1).copy()
+        quantities = book.quantities.copy()
+        held = quantities != 0.0
+        charged = np.zeros(self.dataset.n_symbols, dtype=np.float64)
+        if np.any(held):
+            rounded = self._round_prices(
+                price_vector, index=market_index, directions=-quantities
+            )
+            price_vector = np.where(held, rounded, price_vector)
+        book.revalue(price_vector)
+        if np.any(held):
+            notional = np.abs(book.position_values)
+            participation = self._liquidation_participation(
+                quantities, notional, market_index=market_index
+            )
+            cost_vector, cost_amount = self._fill_cost_vector(
+                notional,
+                participation,
+                market_index=market_index,
+                takes_liquidity=True,
+                positive_capacity=participation > 0.0,
+            )
+            charged = cost_vector
+            if self.insolvency_valuation == "floor_zero":
+                payable = max(book.portfolio_value, 0.0)
+                if cost_amount > payable:
+                    charged = cost_vector * (payable / cost_amount)
+        charged_amount = float(np.sum(charged))
+        value = book.portfolio_value - charged_amount
         if self.insolvency_valuation == "floor_zero":
             value = max(value, 0.0)
-        book.quantities = np.zeros_like(book.quantities)
-        book.mark_prices = prices.copy()
+        book._set_quantity_values(tuple(exact_quantity(0.0) for _ in quantities))
         book.cash = value
+        book.total_cost += charged_amount
         book.margin_used = 0.0
         book.maintenance_margin = 0.0
         book.maintenance_requirement = 0.0
-        if self.insolvency_valuation == "retain_debt":
-            book.refresh_drawdown(unbounded_loss=True)
+        book.refresh_drawdown(unbounded_loss=self.insolvency_valuation == "retain_debt")
+        return charged
 
-    def _update_margin(self, book: BookState) -> None:
-        position_values = book.position_values
+    def _margin_evaluation(
+        self,
+        cash: float,
+        position_values: np.ndarray,
+    ) -> tuple[float, float, float, bool]:
+        """Return gross notional, requirement, deficit and breach at a valuation."""
+
         gross_notional = float(np.abs(position_values).sum())
-        margin_used = gross_notional / self.cost.max_leverage
         maintenance_required = self.cost.maintenance_margin_rate * gross_notional
-        book.set_margin(
-            margin_used=margin_used,
-            maintenance_margin=self.cost.maintenance_margin_rate,
-            maintenance_requirement=maintenance_required,
-        )
         collateral_equity = float(
-            book.cash
+            cash
             + np.minimum(position_values, 0.0).sum()
             + self.cost.collateral_haircut * np.maximum(position_values, 0.0).sum()
         )
-        maintenance_required = self.cost.maintenance_margin_rate * gross_notional
-        book.margin_deficit = max(
-            book.margin_deficit,
-            maintenance_required - collateral_equity,
-            0.0,
-        )
+        deficit = max(maintenance_required - collateral_equity, 0.0)
         if self.cost.margin_mode == "isolated" and gross_notional > 0.0:
             allocations = np.abs(position_values) / gross_notional
             isolated_equity = collateral_equity * allocations
             isolated_required = self.cost.maintenance_margin_rate * np.abs(
                 position_values
             )
-            isolated_deficit = np.maximum(
-                isolated_required - isolated_equity,
-                0.0,
-            )
-            book.margin_deficit = max(
-                book.margin_deficit,
-                float(np.max(isolated_deficit, initial=0.0)),
-            )
-            if np.any(isolated_deficit > _TOLERANCE):
-                book.terminate(EconomicTerminationReason.MARGIN_CALL)
-        elif collateral_equity + _TOLERANCE < maintenance_required:
+            isolated_deficit = np.maximum(isolated_required - isolated_equity, 0.0)
+            deficit = max(deficit, float(np.max(isolated_deficit, initial=0.0)))
+            breached = bool(np.any(isolated_deficit > _TOLERANCE))
+        else:
+            breached = collateral_equity + _TOLERANCE < maintenance_required
+        return gross_notional, maintenance_required, deficit, breached
+
+    def _update_margin(self, book: BookState, *, market_index: int) -> np.ndarray:
+        """Check maintenance at the book marks; force-close (costed) on breach.
+
+        Returns the charged liquidation cost by symbol (zeros without one).
+        """
+
+        gross_notional, maintenance_required, deficit, breached = (
+            self._margin_evaluation(book.cash, book.position_values)
+        )
+        book.set_margin(
+            margin_used=gross_notional / self.cost.max_leverage,
+            maintenance_margin=self.cost.maintenance_margin_rate,
+            maintenance_requirement=maintenance_required,
+        )
+        book.margin_deficit = max(book.margin_deficit, deficit, 0.0)
+        # Keep the first economic termination reason (e.g. an insolvency
+        # detected when the book was revalued at a gap open).
+        if breached and not book.insolvent:
             book.terminate(EconomicTerminationReason.MARGIN_CALL)
         if book.insolvent:
-            self._flatten_after_termination(book, book.mark_prices)
+            return self._flatten_after_termination(
+                book, book.mark_prices, market_index=market_index
+            )
+        return np.zeros(self.dataset.n_symbols, dtype=np.float64)
+
+    def _adverse_intrabar_prices(
+        self, book: BookState, *, market_index: int
+    ) -> np.ndarray:
+        """Per-symbol bar extreme that minimizes the maintenance surplus.
+
+        The account's maintenance surplus is separable and linear in each
+        symbol price, so its joint worst case over the observed [low, high]
+        box puts every position at its own adverse extreme: the low for a net
+        long and the high for a net short (whenever the collateral haircut is
+        at least the maintenance rate; otherwise the minimizing extreme).
+        Flat symbols keep their current mark.
+        """
+
+        multipliers = book.contract_multipliers
+        assert multipliers is not None
+        low = self.dataset.low[market_index]
+        high = self.dataset.high[market_index]
+
+        def surplus(prices: np.ndarray) -> np.ndarray:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                values = book.quantities * prices * multipliers
+                result = (
+                    np.minimum(values, 0.0)
+                    + self.cost.collateral_haircut * np.maximum(values, 0.0)
+                    - self.cost.maintenance_margin_rate * np.abs(values)
+                )
+            if not np.isfinite(result).all():
+                raise ValueError("intrabar margin valuation became non-finite")
+            return result
+
+        adverse = np.where(surplus(low) <= surplus(high), low, high)
+        return np.where(book.quantities != 0.0, adverse, book.mark_prices).astype(
+            np.float64
+        )
+
+    def _check_intrabar_margin(
+        self, book: BookState, *, market_index: int
+    ) -> np.ndarray:
+        """Force-close when the post-fill book breaches at its adverse extremes.
+
+        A breach is a margin call, or an insolvency when equity at the adverse
+        extremes is nonpositive. OHLC does not reveal how far beyond the breach
+        price a venue liquidation executed, so the costed forced close fills
+        conservatively at the adverse extremes. Returns the charged cost.
+        """
+
+        if book.insolvent or not np.any(book.quantities != 0.0):
+            return np.zeros(self.dataset.n_symbols, dtype=np.float64)
+        adverse = self._adverse_intrabar_prices(book, market_index=market_index)
+        multipliers = book.contract_multipliers
+        assert multipliers is not None
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            adverse_values = book.quantities * adverse * multipliers
+            adverse_equity = float(book.cash + adverse_values.sum())
+        if not np.isfinite(adverse_values).all() or not math.isfinite(adverse_equity):
+            raise ValueError("intrabar margin valuation became non-finite")
+        _, _, deficit, breached = self._margin_evaluation(book.cash, adverse_values)
+        if not breached and adverse_equity > 0.0:
+            return np.zeros(self.dataset.n_symbols, dtype=np.float64)
+        book.margin_deficit = max(book.margin_deficit, deficit, 0.0)
+        book.terminate(
+            EconomicTerminationReason.INSOLVENCY
+            if adverse_equity <= 0.0
+            else EconomicTerminationReason.MARGIN_CALL
+        )
+        return self._flatten_after_termination(book, adverse, market_index=market_index)
+
+    def _fill_cost_vector(
+        self,
+        filled_notional_vector: np.ndarray,
+        participation: np.ndarray,
+        *,
+        market_index: int,
+        takes_liquidity: bool,
+        positive_capacity: np.ndarray,
+    ) -> tuple[np.ndarray, float]:
+        """Return the per-symbol and total execution cost of signed fills.
+
+        This is the single vectorized cost model for legacy forced closes and
+        margin liquidations: fee, venue maker/taker fee, half or full spread,
+        square-root participation impact and configured slippage.
+        """
+
+        if (
+            self.cost.impact_rate != 0.0
+            and self.cost.multiplier != 0.0
+            and np.any(
+                positive_capacity
+                & (filled_notional_vector != 0.0)
+                & (participation == 0.0)
+            )
+        ):
+            raise ValueError("nonzero execution cost rate cannot be represented")
+        spread_multiplier = 1.0 if takes_liquidity else 0.5
+        chargeable = (filled_notional_vector != 0.0) & (self.cost.multiplier != 0.0)
+        # NumPy strict underflow must not silently turn a nonzero booked fee
+        # into a zero-cost fill. Validate only symbols that actually fill.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            impact_scale = np.sqrt(participation)
+            impact = self.cost.impact_rate * impact_scale
+            slippage = self._slippage_rates(
+                len(filled_notional_vector), chargeable_mask=chargeable
+            )
+            venue_fee = (
+                self.cost.taker_fee_rate
+                + self.dataset.resolved_array("taker_fee_rate")[market_index]
+                if takes_liquidity
+                else self.cost.maker_fee_rate
+                + self.dataset.resolved_array("maker_fee_rate")[market_index]
+            )
+            spread_base = (
+                self.cost.spread_rate
+                + self.dataset.resolved_array("spread_rate")[market_index]
+            )
+            spread_component = spread_multiplier * spread_base
+            base_rate = (
+                self.cost.fee_rate
+                + self.dataset.resolved_array("fee_rate")[market_index]
+                + venue_fee
+                + spread_component
+                + impact
+                + slippage
+            )
+            unit_cost = self.cost.multiplier * base_rate
+            cost_vector = np.where(
+                chargeable, np.abs(filled_notional_vector) * unit_cost, 0.0
+            )
+            cost_amount = float(np.sum(cost_vector))
+        if (
+            not np.isfinite(spread_component[chargeable]).all()
+            or not np.isfinite(impact[chargeable]).all()
+            or not np.isfinite(base_rate[chargeable]).all()
+            or not np.isfinite(unit_cost[chargeable]).all()
+            or not np.isfinite(cost_vector).all()
+            or not math.isfinite(cost_amount)
+        ):
+            raise ValueError("execution cost became non-finite")
+        if np.any(chargeable & (spread_base != 0.0) & (spread_component == 0.0)):
+            raise ValueError("nonzero execution cost rate cannot be represented")
+        if np.any(
+            chargeable
+            & (self.cost.impact_rate != 0.0)
+            & (impact_scale != 0.0)
+            & (impact == 0.0)
+        ):
+            raise ValueError("nonzero execution cost rate cannot be represented")
+        if np.any(chargeable & (base_rate != 0.0) & (unit_cost == 0.0)):
+            raise ValueError("nonzero execution cost rate cannot be represented")
+        if np.any(chargeable & (unit_cost != 0.0) & (cost_vector == 0.0)):
+            raise ValueError("nonzero execution cost cannot be represented")
+        return cost_vector, cost_amount
 
     def _fill_toward_quantities(
         self,
@@ -1557,76 +1817,15 @@ class MarketExecutor:
                 np.abs(filled_notional_vector[positive_capacity])
                 / capacity_notional[positive_capacity]
             )
-        if (
-            self.cost.impact_rate != 0.0
-            and self.cost.multiplier != 0.0
-            and np.any(
-                positive_capacity
-                & (filled_notional_vector != 0.0)
-                & (participation == 0.0)
-            )
-        ):
-            raise ValueError("nonzero execution cost rate cannot be represented")
         # Forced close bypasses limit resting/price rules and therefore takes
         # liquidity even when the configured ordinary order type is LIMIT.
-        takes_liquidity = force_market or self.cost.order_type != "limit"
-        spread_multiplier = 1.0 if takes_liquidity else 0.5
-        chargeable = (filled_notional_vector != 0.0) & (self.cost.multiplier != 0.0)
-        # NumPy strict underflow must not silently turn a nonzero booked fee
-        # into a zero-cost fill. Validate only symbols that actually fill.
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            impact_scale = np.sqrt(participation)
-            impact = self.cost.impact_rate * impact_scale
-            slippage = self._slippage_rates(
-                len(price_vector), chargeable_mask=chargeable
-            )
-            venue_fee = (
-                self.cost.taker_fee_rate
-                + self.dataset.resolved_array("taker_fee_rate")[market_index]
-                if takes_liquidity
-                else self.cost.maker_fee_rate
-                + self.dataset.resolved_array("maker_fee_rate")[market_index]
-            )
-            spread_base = (
-                self.cost.spread_rate
-                + self.dataset.resolved_array("spread_rate")[market_index]
-            )
-            spread_component = spread_multiplier * spread_base
-            base_rate = (
-                self.cost.fee_rate
-                + self.dataset.resolved_array("fee_rate")[market_index]
-                + venue_fee
-                + spread_component
-                + impact
-                + slippage
-            )
-            unit_cost = self.cost.multiplier * base_rate
-            cost_vector = np.where(
-                chargeable, np.abs(filled_notional_vector) * unit_cost, 0.0
-            )
-            cost_amount = float(np.sum(cost_vector))
-        if (
-            not np.isfinite(spread_component[chargeable]).all()
-            or not np.isfinite(impact[chargeable]).all()
-            or not np.isfinite(base_rate[chargeable]).all()
-            or not np.isfinite(unit_cost[chargeable]).all()
-            or not np.isfinite(cost_vector).all()
-            or not math.isfinite(cost_amount)
-        ):
-            raise ValueError("execution cost became non-finite")
-        if np.any(chargeable & (spread_base != 0.0) & (spread_component == 0.0)):
-            raise ValueError("nonzero execution cost rate cannot be represented")
-        if np.any(
-            chargeable
-            & (self.cost.impact_rate != 0.0)
-            & (impact_scale != 0.0)
-            & (impact == 0.0)
-        ):
-            raise ValueError("nonzero execution cost rate cannot be represented")
-        if np.any(chargeable & (base_rate != 0.0) & (unit_cost == 0.0)):
-            raise ValueError("nonzero execution cost rate cannot be represented")
-        if np.any(chargeable & (unit_cost != 0.0) & (cost_vector == 0.0)):
-            raise ValueError("nonzero execution cost cannot be represented")
+        cost_vector, cost_amount = self._fill_cost_vector(
+            filled_notional_vector,
+            participation,
+            market_index=market_index,
+            takes_liquidity=force_market or self.cost.order_type != "limit",
+            positive_capacity=positive_capacity,
+        )
 
         fills_before = book.fill_count
         events_before = book.rebalance_events
@@ -1638,7 +1837,9 @@ class MarketExecutor:
             turnover=filled_notional / turnover_denominator,
             preserve_unchanged_exact=True,
         )
-        self._update_margin(book)
+        liquidation_cost = self._update_margin(book, market_index=market_index)
+        cost_vector = cost_vector + liquidation_cost
+        cost_amount += float(np.sum(liquidation_cost))
         return _FillResult(
             requested_notional=float(np.abs(requested_notional_vector).sum()),
             original_requested_notional=float(

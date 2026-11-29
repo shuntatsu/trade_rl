@@ -194,7 +194,7 @@ def test_cross_and_isolated_margin_calls_flatten_positions() -> None:
             capital=100.0,
             prices=np.array([100.0]),
         )
-        executor._update_margin(book)
+        executor._update_margin(book, market_index=0)
         assert book.insolvent
         assert book.termination_reason is EconomicTerminationReason.MARGIN_CALL
         assert book.quantities.tolist() == [0.0]

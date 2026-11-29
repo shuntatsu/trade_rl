@@ -653,7 +653,9 @@ actual execution cost, and BookState cash and cumulative cost immediately
 before/after execute_fill, before margin handling. The accepted quantity
 projection, signed principal and cash/cost transitions must reconcile
 exactly; the batch covers every filled/partial_fill event and reconciles
-the actual ordered interval cost. Rejected fills emit no committed row.
+the actual ordered order-fill cost (a costed margin/insolvency forced close
+is in the result `interval_cost` but not in this observation). Rejected fills
+emit no committed row.
 This is an observation, not a new book or cost allocation. Non-order
 delisting/settlement, margin flattening, split, funding, dividend, interest
 and other carry are outside the per-fill cash transition. It cannot prove
@@ -864,6 +866,10 @@ true flag without changing the ID fails. Pending partials preserve the flag.
 - funding・borrow・dividend・cash interestの各carry cash flowでは、非ゼロの取引・rate・時間の積がfloat0または非有限になる場合はcash/ledgerを更新する前に明示拒否する。実行順は従来のleft-associated binary64積とfunding/dividendのdot集約を維持し、複数銘柄間の正当な符号相殺による合計ゼロと、rate・year fraction・保有量・cashの真のゼロ効果を許す。strict NumPyでも表現可能なsubnormal保有と合法なcarryを維持し、表現不能な金額をゼロcash flowとして見過ごさない。borrowは零の時間・倍率で短絡し、非ゼロ寄与が潰れた場合はcash/borrow_cost反映前に拒否する。これは成功時の会計意味を維持するソフトウェア境界であり、過去の経済証拠を再計算・再分類しない。
 - borrow、mark-to-market、liquidationを別channelで追跡する。session calendarでclose-to-close間隔がnominal barより長い場合、closed-session gap分のcash interest / borrowはnext-open fill前のbookへ、processing bar分はfill後のbookへ適用する。continuous cadenceではこの分割は発生せず、従来の1-bar elapsed carryと等価である。
 - terminal mark-to-marketとforced closeを混同しない。旧互換の `MarketExecutor.liquidate_at_close` は標準stateful執行経路ではなく、profile modeでは引き続き拒否する。強制market closeは元の設定がLIMITでもtaker feeとfull spreadを適用し、最小発注額・参加上限によって保有が残れば清算完了としない。元の未決済notionalを消化率に残し、off-grid旧保有量も、実際の約定notionalがcapacityを超えない量だけをlot gridへ進める。 split後の正確な既存数量は、未約定のsymbolで表示用floatへ置き換えずに保持する（`BookState.execute`のopt-in `preserve_unchanged_exact=True`、通常の明示absolute targetの従来挙動は変更しない）。これらは既存の研究protocolや結果を再分類しない。
+- maintenance marginはbar closeだけでなく、(1) 各processing barのopen（全fill前、gap有無に依らない）、(2) fill後bookのintrabar adverse extreme、(3) close mark・funding後の3点で検査する（`MarketExecutor._update_margin` / `_check_intrabar_margin`）。(2)はconservative bar-path順序と同じく、net longはlow、net shortはhighで評価する（collateral haircutがmaintenance rate未満の病的設定では、銘柄ごとにsurplusを最小化する側のextreme）。shared cross-margin口座のmaintenance surplusは銘柄価格について分離可能かつ線形なので、観測[low, high] boxでの同時最悪値は**全ポジションが同時にそれぞれのadverse extremeにある組合せ**であり、これを採用する（単独では割れないが同時には割れる組合せも清算する）。isolatedは単一銘柄のみなので同じ判定になる。fill後holdingsを評価するため、bar内で既に減らした数量は減少後で評価し、bar内のfill時刻とextremeの前後関係は別途モデル化しない。
+- breach時の強制清算価格: openでのbreach（gap）はopen、intrabar breachはadverse extreme、closeのみのbreach（funding・borrow・markによる）はmark price。OHLCは清算engineがbreach priceをどれだけ越えて約定したかを示さないため、intrabarは計算上のbreach priceではなく観測extremeを保守的な約定価格とする。乖離するvenueのliquidation tier・insurance fund・ADLは未モデルである。adverse extremeでのequityが非正ならINSOLVENCY、それ以外はMARGIN_CALL。最初のtermination reasonを保持し、後続のmaintenance検査でINSOLVENCYをMARGIN_CALLへ上書きしない。
+- 強制清算（margin call・insolvency・retained terminationのflatten）はfreeではない。`_flatten_after_termination` は既存のfill cost model（`_fill_cost_vector`: fee_rate、taker fee、full spread、`impact_rate * sqrt(participation)`、slippage）でtaker market closeとして課金し、tick roundingは通常fillと同じ（adverse tick-rounding stress時は決済側に不利な方向）。lot・minimum notional・participation上限では制限せず全量を閉じる。impactのparticipationは通常stateful fillと同じcausal capacity reference（既定は直前の完成bar）を使い、quote/native poolの大きい方、正のcapacityがないpoolはunit participationとする。`floor_zero`は残る非負equityを超えて課金しない（cashは0で止まり、未払い分は`total_cost`に計上しない）。`retain_debt`は全額を債務に残す。清算費用は`total_cost`・`interval_cost`・`cost_by_symbol`に含めるがorder eventではなく、`NativeFillCashObservation.interval_cost`は注文fill費用だけを保持する。close後の清算はそのbarの`returns_history`を清算後equityで更新する。
+- 研究reset（2026-11-28 owner判断）に従い互換modeは設けない。以前のsimulatorはintrabar breachを見逃し、強制清算を無費用にしていたため、short/leverage口座（legacy executor・`allow_short=True`既定の`PPOTradingEnv`・native linear carry）のmargin call頻度、清算後equity、`retain_debt`の債務額は保守側へ変わる。long-only・非leverage・cash非負のspot口座（strict spot・native spot）はadverse lowでもcollateralがmaintenanceを下回らず、挙動は変わらない。保存済みevidence・runは再計算・再分類しない。
 - OHLCVだけからqueue positionやhidden liquidityを再現したとは主張しない。
 
 `MarketExecutor` の標準executionはnext-openであり、decision row `t` の注文は最初にrow `t+1` のopenで約定可能になる。participation capacityのvolume authorityは `ExecutionCostConfig.processing_bar_volume_capacity` に明示bindする。
@@ -879,10 +885,11 @@ Candidate runのexecution overlayがzeroでも、datasetに含まれるpoint-in-
 
 The canonical `MarketExecutor` defaults to `insolvency_valuation="floor_zero"`.
 This is the existing production/replay/PPO behavior: a terminated account is
-flattened with nonnegative cash and the historical execution-policy digest is
+flattened by a costed taker forced close with nonnegative cash (the charge is
+capped at the remaining nonnegative equity) and the historical execution-policy digest is
 unchanged. An explicitly configured `"retain_debt"` alternative is reserved
 for result-blind synthetic conformance of historical native-account research.
-It keeps a negative cash balance after forced insolvency and rejects a new
+It keeps a negative cash balance after forced insolvency, including the full forced-close cost, and rejects a new
 execution call when its incoming `BookState` is already insolvent, including a
 positive-equity margin call, before accepting orders or accruing gap carry.
 Within a call, it terminates processing at the first economic termination,

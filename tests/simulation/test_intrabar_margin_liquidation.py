@@ -293,3 +293,58 @@ def test_intrabar_wipeout_is_insolvency_with_declared_valuation(
         # floor_zero cannot charge a cost against nonpositive equity.
         assert _close(book.cash, cash)
         assert _close(book.total_cost, charged)
+
+
+@pytest.mark.parametrize("mode", ["floor_zero", "retain_debt"])
+def test_zero_cost_tick_rounded_close_liquidation_reconciles_return(mode: str) -> None:
+    dataset = _dataset(
+        open_=[100.0],
+        high=[155.0],
+        low=[100.0],
+        close=[153.0],
+        funding=[-0.1],
+    )
+    executor = MarketExecutor(
+        dataset,
+        _cost(fee_rate=0.0, spread_rate=0.0, tick_size=5.0),
+        insolvency_valuation=mode,
+    )
+    result = _hold(executor, _book([-10.0], 2000.0))
+
+    # The short survives the intrabar high. Funding then debits 153 and
+    # breaches maintenance at mark 153. The forced buy rounds to 155.
+    assert result.book.termination_reason is EconomicTerminationReason.MARGIN_CALL
+    assert result.book.exact_quantities == (Fraction(0),)
+    assert result.interval_cost == 0.0
+    assert result.interval_funding == pytest.approx(-153.0)
+    assert result.book.cash == pytest.approx(297.0)
+    expected = float(Fraction(297, 1000) - 1)
+    assert result.interval_net_return == pytest.approx(expected)
+    assert result.book.returns_history[-1] == pytest.approx(expected)
+
+
+def test_liquidation_rejects_underflowed_nonzero_impact_participation() -> None:
+    from trade_rl.data.contracts import VolumeUnit
+
+    dataset = replace(
+        _dataset(
+            open_=[100.0],
+            high=[100.0],
+            low=[100.0],
+            close=[100.0],
+            volume=1e200,
+        ),
+        volume_units=(VolumeUnit.QUOTE_NOTIONAL,),
+    )
+    quantities = np.array([1e-202])
+    notionals = np.array([1e-200])
+    executor = MarketExecutor(dataset, _cost(impact_rate=1e200))
+
+    with pytest.raises(ValueError, match="nonzero execution cost rate"):
+        executor._liquidation_participation(quantities, notionals, market_index=2)
+
+    # A zero configured impact must still admit the same finite inputs.
+    control = MarketExecutor(dataset, _cost(impact_rate=0.0))
+    assert control._liquidation_participation(
+        quantities, notionals, market_index=2
+    ).tolist() == [0.0]

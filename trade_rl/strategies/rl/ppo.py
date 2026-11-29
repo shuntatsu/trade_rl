@@ -347,6 +347,7 @@ class PPOTradingEnv(gym.Env):
         self.desired_quantity = 0.0
         self.index = self.start_index
         self._terminated = False
+        self._episode_poisoned = False
 
     def _initial_book(self) -> BookState:
         initial_prices: np.ndarray | None = None
@@ -412,6 +413,9 @@ class PPOTradingEnv(gym.Env):
         options: dict[str, object] | None = None,
     ) -> tuple[np.ndarray, dict[str, object]]:
         del options
+        # A failed reset can leave the symbol, RNG or account only partly reset.
+        # Publish a usable episode only after its initial observation succeeds.
+        self._episode_poisoned = True
         super().reset(seed=seed)
         if seed is not None:
             self._active_symbol_offset = -1
@@ -449,10 +453,13 @@ class PPOTradingEnv(gym.Env):
         self.desired_quantity = 0.0
         self.index = self.start_index
         self._terminated = False
-        return self._encoded_observation(), {
+        observation = self._encoded_observation()
+        info = {
             "symbol_index": self.active_symbol_index,
             "symbol": self.dataset.symbols[self.active_symbol_index],
         }
+        self._episode_poisoned = False
+        return observation, info
 
     def _settle_terminal_position(self) -> tuple[float, dict[str, object]]:
         if not self.settle_terminal_position:
@@ -578,6 +585,10 @@ class PPOTradingEnv(gym.Env):
         self,
         action: object,
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, object]]:
+        if self._episode_poisoned:
+            raise RuntimeError(
+                "PPOTradingEnv failed after possible state mutation; reset required"
+            )
         if self._terminated:
             raise RuntimeError("cannot step a terminated PPOTradingEnv")
         if self.active_symbol_index < 0:
@@ -605,6 +616,10 @@ class PPOTradingEnv(gym.Env):
             minimum_hold_bars=self.minimum_hold_bars,
         )
         minimum_hold_unlocked = was_minimum_hold_locked and not hold_decision.suppressed
+        # Execution, observers, settlement and observation encoding are not
+        # one rollback transaction. Once mutation can begin, any interruption
+        # requires a fresh reset; a failed action must not consume another bar.
+        self._episode_poisoned = True
         self.minimum_hold_decision_count += 1
         if hold_decision.suppressed:
             self.minimum_hold_suppressed_count += 1
@@ -754,6 +769,7 @@ class PPOTradingEnv(gym.Env):
             "termination_reason": execution.termination_reason,
         }
         info.update(settlement_info)
+        self._episode_poisoned = False
         return observation, reward, self._terminated, False, info
 
 

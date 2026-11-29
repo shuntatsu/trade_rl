@@ -632,3 +632,126 @@ def test_fully_settled_ppo_terminal_reports_complete_and_zero_cost() -> None:
     assert info["terminal_settlement_status"] == "complete"
     assert info["terminal_residual_exit_cost_amount"] == 0.0
     assert info["terminal_residual_log_return"] == 0.0
+
+
+def _assert_failed_episode_requires_reset(env: PPOTradingEnv) -> None:
+    index = env.index
+    quantities = env.book.exact_quantities
+    cash = env.book.cash
+    history = tuple(env.book.returns_history)
+    decisions = env.minimum_hold_decision_count
+    with pytest.raises(RuntimeError, match="reset required"):
+        env.step(2)
+    assert env.index == index
+    assert env.book.exact_quantities == quantities
+    assert env.book.cash == cash
+    assert tuple(env.book.returns_history) == history
+    assert env.minimum_hold_decision_count == decisions
+
+
+@pytest.mark.parametrize("operation", ["reset", "step"])
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
+def test_failed_ppo_observation_requires_fresh_reset(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    error_type: type[BaseException],
+) -> None:
+    env = _residual_env(_flat_cost_market())
+
+    def fail_observation() -> np.ndarray:
+        raise error_type("injected observation failure")
+
+    if operation == "step":
+        env.reset(seed=17)
+    with monkeypatch.context() as patch:
+        patch.setattr(env, "_encoded_observation", fail_observation)
+        with pytest.raises(error_type, match="injected observation failure"):
+            if operation == "reset":
+                env.reset(seed=17)
+            else:
+                env.step(2)
+
+    # The step fault occurs after execution, not during action validation.
+    assert env.index == (0 if operation == "reset" else 1)
+    _assert_failed_episode_requires_reset(env)
+    actual_observation, _ = env.reset(seed=17)
+    clean = _residual_env(_flat_cost_market())
+    expected_observation, _ = clean.reset(seed=17)
+    np.testing.assert_array_equal(actual_observation, expected_observation)
+    actual = env.step(2)
+    expected = clean.step(2)
+    np.testing.assert_array_equal(actual[0], expected[0])
+    assert actual[1:] == expected[1:]
+    assert env.book.exact_quantities == clean.book.exact_quantities
+    assert env.book.cash == clean.book.cash
+
+
+def test_ppo_late_settlement_row_failure_cannot_be_retried_as_actor_step() -> None:
+    env = _residual_env(_with_late_mark(_flat_cost_market(), row_index=3))
+    env.reset(seed=19)
+    env.step(2)
+    with pytest.raises(ValueError, match="decision-time mark unavailable"):
+        env.step(2)
+    assert env.index == 2
+    assert len(env.book.returns_history) == 2
+    _assert_failed_episode_requires_reset(env)
+
+
+def test_ppo_residual_valuation_failure_requires_fresh_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_rl.strategies.rl import ppo
+
+    env = _residual_env(_flat_cost_market())
+    env.reset(seed=23)
+    env.step(2)
+
+    def fail_valuation(*args: object, **kwargs: object) -> None:
+        raise ValueError("injected terminal residual valuation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ppo, "terminal_residual_exit_cost", fail_valuation)
+        with pytest.raises(
+            ValueError, match="injected terminal residual valuation failure"
+        ):
+            env.step(2)
+    assert env.index == env.stop_index
+    assert len(env.book.returns_history) == 3
+    _assert_failed_episode_requires_reset(env)
+
+
+def test_ppo_observer_failure_does_not_repeat_external_callback() -> None:
+    from trade_rl.simulation.stateful.execution import StatefulExecutionObservation
+
+    observed: list[StatefulExecutionObservation] = []
+
+    def fail_observer(observation: StatefulExecutionObservation) -> None:
+        observed.append(observation)
+        raise RuntimeError("injected external observer failure")
+
+    env = PPOTradingEnv(
+        _flat_cost_market(),
+        feature_indices=(0,),
+        start_index=0,
+        stop_index=3,
+        gross_budget=0.5,
+        execution_observer=fail_observer,
+    )
+    env.reset(seed=29)
+    with pytest.raises(RuntimeError, match="injected external observer failure"):
+        env.step(2)
+    assert len(observed) == 1
+    _assert_failed_episode_requires_reset(env)
+    assert len(observed) == 1
+
+
+def test_ppo_invalid_action_preflight_keeps_episode_retryable() -> None:
+    env = _residual_env(_flat_cost_market())
+    env.reset(seed=31)
+    with pytest.raises(ValueError, match="action must be an integer"):
+        env.step(3)
+    assert env.index == 0
+    assert env.minimum_hold_decision_count == 0
+    _, _, terminated, truncated, _ = env.step(2)
+    assert not terminated and not truncated
+    assert env.index == 1

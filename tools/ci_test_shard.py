@@ -34,7 +34,9 @@ _MEASURED_MODULE_AFFINITY = {
 # 45744299892 and 45744743567, cross-checked against 45746974291. Keep
 # expensive shared fixtures together; preserve the established four-way map.
 _MEASURED_EIGHT_WAY_AFFINITY = {
-    "tests/tools/tier_d_nonrl/test_task18_native_recovery.py": 2,
+    # Measured eight-way Full CI found the recovery module dominating shard 2;
+    # move the intact module to the less-loaded shard 3 (preserve fixture reuse).
+    "tests/tools/tier_d_nonrl/test_task18_native_recovery.py": 3,
     "tests/tools/tier_d_nonrl/test_task18_native_artifact.py": 1,
 }
 

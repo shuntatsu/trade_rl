@@ -137,6 +137,8 @@ stepの`info`では、risk後の`target_weight`と約定後の`realized_weight`�
 
 PPO環境はreset開始行、stepの現在行と処理対象行、各terminal-settlement行を確認し、raw rowの `available_at` が同じ行のtimestampより後なら処理を停止します。これにより宣言された遅着価格を初期weight、risk、約定、terminal observationへ通しません。`information_available=False`だけでは拒否せず、同時刻は許します。独立availability clockのない明示`mark_price`や、PPO外の直接`MarketExecutor`利用に対する全体保証ではありません。
 
+状態変更後の執行・observer・終端決済・報酬評価・観測生成で失敗または中断したepisodeは、成功したresetまでstepを拒否します。reset自体の失敗も同じです。外部callbackの二重実行や、返却されなかったrewardのまま次のbarへ進むことを防ぎます。状態変更前の不正actionは修正して再試行できます。失敗した会計や外部side effectを取り消す機能ではありません。
+
 Directional PPOでは学習とdevelopment評価が同じbase execution設定を共有し、Datasetにあるborrowも両方で課します。過去のPPO実験は当時の実装へ固定された証拠であり、この修正後の学習経済へ自動的に読み替えません。
 
 ## 6. net returnからrewardを作る

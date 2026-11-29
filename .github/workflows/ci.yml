@@ -24,7 +24,7 @@ env:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name != 'pull_request_review' || github.event.action != 'submitted' || github.event.review.state != 'commented' }}
+  cancel-in-progress: true
 
 jobs:
   fast:
@@ -100,7 +100,7 @@ jobs:
 
   core-tests:
     name: Lean Core tests (${{ matrix.shard }}/8)
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.ref == 'main'))
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -155,7 +155,7 @@ jobs:
   core:
     name: Lean Core
     needs: [core-tests]
-    if: always() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.ref == 'main'))
+    if: always() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     steps:
       - name: Require all test shards to succeed
@@ -277,7 +277,7 @@ jobs:
 
   ppo-runtime:
     name: PPO Runtime
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.ref == 'main'))
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout exact head
@@ -306,7 +306,7 @@ jobs:
 
   guide:
     name: Human Guide
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.ref == 'main'))
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     env:
       GUIDE_SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -369,7 +369,7 @@ jobs:
 
   market-store:
     name: Market Store PostgreSQL
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.base.ref == 'main'))
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -448,15 +448,13 @@ jobs:
           test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
-  independent-review:
-    name: Generic Independent Research Review
+  # Full software checks run once per PR head, independently of review events.
+  pr-software-verification:
+    name: PR Software Verification
     needs: [core, ppo-runtime, guide, market-store]
-    if: >-
-      always() &&
-      (github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
+    permissions: {}
     steps:
       - name: Require comprehensive verification
         env:
@@ -471,6 +469,15 @@ jobs:
           test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
+  # Review edits and submissions refresh only the exact-head review decision.
+  independent-review:
+    name: Generic Independent Research Review
+    if: github.event_name == 'pull_request_review' && github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
       - name: Checkout exact head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

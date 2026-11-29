@@ -18,6 +18,7 @@ from trade_rl.data.identity import (
     MARKET_DATASET_IDENTITY_SCHEMA_V7,
     MARKET_DATASET_IDENTITY_SCHEMA_V8,
     MARKET_DATASET_IDENTITY_SCHEMA_V9,
+    MARKET_DATASET_IDENTITY_SCHEMA_V10,
     canonical_identity_json,
     compute_market_dataset_id,
     parse_identity_json,
@@ -162,6 +163,14 @@ def _datetime64_ns_array(value: np.ndarray, *, field_name: str) -> np.ndarray:
     return _readonly_array(normalized, dtype=np.dtype("datetime64[ns]"))
 
 
+def _session_close_frequency(timestamp_ns: np.ndarray) -> Fraction:
+    """Observed ACT/365F frequency from a validated ordered close grid."""
+    return Fraction(
+        (len(timestamp_ns) - 1) * 365 * 24 * _NS_PER_HOUR,
+        int(timestamp_ns[-1]) - int(timestamp_ns[0]),
+    )
+
+
 def _optional_array(
     value: np.ndarray | None,
     *,
@@ -188,7 +197,8 @@ class MarketDataset:
     exactly regular cadence. Session datasets may contain overnight, weekend and
     holiday gaps while preserving strictly increasing timestamps. An explicit
     native_clock selects the distinct v8 fixed-grid or v9 UTC-month contract.
-    Both bind an exact rational frequency; only v9 is duration-varying.
+    Explicit session_open_at selects v10 with variable processing durations.
+    All three bind an exact rational frequency.
     No legacy calendar or integer cadence is reinterpreted.
     """
 
@@ -252,6 +262,7 @@ class MarketDataset:
     # economics separately from the legacy rate-at-bar-mark calculation.
     funding_price_rate: np.ndarray | None = None
     native_clock: NativeBarClock | None = None
+    session_open_at: np.ndarray | None = None
     _timestamp_ns: np.ndarray = field(init=False, repr=False)
     _bar_duration_ns: int | None = field(init=False, repr=False)
     _nominal_bar_hours: float | None = field(init=False, repr=False)
@@ -285,7 +296,12 @@ class MarketDataset:
             field="global_feature_names",
         )
         periods_per_year: object = self.periods_per_year
-        if self.native_clock is None:
+        if self.native_variable_session:
+            if type(periods_per_year) is not Fraction or periods_per_year <= 0:
+                raise ValueError(
+                    "variable session requires exact rational annual frequency"
+                )
+        elif self.native_clock is None:
             if (
                 isinstance(periods_per_year, bool)
                 or not isinstance(periods_per_year, Integral)
@@ -325,6 +341,24 @@ class MarketDataset:
             calendar_kind = MarketCalendarKind(self.calendar_kind)
         except ValueError as error:
             raise ValueError("calendar_kind is not supported") from error
+        if self.native_variable_session:
+            if (
+                calendar_kind is not MarketCalendarKind.SESSION
+                or self.native_clock is not None
+                or self.nominal_bar_hours is not None
+            ):
+                raise ValueError(
+                    "variable session excludes a native clock or nominal bar duration"
+                )
+            if (
+                self.available_at is None
+                or self.funding_price_rate is None
+                or self.funding_due is None
+                or self.funding_event_count is None
+            ):
+                raise ValueError(
+                    "variable session requires explicit availability and funding evidence"
+                )
         if self.native_clock is not None or (
             calendar_kind is MarketCalendarKind.SESSION
             and self.funding_price_rate is not None
@@ -416,7 +450,40 @@ class MarketDataset:
             )
 
         bar_duration_ns: int | None
-        if self.native_clock is not None:
+        session_open_at = self.session_open_at
+        if session_open_at is not None:
+            if type(session_open_at) is not np.ndarray or session_open_at.shape != (
+                n_bars,
+            ):
+                raise ValueError(
+                    "session open times must be a one-dimensional datetime64 array"
+                )
+            session_open_at = _datetime64_ns_array(
+                session_open_at, field_name="session_open_at"
+            )
+            open_ns = session_open_at.view(np.int64)
+            if np.any(open_ns % 1_000_000_000) or np.any(timestamp_ns % 1_000_000_000):
+                raise ValueError(
+                    "variable session requires whole-second opens and closes"
+                )
+            for index, (opened, closed) in enumerate(
+                zip(open_ns, timestamp_ns, strict=True)
+            ):
+                duration = int(closed) - int(opened)
+                if not 0 < duration <= 2**63 - 1:
+                    raise ValueError(
+                        "session open must precede its close by a representable duration"
+                    )
+                if index and int(opened) < int(timestamp_ns[index - 1]):
+                    raise ValueError("session open overlaps the preceding bar")
+            expected_frequency = _session_close_frequency(timestamp_ns)
+            if periods_per_year != expected_frequency:
+                raise ValueError(
+                    "variable session frequency must match observed close-to-close elapsed time"
+                )
+            bar_duration_ns = None
+            nominal_bar_hours = None
+        elif self.native_clock is not None:
             if calendar_kind is not MarketCalendarKind.CONTINUOUS:
                 raise ValueError("native fixed execution requires a continuous market")
             starts, ends = self.native_clock.interval_bounds(normalized_timestamps)
@@ -850,7 +917,7 @@ class MarketDataset:
             raise ValueError("cash_rate must be finite")
         if funding_price_rate is not None and not np.isfinite(funding_price_rate).all():
             raise ValueError("funding_price_rate must be finite")
-        if self.native_clock is not None:
+        if self.native_clock is not None or self.native_variable_session:
             assert funding_price_rate is not None
             if np.any(funding_due != (funding_event_count > 0)) or np.any(
                 (funding_event_count == 0)
@@ -938,6 +1005,7 @@ class MarketDataset:
         object.__setattr__(self, "split_factor", split_factor)
         object.__setattr__(self, "delisting_recovery", delisting_recovery)
         object.__setattr__(self, "cash_rate", cash_rate)
+        object.__setattr__(self, "session_open_at", session_open_at)
         object.__setattr__(self, "_timestamp_ns", timestamp_ns)
         object.__setattr__(self, "_bar_duration_ns", bar_duration_ns)
         object.__setattr__(self, "_nominal_bar_hours", nominal_bar_hours)
@@ -982,6 +1050,12 @@ class MarketDataset:
                 )
             ):
                 raise ValueError("native clock and identity schema do not match")
+            if self.native_variable_session != (
+                identity_schema == MARKET_DATASET_IDENTITY_SCHEMA_V10
+            ):
+                raise ValueError(
+                    "variable session opens and identity schema do not match"
+                )
             if (
                 identity_schema == MARKET_DATASET_IDENTITY_SCHEMA
                 and funding_price_rate is not None
@@ -998,6 +1072,7 @@ class MarketDataset:
                 MARKET_DATASET_IDENTITY_SCHEMA_V7,
                 MARKET_DATASET_IDENTITY_SCHEMA_V8,
                 MARKET_DATASET_IDENTITY_SCHEMA_V9,
+                MARKET_DATASET_IDENTITY_SCHEMA_V10,
             ):
                 stored_contract = payload.get("dataset_contract")
                 if not isinstance(stored_contract, dict) or canonical_identity_json(
@@ -1041,7 +1116,11 @@ class MarketDataset:
             "symbols": self.symbols,
             "volume_units": tuple(value.value for value in self.volume_units),
         }
-        if self.native_clock is not None:
+        if self.native_variable_session:
+            assert isinstance(self.periods_per_year, Fraction)
+            arrays["periods_per_year"] = frequency_payload(self.periods_per_year)
+            arrays["session_open_semantics"] = "explicit_utc_session_open_v1"
+        elif self.native_clock is not None:
             assert isinstance(self.periods_per_year, Fraction)
             arrays["periods_per_year"] = frequency_payload(self.periods_per_year)
             arrays["native_clock"] = (
@@ -1101,6 +1180,8 @@ class MarketDataset:
         }
         if self.funding_price_rate is not None:
             arrays["funding_price_rate"] = self.funding_price_rate
+        if self.session_open_at is not None:
+            arrays["session_open_at"] = self.session_open_at
         return arrays
 
     def with_content_identity(
@@ -1122,7 +1203,9 @@ class MarketDataset:
                 "cross-asset source provenance cannot be rebound through generic identity"
             )
         _validate_cross_asset_global_provenance(self.global_feature_names, payload)
-        if self.native_clock is not None:
+        if self.native_variable_session:
+            payload["schema"] = MARKET_DATASET_IDENTITY_SCHEMA_V10
+        elif self.native_clock is not None:
             payload["schema"] = (
                 MARKET_DATASET_IDENTITY_SCHEMA_V9
                 if self.native_calendar_month
@@ -1170,13 +1253,34 @@ class MarketDataset:
         )
 
     @property
+    def native_variable_session(self) -> bool:
+        """An explicit per-row open, never a nominal or inferred duration."""
+        return self.session_open_at is not None
+
+    def session_gap_processing_ns(self, processing_index: int) -> tuple[int, int]:
+        """Return exact gap and processing durations for a declared open."""
+        if self.session_open_at is None:
+            raise ValueError("variable session open times are required")
+        if type(processing_index) is not int or not 1 <= processing_index < self.n_bars:
+            raise ValueError("session processing index is outside the dataset")
+        opened = int(self.session_open_at[processing_index].astype(np.int64))
+        return (
+            opened - int(self._timestamp_ns[processing_index - 1]),
+            int(self._timestamp_ns[processing_index]) - opened,
+        )
+
+    @property
     def regular_cadence(self) -> bool:
         return self._bar_duration_ns is not None
 
     @property
     def bar_hours(self) -> float:
         if self._nominal_bar_hours is None:
-            raise ValueError("calendar month has no fixed bar hours")
+            raise ValueError(
+                "variable session has no fixed bar hours"
+                if self.native_variable_session
+                else "calendar month has no fixed bar hours"
+            )
         return self._nominal_bar_hours
 
     def elapsed_hours(self, start_index: int, end_index: int) -> float:
@@ -1507,7 +1611,7 @@ def _require_available_marks_at_row(
             f"timestamp={timestamp}"
         )
 
-    if dataset.native_clock is not None:
+    if dataset.native_clock is not None or dataset.native_variable_session:
         information = dataset.resolved_array("information_available")
         unavailable_symbols = sorted(
             symbol_index

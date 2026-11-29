@@ -83,6 +83,9 @@ class BoundObjectiveClock:
             "schema": (
                 "bound_calendar_month_objective_clock_v1"
                 if isinstance(self.clock, CalendarMonthFinancialClockContract)
+                else "bound_variable_session_objective_clock_v1"
+                if isinstance(self.clock, SessionFinancialClockContract)
+                and self.clock.session_open_ns
                 else "bound_session_objective_clock_v1"
                 if isinstance(self.clock, SessionFinancialClockContract)
                 else "bound_objective_clock_v1"

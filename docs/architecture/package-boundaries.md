@@ -1089,7 +1089,7 @@ import先とsignatureを維持対象とする。別の実行engineや会計adapt
 | `trade_rl.strategies.portfolio` | `PortfolioPolicy`, `PortfolioDecisionSnapshot`, `PortfolioTargetProposal` |
 | `trade_rl.risk` / `trade_rl.simulation` | `PreTradeRisk`, `PreTradeRiskConfig` / `ExecutionCostConfig` |
 | `trade_rl.simulation` | `runtime_execution_policy_digest` (source-free runtime identity) |
-| `trade_rl.simulation.objectives` | `CapitalContract`, `ObjectiveContract`, `FinancialClockContract`, `CalendarMonthFinancialClockContract`, `SessionFinancialClockContract`, `BoundObjectiveClock` (explicit fixed, UTC-calendar or caller-declared session financial window; no execution authority) |
+| `trade_rl.simulation.objectives` | `CapitalContract`, `ObjectiveContract`, `FinancialClockContract`, `CalendarMonthFinancialClockContract`, `SessionFinancialClockContract`, `BoundObjectiveClock` (explicit fixed, UTC-calendar or caller-declared nominal/variable session financial window with pinned opens for variable sessions; no execution authority) |
 | `trade_rl.simulation.training_identity` | `training_execution_config_payload`, `training_execution_config_digest`, `training_risk_config_payload`, `training_risk_config_digest` (full legacy training config identity) |
 | `trade_rl.data.timestamps` | `utc_timestamp_ns` (exact native scalar UTC timestamp) |
 | `trade_rl.risk.spot_cash` / `trade_rl.strategies.allocation.spot_cash` | `spot_cash_target_factor` / `SpotCashBudgetPolicy` |

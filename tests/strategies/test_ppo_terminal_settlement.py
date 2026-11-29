@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -548,3 +549,86 @@ def test_terminal_settlement_matches_economic_termination_path() -> None:
     assert env.book.termination_reason == replay.book.termination_reason
     assert env.book.portfolio_value == pytest.approx(replay.book.portfolio_value)
     assert info["terminal_settlement_termination_reason"] == env.book.termination_reason
+
+
+def _residual_env(dataset: MarketDataset) -> PPOTradingEnv:
+    return PPOTradingEnv(
+        dataset,
+        feature_indices=(0,),
+        start_index=0,
+        stop_index=3,
+        gross_budget=0.5,
+        initial_capital=1_000.0,
+        execution_cost=DIRECTIONAL_BASE_EXECUTION_COST,
+        settle_terminal_position=True,
+    )
+
+
+def test_unsettled_terminal_residual_pays_modelled_exit_cost() -> None:
+    base = _flat_cost_market()
+    dataset = replace(
+        base,
+        max_participation_rate=np.full_like(base.close, 1e-6),
+    )
+    env = _residual_env(dataset)
+    env.reset(seed=13)
+
+    _, first_reward, _, _, _ = env.step(2)
+    _, final_reward, terminated, truncated, info = env.step(2)
+
+    assert terminated is True and truncated is False
+    assert info["terminal_settlement_complete"] is False
+    assert info["terminal_settlement_status"] == "unsettled_residual"
+    notional = abs(float(env.book.position_values[0]))
+    assert notional > 0.0
+    exit_cost = float(info["terminal_residual_exit_cost_amount"])
+    # Dataset fee plus the full dataset spread on the residual notional.
+    assert exit_cost >= notional * (0.001 + 0.002) - 1e-9
+    residual = info["terminal_residual"]
+    assert isinstance(residual, dict)
+    assert residual["symbols"][0]["method"] == "modelled_taker_exit"
+    value = env.book.portfolio_value
+    free_mark_total = math.log(value / env.initial_capital)
+    assert first_reward + final_reward == pytest.approx(
+        math.log((value - exit_cost) / env.initial_capital)
+    )
+    assert first_reward + final_reward < free_mark_total - 1e-6
+    assert float(info["terminal_residual_log_return"]) == pytest.approx(
+        math.log1p(-exit_cost / value)
+    )
+
+
+def test_untradable_close_residual_is_written_off() -> None:
+    base = _flat_cost_market()
+    tradable = base.tradable.copy()
+    tradable[3, 0] = False
+    env = _residual_env(replace(base, tradable=tradable))
+    env.reset(seed=29)
+
+    env.step(2)
+    _, _, terminated, _, info = env.step(2)
+
+    assert terminated is True
+    assert info["terminal_settlement_complete"] is False
+    residual = info["terminal_residual"]
+    assert isinstance(residual, dict)
+    symbol = residual["symbols"][0]
+    assert symbol["method"] == "write_off"
+    assert float(info["terminal_residual_exit_cost_amount"]) == pytest.approx(
+        abs(float(env.book.position_values[0]))
+    )
+
+
+def test_fully_settled_ppo_terminal_reports_complete_and_zero_cost() -> None:
+    env = _residual_env(_flat_cost_market())
+    env.reset(seed=7)
+
+    env.step(2)
+    _, _, terminated, _, info = env.step(2)
+
+    assert terminated is True
+    assert env.book.quantities[0] == pytest.approx(0.0)
+    assert info["terminal_settlement_complete"] is True
+    assert info["terminal_settlement_status"] == "complete"
+    assert info["terminal_residual_exit_cost_amount"] == 0.0
+    assert info["terminal_residual_log_return"] == 0.0

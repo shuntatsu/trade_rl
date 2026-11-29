@@ -107,6 +107,7 @@ trade_rl/
 │   ├── quantities.py
 │   ├── stateful/
 │   ├── targets/
+│   ├── terminal_residual.py
 │   └── training_identity.py
 └── strategies/
     ├── __init__.py
@@ -507,6 +508,11 @@ event evidence; `orders/admission.py` rejects requests beyond exact inventory.
 stateful fills and terminal dust valuation. In causal mode it admits only the
 immediately preceding observed bar; a missing or unpublished reference yields
 zero capacity. It reads Dataset inputs without mutating book or order state.
+`terminal_residual.py` values the conservative hypothetical exit of inventory
+left after reserved terminal settlement (taker fee, full spread, extrapolated
+impact and expected slippage, or a full write-off when no exit is possible) for
+Gym learning rewards. It reuses that capacity reference, places no order and
+never amends the book or an evaluation ledger.
 `liquidity.py` takes an explicit exact initial position for reduce-only requests
 and advances it in allocation priority order for all accepted fills. It owns no
 BookState mutation. `stateful/symbol_fills.py` supplies and rechecks inventory

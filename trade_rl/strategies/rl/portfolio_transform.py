@@ -55,15 +55,14 @@ _SESSION_TRANSFORM_SCHEMA = "shared_portfolio_session_observation_transform_v2"
 _SESSION_CARRY_TRANSFORM_SCHEMA = (
     "shared_portfolio_session_linear_carry_observation_transform_v2"
 )
-_LEGACY_TRANSFORM_SCHEMAS = frozenset(
-    {
-        "shared_portfolio_observation_transform_v1",
-        "shared_portfolio_calendar_month_observation_transform_v1",
-        "shared_portfolio_fixed_linear_carry_observation_transform_v1",
-        "shared_portfolio_calendar_month_linear_carry_observation_transform_v1",
-        "shared_portfolio_session_observation_transform_v1",
-        "shared_portfolio_session_linear_carry_observation_transform_v1",
-    }
+# JSON schema values may be unhashable before validation.
+_LEGACY_TRANSFORM_SCHEMAS = (
+    "shared_portfolio_observation_transform_v1",
+    "shared_portfolio_calendar_month_observation_transform_v1",
+    "shared_portfolio_fixed_linear_carry_observation_transform_v1",
+    "shared_portfolio_calendar_month_linear_carry_observation_transform_v1",
+    "shared_portfolio_session_observation_transform_v1",
+    "shared_portfolio_session_linear_carry_observation_transform_v1",
 )
 _LEGACY_TRANSFORMED_OBSERVATION_SCHEMA = "shared_portfolio_dict_transform_v1"
 _SESSION_RUNTIME_BINDING_SCHEMA = (

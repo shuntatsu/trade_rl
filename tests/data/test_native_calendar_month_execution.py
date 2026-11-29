@@ -335,3 +335,152 @@ def test_month_rejects_non_spot_multipliers_and_contract_volume():
         ).with_content_identity()
         with pytest.raises(ValueError, match="unit-multiplier Spot"):
             MarketExecutor(changed, native_cost(), native_calendar_month=True)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "root_key",
+        "root_proxy",
+        "root_subclass",
+        "schema_version",
+        "dataset_id",
+        "kind",
+        "start_index",
+        "stop_index",
+        "closes_tuple",
+        "closes_list_subclass",
+        "closes_int_subclass",
+        "values_tuple",
+        "values_list_subclass",
+        "values_float_subclass",
+        "values_bool",
+        "clock_proxy",
+        "clock_subclass",
+        "clock_key",
+        "clock_kind",
+        "frequency_proxy",
+        "frequency_subclass",
+        "frequency_key",
+        "frequency_numerator",
+        "frequency_denominator",
+        "elapsed_proxy",
+        "elapsed_subclass",
+        "elapsed_key",
+        "elapsed_numerator",
+        "elapsed_denominator",
+        "wrong_close",
+        "wrong_elapsed",
+        "wrong_interval",
+        "unknown_field",
+        "nan",
+    ],
+)
+def test_calendar_month_return_decoder_requires_native_wire_members(mutation):
+    from types import MappingProxyType
+
+    from trade_rl.evaluation.native_calendar_returns import (
+        calendar_month_returns_for_replay,
+        load_native_calendar_month_return_payload,
+        native_calendar_month_return_payload,
+    )
+
+    class TextAlias(str):
+        pass
+
+    class IntAlias(int):
+        pass
+
+    class FloatAlias(float):
+        pass
+
+    class DictAlias(dict):
+        pass
+
+    class ListAlias(list):
+        pass
+
+    dataset = _dataset()
+    returns = calendar_month_returns_for_replay(dataset, (-0.0, 0.125), start_index=1)
+    payload = native_calendar_month_return_payload(dataset, returns, start_index=1)
+    if mutation == "root_key":
+        payload = {TextAlias(k) if k == "kind" else k: v for k, v in payload.items()}
+    elif mutation == "root_proxy":
+        payload = MappingProxyType(payload)
+    elif mutation == "root_subclass":
+        payload = DictAlias(payload)
+    elif mutation in {"schema_version", "dataset_id", "kind"}:
+        payload[mutation] = TextAlias(payload[mutation])
+    elif mutation in {"start_index", "stop_index"}:
+        payload[mutation] = IntAlias(payload[mutation])
+    elif mutation == "closes_tuple":
+        payload["closes_ns"] = tuple(payload["closes_ns"])
+    elif mutation == "closes_list_subclass":
+        payload["closes_ns"] = ListAlias(payload["closes_ns"])
+    elif mutation == "closes_int_subclass":
+        payload["closes_ns"][0] = IntAlias(payload["closes_ns"][0])
+    elif mutation == "values_tuple":
+        payload["values"] = tuple(payload["values"])
+    elif mutation == "values_list_subclass":
+        payload["values"] = ListAlias(payload["values"])
+    elif mutation == "values_float_subclass":
+        payload["values"][1] = FloatAlias(payload["values"][1])
+    elif mutation == "values_bool":
+        payload["values"][0] = False
+    elif mutation == "clock_kind":
+        payload["clock"]["kind"] = TextAlias(payload["clock"]["kind"])
+    elif mutation.startswith(("clock_", "frequency_", "elapsed_")):
+        owner, member = mutation.split("_", 1)
+        field = {
+            "clock": "clock",
+            "frequency": "periods_per_year",
+            "elapsed": "elapsed_years",
+        }[owner]
+        if member == "proxy":
+            payload[field] = MappingProxyType(payload[field])
+        elif member == "subclass":
+            payload[field] = DictAlias(payload[field])
+        elif member == "key":
+            payload[field] = {TextAlias(k): v for k, v in payload[field].items()}
+        elif member in {"numerator", "denominator"}:
+            payload[field][member] = IntAlias(payload[field][member])
+        else:
+            pytest.fail(f"unknown nested mutation {mutation}")
+    elif mutation == "wrong_close":
+        payload["closes_ns"][0] += 1
+    elif mutation == "wrong_elapsed":
+        payload["elapsed_years"] = {"numerator": 1, "denominator": 2}
+    elif mutation == "wrong_interval":
+        payload["stop_index"] += 1
+    elif mutation == "unknown_field":
+        payload["unknown"] = 0
+    elif mutation == "nan":
+        payload["values"][0] = float("nan")
+    else:
+        pytest.fail(f"unknown mutation {mutation}")
+    with pytest.raises(ValueError):
+        load_native_calendar_month_return_payload(dataset, payload)
+
+
+def test_calendar_month_return_decoder_preserves_valid_signed_zero_and_interval():
+    from trade_rl.evaluation.native_calendar_returns import (
+        calendar_month_returns_for_replay,
+        load_native_calendar_month_return_payload,
+        native_calendar_month_return_payload,
+    )
+
+    dataset = _dataset()
+    returns = calendar_month_returns_for_replay(dataset, (-0.0, 0.125), start_index=1)
+    payload = native_calendar_month_return_payload(dataset, returns, start_index=1)
+    decoded = load_native_calendar_month_return_payload(
+        dataset, json.loads(json.dumps(payload))
+    )
+    assert decoded == returns
+    assert np.signbit(decoded.values[0])
+    assert decoded.exact_elapsed_years == Fraction(60, 365)
+    assert decoded.closes_ns == tuple(
+        int(x) for x in dataset.timestamps[2:4].view(np.int64)
+    )
+    assert (
+        native_calendar_month_return_payload(dataset, decoded, start_index=1) == payload
+    )

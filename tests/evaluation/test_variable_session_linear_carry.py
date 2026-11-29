@@ -350,3 +350,34 @@ def test_variable_session_cannot_enter_existing_nominal_session_gym():
     ).with_content_identity()
     with pytest.raises(ValueError, match="variable session"):
         _env(data, bound=bound)
+
+
+@pytest.mark.parametrize("variable", [False, True])
+def test_view_preserves_contract_multipliers_when_symbol_and_bar_counts_match(variable):
+    from tests.data.test_market_dataset_v2 import kwargs
+    from trade_rl.data.contracts import MarketCalendarKind, VolumeUnit
+    from trade_rl.data.view import MarketDatasetView
+
+    values = kwargs(n_bars=6, n_symbols=6)
+    multipliers = np.arange(1, 7, dtype=float)
+    values.update(
+        volume_units=(VolumeUnit.CONTRACTS,) * 6,
+        contract_multipliers=multipliers,
+    )
+    if variable:
+        times = values["timestamps"]
+        values.update(
+            calendar_kind=MarketCalendarKind.SESSION,
+            periods_per_year=Fraction(8760),
+            session_open_at=times - np.timedelta64(30, "m"),
+            available_at=np.broadcast_to(times[:, None], (6, 6)).copy(),
+            funding_price_rate=np.zeros((6, 6)),
+            funding_due=np.zeros((6, 6), dtype=bool),
+            funding_event_count=np.zeros((6, 6), dtype=np.int32),
+        )
+    dataset = MarketDataset(**values).with_content_identity()
+    materialized = MarketDatasetView(dataset, 1, 5).materialize()
+    assert materialized.n_bars == 4
+    assert materialized.symbols == dataset.symbols
+    np.testing.assert_array_equal(materialized.contract_multipliers, multipliers)
+    assert materialized.with_content_identity().identity_verified

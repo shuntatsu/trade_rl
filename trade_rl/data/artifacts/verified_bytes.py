@@ -20,6 +20,7 @@ from trade_rl.data.artifacts.codec import (
     DATASET_ARTIFACT_SCHEMA_V4,
     DATASET_ARTIFACT_SCHEMA_V5,
     DATASET_ARTIFACT_SCHEMA_V6,
+    DATASET_ARTIFACT_SCHEMA_V7,
     _artifact_schema_for_identity,
     _mapping,
     _restore_dataset,
@@ -58,6 +59,7 @@ def load_dataset_from_verified_bytes(
         DATASET_ARTIFACT_SCHEMA_V4,
         DATASET_ARTIFACT_SCHEMA_V5,
         DATASET_ARTIFACT_SCHEMA_V6,
+        DATASET_ARTIFACT_SCHEMA_V7,
     }:
         raise ValueError("unsupported dataset artifact schema")
     scalar_meta = dict(_mapping(manifest.get("dataset"), field="dataset"))
@@ -83,6 +85,7 @@ def load_dataset_from_verified_bytes(
             DATASET_ARTIFACT_SCHEMA_V4,
             DATASET_ARTIFACT_SCHEMA_V5,
             DATASET_ARTIFACT_SCHEMA_V6,
+            DATASET_ARTIFACT_SCHEMA_V7,
         )
         and not has_funding_price_rate
     ):

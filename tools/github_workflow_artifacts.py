@@ -13,7 +13,7 @@ import os
 import re
 from typing import Any, NamedTuple, Protocol
 
-from tools.github_workflow_attempts import validate_workflow_state
+from tools.github_workflow_attempts import _scalar_text, validate_workflow_state
 from tools.github_workflow_ref_guard import _valid_branch_name
 
 _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -67,7 +67,7 @@ def _repo(api: ArtifactReadApi, expected: str) -> tuple[str, int, str]:
     return (
         name.casefold(),
         _positive(raw.get("id"), "repository id"),
-        _text(raw.get("node_id"), "repository node id"),
+        _scalar_text(raw.get("node_id"), "repository node id"),
     )
 
 
@@ -97,7 +97,7 @@ def _run(api: ArtifactReadApi, run_id: int, repository_id: int) -> _Run:
         sha,
         status,
         conclusion,
-        _text(raw.get("updated_at"), "run updated_at"),
+        _scalar_text(raw.get("updated_at"), "run updated_at"),
         repository_id,
         head_repo_id,
     )
@@ -106,8 +106,8 @@ def _run(api: ArtifactReadApi, run_id: int, repository_id: int) -> _Run:
 def _artifact(raw: Any, run: _Run) -> dict[str, Any]:
     item = _mapping(raw, "artifact")
     artifact_id = _positive(item.get("id"), "artifact id")
-    node_id = _text(item.get("node_id"), "artifact node_id")
-    name = _text(item.get("name"), "artifact name")
+    node_id = _scalar_text(item.get("node_id"), "artifact node_id")
+    name = _scalar_text(item.get("name"), "artifact name")
     size = item.get("size_in_bytes")
     if type(size) is not int or size < 0:
         raise ValueError("artifact size_in_bytes is invalid")

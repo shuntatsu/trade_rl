@@ -57,7 +57,12 @@ class StatefulBarLifecycle:
             previous_index,
             processing_index,
         )
-        if (
+        if dataset.native_variable_session:
+            gap_ns, processing_ns = dataset.session_gap_processing_ns(processing_index)
+            year_ns = 365 * 86400 * 1_000_000_000
+            gap_year_fraction = gap_ns / year_ns
+            processing_year_fraction = processing_ns / year_ns
+        elif (
             dataset.native_calendar_month
             or elapsed_hours <= dataset.bar_hours + _TOLERANCE
         ):

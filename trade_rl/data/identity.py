@@ -14,6 +14,7 @@ MARKET_DATASET_IDENTITY_SCHEMA = "market_dataset_identity_v6"
 MARKET_DATASET_IDENTITY_SCHEMA_V7 = "market_dataset_identity_v7"
 MARKET_DATASET_IDENTITY_SCHEMA_V8 = "market_dataset_identity_v8"
 MARKET_DATASET_IDENTITY_SCHEMA_V9 = "market_dataset_identity_v9"
+MARKET_DATASET_IDENTITY_SCHEMA_V10 = "market_dataset_identity_v10"
 
 DATASET_ID_ARRAY_FIELDS = (
     "timestamps",
@@ -135,6 +136,8 @@ def compute_market_dataset_id(
         MARKET_DATASET_IDENTITY_SCHEMA_V9,
     ):
         fields = DATASET_ID_ARRAY_FIELDS_V7
+    elif schema == MARKET_DATASET_IDENTITY_SCHEMA_V10:
+        fields = (*DATASET_ID_ARRAY_FIELDS_V7, "session_open_at")
     else:
         raise ValueError("unsupported market dataset identity schema")
     missing = [name for name in fields if name not in arrays]

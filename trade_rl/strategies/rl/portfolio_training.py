@@ -26,6 +26,8 @@ from trade_rl.strategies.rl.portfolio_inference_bundle import (
     _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
     _SESSION_TRAINING_CONTEXT_SCHEMA,
     _TRAINING_CONTEXT_SCHEMA,
+    _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
+    _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
     _space_descriptor,
     capture_portfolio_source_runtime,
 )
@@ -660,7 +662,11 @@ def fit_shared_portfolio_ppo(
     profile = env.market_order_profile
     training_context: dict[str, object] = {
         "schema": (
-            _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA
+            _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA
+            if transform.session_open_ns and env.native_session_linear_carry
+            else _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA
+            if transform.session_open_ns
+            else _SESSION_CARRY_TRAINING_CONTEXT_SCHEMA
             if env.native_session_linear_carry
             else _SESSION_TRAINING_CONTEXT_SCHEMA
             if transform.session_boundaries_ns

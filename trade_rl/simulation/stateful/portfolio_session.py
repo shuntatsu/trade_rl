@@ -110,6 +110,7 @@ class SharedPortfolioSession:
         native_fixed_linear_carry: bool = False,
         native_calendar_month_linear_carry: bool = False,
         native_session_linear_carry: bool = False,
+        native_variable_session_spot: bool = False,
         execution_observer: Callable[[StatefulExecutionObservation], None]
         | None = None,
         execution_trace_observer: Callable[[StatefulExecutionObservation], None]
@@ -147,6 +148,12 @@ class SharedPortfolioSession:
             raise ValueError("native_calendar_month_linear_carry must be boolean")
         if type(native_session_linear_carry) is not bool:
             raise ValueError("native_session_linear_carry must be boolean")
+        if type(native_variable_session_spot) is not bool or (
+            native_variable_session_spot and not settle_terminal_position
+        ):
+            raise ValueError(
+                "variable session Spot requires explicit terminal settlement"
+            )
         if (
             native_fixed_linear_carry
             or native_calendar_month_linear_carry
@@ -193,11 +200,16 @@ class SharedPortfolioSession:
             native_fixed_linear_carry=native_fixed_linear_carry,
             native_calendar_month_linear_carry=native_calendar_month_linear_carry,
             native_session_linear_carry=native_session_linear_carry,
+            native_variable_session_spot=native_variable_session_spot,
             execution_observer=execution_observer,
             execution_trace_observer=execution_trace_observer,
             fill_cash_observer=fill_cash_observer,
         )
-        if executor._native_linear_carry:
+        if executor.native_variable_session_spot:
+            executor._require_variable_session_spot_window(
+                start_index=start_index, stop_index=stop_index
+            )
+        elif executor._native_linear_carry:
             _require_native_execution_rows(
                 dataset,
                 start_index=start_index,

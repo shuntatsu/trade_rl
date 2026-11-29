@@ -99,6 +99,14 @@ class _IntAlias(int):
     pass
 
 
+class _FloatAlias(float):
+    pass
+
+
+class _DictAlias(dict):
+    pass
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -111,6 +119,18 @@ class _IntAlias(int):
         "frequency_proxy",
         "elapsed_key_alias",
         "frequency_value_alias",
+        "root_proxy",
+        "root_dict_alias",
+        "start_alias",
+        "kind_alias",
+        "values_tuple",
+        "value_alias",
+        "value_int",
+        "value_bool",
+        "frequency_key_alias",
+        "frequency_denominator_alias",
+        "elapsed_proxy",
+        "elapsed_value_alias",
     ],
 )
 def test_session_return_codec_rejects_non_native_payload_members(change):
@@ -142,9 +162,68 @@ def test_session_return_codec_rejects_non_native_payload_members(change):
         payload["elapsed_years"] = {
             _TextAlias(k): v for k, v in payload["elapsed_years"].items()
         }
-    else:
+    elif change == "frequency_value_alias":
         payload["periods_per_year"]["numerator"] = _IntAlias(
             payload["periods_per_year"]["numerator"]
         )
+    elif change == "root_proxy":
+        payload = MappingProxyType(payload)
+    elif change == "root_dict_alias":
+        payload = _DictAlias(payload)
+    elif change == "start_alias":
+        payload["start_index"] = _IntAlias(payload["start_index"])
+    elif change == "kind_alias":
+        payload["kind"] = _TextAlias(payload["kind"])
+    elif change == "values_tuple":
+        payload["values"] = tuple(payload["values"])
+    elif change == "value_alias":
+        payload["values"][0] = _FloatAlias(0.0)
+    elif change == "value_int":
+        payload["values"][0] = 0
+    elif change == "value_bool":
+        payload["values"][0] = False
+    elif change == "frequency_key_alias":
+        payload["periods_per_year"] = {
+            _TextAlias(k): v for k, v in payload["periods_per_year"].items()
+        }
+    elif change == "frequency_denominator_alias":
+        payload["periods_per_year"]["denominator"] = _IntAlias(
+            payload["periods_per_year"]["denominator"]
+        )
+    elif change == "elapsed_proxy":
+        payload["elapsed_years"] = MappingProxyType(payload["elapsed_years"])
+    elif change == "elapsed_value_alias":
+        payload["elapsed_years"]["numerator"] = _IntAlias(
+            payload["elapsed_years"]["numerator"]
+        )
+    else:
+        pytest.fail(f"unknown mutation: {change}")
     with pytest.raises(ValueError):
+        load_session_elapsed_return_payload(dataset, payload)
+
+
+@pytest.mark.parametrize("field", ["dataset_id", "stop_index", "boundaries_ns", "kind"])
+def test_session_return_codec_rejects_native_semantic_mismatch(field):
+    dataset = _spot_dataset()
+    boundaries = tuple(int(x) for x in dataset.timestamps[1:4].view(np.int64))
+    returns = SessionElapsedReturnSeries.from_boundaries(
+        (-0.0, 0.125), boundaries_ns=boundaries
+    )
+    payload = session_elapsed_return_payload(dataset, returns, start_index=1)
+    decoded = load_session_elapsed_return_payload(
+        dataset, json.loads(json.dumps(payload))
+    )
+    assert decoded == returns
+    assert np.signbit(decoded.values[0]) == np.signbit(returns.values[0])
+    if field == "dataset_id":
+        payload[field] = "wrong-dataset"
+    elif field == "stop_index":
+        payload[field] = 4
+    elif field == "boundaries_ns":
+        payload[field][1] += 1
+    elif field == "kind":
+        payload[field] = "wrong-kind"
+    else:
+        pytest.fail(f"unknown mutation: {field}")
+    with pytest.raises(ValueError, match="differs from the Dataset interval"):
         load_session_elapsed_return_payload(dataset, payload)

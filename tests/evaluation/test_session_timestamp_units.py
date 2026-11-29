@@ -1,6 +1,8 @@
 """Session boundaries are UTC nanoseconds, not raw datetime64 ticks (#1357)."""
 
+import json
 from dataclasses import replace
+from types import MappingProxyType
 
 import numpy as np
 import pytest
@@ -87,3 +89,62 @@ def test_signed_session_direct_and_paired_use_actual_elapsed_time(unit):
     assert direct.ledger_evidence == paired.ledger_evidence
     assert direct.book.cash == pytest.approx(expected.book.cash)
     assert direct.book.exact_quantities == expected.book.exact_quantities
+
+
+class _TextAlias(str):
+    pass
+
+
+class _IntAlias(int):
+    pass
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "root_key_alias",
+        "schema_alias",
+        "dataset_id_alias",
+        "stop_alias",
+        "boundaries_tuple",
+        "boundary_alias",
+        "frequency_proxy",
+        "elapsed_key_alias",
+        "frequency_value_alias",
+    ],
+)
+def test_session_return_codec_rejects_non_native_payload_members(change):
+    dataset = _spot_dataset()
+    boundaries = tuple(int(x) for x in dataset.timestamps.view(np.int64))
+    returns = SessionElapsedReturnSeries.from_boundaries(
+        (0.0,) * 5, boundaries_ns=boundaries
+    )
+    payload = session_elapsed_return_payload(dataset, returns, start_index=0)
+    assert (
+        load_session_elapsed_return_payload(dataset, json.loads(json.dumps(payload)))
+        == returns
+    )
+    if change == "root_key_alias":
+        payload = {_TextAlias(k) if k == "kind" else k: v for k, v in payload.items()}
+    elif change == "schema_alias":
+        payload["schema_version"] = _TextAlias(payload["schema_version"])
+    elif change == "dataset_id_alias":
+        payload["dataset_id"] = _TextAlias(payload["dataset_id"])
+    elif change == "stop_alias":
+        payload["stop_index"] = _IntAlias(payload["stop_index"])
+    elif change == "boundaries_tuple":
+        payload["boundaries_ns"] = boundaries
+    elif change == "boundary_alias":
+        payload["boundaries_ns"] = [_IntAlias(boundaries[0]), *boundaries[1:]]
+    elif change == "frequency_proxy":
+        payload["periods_per_year"] = MappingProxyType(payload["periods_per_year"])
+    elif change == "elapsed_key_alias":
+        payload["elapsed_years"] = {
+            _TextAlias(k): v for k, v in payload["elapsed_years"].items()
+        }
+    else:
+        payload["periods_per_year"]["numerator"] = _IntAlias(
+            payload["periods_per_year"]["numerator"]
+        )
+    with pytest.raises(ValueError):
+        load_session_elapsed_return_payload(dataset, payload)

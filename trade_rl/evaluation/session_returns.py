@@ -78,19 +78,57 @@ def session_elapsed_return_payload(
     }
 
 
+def _native_fraction_payload(value: object) -> bool:
+    # The observed duration and frequency may have components wider than int64.
+    # The regenerated payload below verifies the exact reduced rational values.
+    return (
+        type(value) is dict
+        and len(value) == 2
+        and all(type(key) is str for key in value)
+        and set(value) == {"numerator", "denominator"}
+        and all(type(component) is int for component in value.values())
+    )
+
+
 def load_session_elapsed_return_payload(
     dataset: MarketDataset, payload: Mapping[str, object]
 ) -> SessionElapsedReturnSeries:
+    # Canonical JSON conversion is intentionally permissive; validate native
+    # wire members before it can normalize foreign containers or scalar aliases.
     if (
         type(payload) is not dict
-        or payload.get("schema_version") != SESSION_ELAPSED_RETURN_SCHEMA
+        or len(payload) != 9
+        or any(type(key) is not str for key in payload)
+        or set(payload)
+        != {
+            "schema_version",
+            "dataset_id",
+            "start_index",
+            "stop_index",
+            "kind",
+            "boundaries_ns",
+            "periods_per_year",
+            "elapsed_years",
+            "values",
+        }
+        or type(payload["schema_version"]) is not str
+        or payload["schema_version"] != SESSION_ELAPSED_RETURN_SCHEMA
     ):
         raise ValueError("expected a session elapsed return payload")
-    values, start = payload.get("values"), payload.get("start_index")
+    values, start = payload["values"], payload["start_index"]
+    boundaries = payload["boundaries_ns"]
     if (
         type(values) is not list
-        or any(type(x) is not float for x in values)
         or type(start) is not int
+        or type(payload["stop_index"]) is not int
+        or type(payload["dataset_id"]) is not str
+        or type(payload["kind"]) is not str
+        or type(boundaries) is not list
+        or len(boundaries) != len(values) + 1
+        or any(type(x) is not float for x in values)
+        or any(type(x) is not int for x in boundaries)
+        or not _native_fraction_payload(payload["periods_per_year"])
+        or not _native_fraction_payload(payload["elapsed_years"])
     ):
         raise ValueError("invalid session elapsed return payload")
     returns = SessionElapsedReturnSeries.from_boundaries(

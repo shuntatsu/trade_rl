@@ -334,3 +334,34 @@ def test_session_signed_primitive_refuses_continuous_grid():
 
     with pytest.raises(ValueError, match="verified session"):
         MarketExecutor(fixed(), _cost(), native_session_linear_carry=True)
+
+@pytest.mark.parametrize(
+    ("dtype", "raw_count"),
+    [
+        (np.float64, 1.9),
+        (np.int64, 2**32 + 1),
+        (np.int64, 1 - 2**32),
+        (np.uint64, 2**32 + 1),
+    ],
+)
+def test_signed_session_refuses_lossy_funding_count_before_actor(dtype, raw_count):
+    values = _session_values()
+    counts = values["funding_event_count"].astype(dtype)
+    counts[1, 0] = raw_count
+    values["funding_event_count"] = counts
+    policy = _HoldAfterEntry(-1)
+    with pytest.raises(ValueError, match="exact integer funding counts"):
+        _run(_dataset(values), policy)
+    assert not policy.calls
+
+
+@pytest.mark.parametrize("raw_due", [1.0, -1.0, float("nan")])
+def test_signed_session_refuses_numeric_funding_due_before_actor(raw_due):
+    values = _session_values()
+    due = values["funding_due"].astype(np.float64)
+    due[1, 0] = raw_due
+    values["funding_due"] = due
+    policy = _HoldAfterEntry(-1)
+    with pytest.raises(ValueError, match="boolean due flags"):
+        _run(_dataset(values), policy)
+    assert not policy.calls

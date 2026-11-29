@@ -43,6 +43,8 @@ def _positive_id(value: Any, label: str) -> int:
 def _text(value: Any, label: str) -> str:
     if type(value) is not str or not value.strip():
         raise ValueError(f"{label} must be non-empty text")
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise ValueError(f"{label} must be UTF-8 scalar text")
     return value
 
 

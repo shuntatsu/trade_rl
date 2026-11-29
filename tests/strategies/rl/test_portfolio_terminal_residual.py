@@ -196,3 +196,56 @@ def test_zero_capacity_residual_is_written_off() -> None:
     assert symbol.method == "write_off"
     assert symbol.participation is None
     assert valued.total_exit_cost == pytest.approx(200.0)
+
+
+@pytest.mark.parametrize(
+    ("units_per_bar", "cost_changes"),
+    [
+        (4.0, {"minimum_notional": 300.0}),
+        (4.0, {"lot_size": 3.0}),
+        (0.5, {"lot_size": 1.0}),
+        (0.5, {"minimum_notional": 100.0}),
+    ],
+)
+def test_no_admissible_residual_exit_is_written_off(units_per_bar, cost_changes):
+    dataset = _thin_dataset(units_per_bar=units_per_bar)
+    cost = replace(ExecutionCostConfig.zero(), **cost_changes)
+    book = _book(2.0)
+    valued = terminal_residual_exit_cost(dataset, cost, book, row_index=5)
+    (symbol,) = valued.symbols
+    assert symbol.method == "write_off"
+    assert symbol.participation is None
+    assert valued.total_exit_cost == pytest.approx(200.0)
+    assert book.exact_quantities == (Fraction(2), Fraction(0))
+    assert book.portfolio_value == pytest.approx(1000.0)
+
+
+def test_residual_exit_admitted_at_exact_minimum_notional() -> None:
+    dataset = _thin_dataset(units_per_bar=1.0)
+    cost = replace(ExecutionCostConfig.zero(), minimum_notional=100.0, lot_size=1.0)
+    valued = terminal_residual_exit_cost(dataset, cost, _book(2.0), row_index=5)
+    (symbol,) = valued.symbols
+    assert symbol.method == "modelled_taker_exit"
+    assert symbol.participation == pytest.approx(2.0)
+    assert valued.total_exit_cost == 0.0
+
+
+def test_terminal_minimum_notional_change_cannot_reward_a_free_mark() -> None:
+    minimum = np.zeros((6, 1))
+    minimum[5, 0] = 300.0
+    dataset = replace(_portfolio_dataset(), minimum_notional=minimum)
+    env = _portfolio_env(dataset, target_abs_weights=(0.2,))
+    env.reset()
+    rewards = []
+    for code in (ACTION_LONG, ACTION_HOLD, ACTION_HOLD, ACTION_HOLD):
+        _, reward, done, _, info = env.step(np.asarray([code], dtype=np.int64))
+        rewards.append(reward)
+        if done:
+            break
+    assert done
+    assert info["settlement_complete"] is False
+    state = info["terminal_state"]
+    assert isinstance(state, dict)
+    assert state["settlement_status"] == "unsettled_residual"
+    assert state["terminal_residual_exit_cost"] == pytest.approx(200.0)
+    assert sum(rewards) == pytest.approx(-0.2)

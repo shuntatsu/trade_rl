@@ -234,6 +234,8 @@ candidate EvidenceSet完成前の実行失敗は `record_experiment_failure` で
 
 後続Experimentのbaselineは初期baselineまたは過去の`ACCEPT_CANDIDATE`で到達可能なEvidenceSetだけである。KEEP/INCONCLUSIVE/INVALID/FAILED candidateを復活させない。
 
+Experiment definition・verification・decision・failure・Study freezeの`schema_version`は、それぞれ実装済みのv1のみを構築・読込時に受理する。未知のversionを同一field集合や自己整合digestだけでv1として解釈しない。既存v1のfield・canonical bytes・digestは変更しない。
+
 ## Freeze
 
 `freeze_study` は全Experimentがterminalである場合だけ一度だけ`freeze.json`をpublishする。

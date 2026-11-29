@@ -487,7 +487,12 @@ class StudyFreeze:
         rationale = contract_text(self.rationale, field="rationale")
         frozen_by = contract_text(self.frozen_by, field="frozen_by")
         frozen_at = contract_aware_datetime(self.frozen_at, field="frozen_at")
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "controlled_study_freeze_v1"
+        ):
+            raise ContractViolationError("unsupported StudyFreeze schema")
 
         selected_evidence_digest = self.selected_evidence_digest
         selected_strategy = self.selected_strategy

@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
+from tests.evaluation.experiments.test_workflow import _with_baseline
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
+from trade_rl.evaluation.experiments import freeze_study, inspect_study
 from trade_rl.evaluation.experiments.codec import (
     _candidate_config_payload,
     _decision_from_payload,
@@ -136,3 +139,38 @@ def test_lifecycle_schema_v1_preserves_canonical_identity(record, reader, error)
     decoded = reader(json.loads(payload))
     assert canonical_json_bytes(decoded.to_payload()) == payload
     assert decoded.digest == record.digest
+
+
+@pytest.mark.parametrize(
+    "record,reader,error",
+    _records(),
+    ids=("definition", "verification", "decision", "failure", "freeze"),
+)
+def test_lifecycle_schema_requires_native_string(record, reader, error):
+    class SchemaAlias(str):
+        pass
+
+    with pytest.raises(error, match="schema"):
+        replace(record, schema_version=SchemaAlias(record.schema_version))
+
+
+def test_public_inspection_rejects_unknown_freeze_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _, _ = _with_baseline(tmp_path, monkeypatch)
+    frozen = freeze_study(
+        root,
+        outcome=StudyOutcome.NO_WINNER,
+        rationale="synthetic inspection test",
+        frozen_by="tester",
+        frozen_at=datetime(2026, 9, 9, tzinfo=UTC),
+    )
+    assert inspect_study(root).freeze == frozen
+    path = root / "freeze.json"
+    payload = json.loads(path.read_bytes())
+    payload["schema_version"] = "controlled_study_freeze_v999"
+    path.write_bytes(canonical_json_bytes(payload))
+    with pytest.raises(
+        ArtifactIntegrityError, match="freeze.json violates StudyFreeze contract"
+    ):
+        inspect_study(root)

@@ -213,9 +213,7 @@ def _checked_modelled_exit_cost(
         or not math.isfinite(amount)
     ):
         raise ValueError("terminal residual modelled cost became non-finite")
-    if (base_rate != 0.0 and unit_cost == 0.0) or (
-        unit_cost != 0.0 and amount == 0.0
-    ):
+    if (base_rate != 0.0 and unit_cost == 0.0) or (unit_cost != 0.0 and amount == 0.0):
         raise ValueError("terminal residual nonzero cost cannot be represented")
     return unit_cost, amount
 

@@ -415,9 +415,16 @@ def test_native_dataset_requires_explicit_required_masks(field):
     "mutation",
     [
         "root_key",
+        "root_proxy",
+        "root_subclass",
         "schema",
         "dataset",
         "stop",
+        "start",
+        "values_tuple",
+        "values_float_subclass",
+        "values_int",
+        "values_bool",
         "kind",
         "clock_proxy",
         "clock_key",
@@ -426,6 +433,9 @@ def test_native_dataset_requires_explicit_required_masks(field):
         "frequency_key",
         "frequency_value",
         "elapsed_value",
+        "elapsed_proxy",
+        "elapsed_key",
+        "elapsed_numerator",
     ],
 )
 def test_native_fixed_return_payload_rejects_non_native_members(mutation):
@@ -442,6 +452,12 @@ def test_native_fixed_return_payload_rejects_non_native_members(mutation):
     class IntAlias(int):
         pass
 
+    class FloatAlias(float):
+        pass
+
+    class DictAlias(dict):
+        pass
+
     dataset = MarketDataset(**native_values()).with_content_identity()
     returns = ReturnSeries((-0.0, 0.125), ReturnKind.BASE_BAR, Fraction(365, 7))
     payload = native_fixed_return_payload(dataset, returns, start_index=1)
@@ -450,6 +466,10 @@ def test_native_fixed_return_payload_rejects_non_native_members(mutation):
     assert np.signbit(decoded.values[0])
     if mutation == "root_key":
         payload = {TextAlias(k) if k == "kind" else k: v for k, v in payload.items()}
+    elif mutation == "root_proxy":
+        payload = MappingProxyType(payload)
+    elif mutation == "root_subclass":
+        payload = DictAlias(payload)
     elif mutation in {"schema", "dataset", "kind"}:
         key = {"schema": "schema_version", "dataset": "dataset_id", "kind": "kind"}[
             mutation
@@ -457,6 +477,16 @@ def test_native_fixed_return_payload_rejects_non_native_members(mutation):
         payload[key] = TextAlias(payload[key])
     elif mutation == "stop":
         payload["stop_index"] = IntAlias(payload["stop_index"])
+    elif mutation == "start":
+        payload["start_index"] = IntAlias(payload["start_index"])
+    elif mutation == "values_tuple":
+        payload["values"] = tuple(payload["values"])
+    elif mutation == "values_float_subclass":
+        payload["values"][1] = FloatAlias(payload["values"][1])
+    elif mutation == "values_int":
+        payload["values"][0] = 0
+    elif mutation == "values_bool":
+        payload["values"][0] = False
     elif mutation == "clock_proxy":
         payload["clock"] = MappingProxyType(payload["clock"])
     elif mutation == "clock_key":
@@ -474,6 +504,16 @@ def test_native_fixed_return_payload_rejects_non_native_members(mutation):
     elif mutation == "elapsed_value":
         payload["elapsed_years"]["denominator"] = IntAlias(
             payload["elapsed_years"]["denominator"]
+        )
+    elif mutation == "elapsed_proxy":
+        payload["elapsed_years"] = MappingProxyType(payload["elapsed_years"])
+    elif mutation == "elapsed_key":
+        payload["elapsed_years"] = {
+            TextAlias(k): v for k, v in payload["elapsed_years"].items()
+        }
+    elif mutation == "elapsed_numerator":
+        payload["elapsed_years"]["numerator"] = IntAlias(
+            payload["elapsed_years"]["numerator"]
         )
     else:
         pytest.fail(f"unknown mutation {mutation}")

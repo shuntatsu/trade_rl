@@ -54,6 +54,7 @@ def _path(value: str) -> str:
         or "\\" in value
         or any(component in ("", ".", "..") for component in value.split("/"))
         or any(character.isspace() for character in value)
+        or any(0xD800 <= ord(character) <= 0xDFFF for character in value)
     ):
         raise ValueError("registry path must be a safe relative Git tree path")
     return value
@@ -108,13 +109,42 @@ class GitHubRegistryObjectReader:
         if type(entries) is not list:
             raise ValueError("tree entries must be a list")
         matches = []
+        seen_paths: dict[str, dict[str, Any]] = {}
         for item in entries:
             entry = _mapping(item, "tree entry")
             path = entry.get("path")
-            if type(path) is not str or not path or "\x00" in path:
-                raise ValueError("tree entry path must be nonempty text without NUL")
+            if (
+                type(path) is not str
+                or not path
+                or "\x00" in path
+                or any(0xD800 <= ord(character) <= 0xDFFF for character in path)
+                or any(component in ("", ".", "..") for component in path.split("/"))
+            ):
+                raise ValueError(
+                    "tree entry path must be a relative UTF-8 Git tree path without NUL"
+                )
+            if path in seen_paths:
+                raise ValueError(
+                    "duplicate tree entry path prevents registry path uniqueness"
+                )
+            seen_paths[path] = entry
             if path == self._registry_path:
                 matches.append(entry)
+        for path in seen_paths:
+            parent = path.rpartition("/")[0]
+            while parent:
+                if parent in seen_paths:
+                    ancestor = seen_paths[parent]
+                    kind = ancestor.get("type")
+                    mode = ancestor.get("mode")
+                    if (
+                        type(kind) is not str
+                        or type(mode) is not str
+                        or kind != "tree"
+                        or mode != "040000"
+                    ):
+                        raise ValueError("tree entry ancestor must be a tree (040000)")
+                parent = parent.rpartition("/")[0]
         if len(matches) != 1:
             raise ValueError("registry path must exist exactly once in Git tree")
         target = matches[0]

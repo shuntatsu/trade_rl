@@ -481,6 +481,101 @@ def test_calendar_month_return_decoder_preserves_valid_signed_zero_and_interval(
     assert decoded.closes_ns == tuple(
         int(x) for x in dataset.timestamps[2:4].view(np.int64)
     )
-    assert (
-        native_calendar_month_return_payload(dataset, decoded, start_index=1) == payload
+    from trade_rl.artifacts.canonical import canonical_json_bytes
+
+    reencoded = native_calendar_month_return_payload(dataset, decoded, start_index=1)
+    assert np.signbit(reencoded["values"][0])
+    assert canonical_json_bytes(reencoded) == canonical_json_bytes(payload)
+    assert b"-0.0" in canonical_json_bytes(reencoded)
+
+
+@pytest.fixture
+def _calendar_wire():
+    from trade_rl.evaluation.native_calendar_returns import (
+        calendar_month_returns_for_replay,
+        native_calendar_month_return_payload,
     )
+
+    dataset = _dataset()
+    returns = calendar_month_returns_for_replay(dataset, (-0.0, 0.125), start_index=1)
+    return dataset, native_calendar_month_return_payload(
+        dataset, returns, start_index=1
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "schema_version",
+        "dataset_id",
+        "start_index",
+        "stop_index",
+        "kind",
+        "clock",
+        "closes_ns",
+        "periods_per_year",
+        "elapsed_years",
+        "values",
+    ],
+)
+def test_calendar_month_return_decoder_refuses_missing_field(_calendar_wire, field):
+    from trade_rl.evaluation.native_calendar_returns import (
+        load_native_calendar_month_return_payload,
+    )
+
+    dataset, payload = _calendar_wire
+    del payload[field]
+    with pytest.raises(ValueError):
+        load_native_calendar_month_return_payload(dataset, payload)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("values", [float("inf"), 0.125]),
+        ("values", [-float("inf"), 0.125]),
+        ("closes_ns", []),
+        ("dataset_id", "0" * 64),
+        ("kind", "unknown"),
+        ("periods_per_year", {"numerator": 12, "denominator": 1}),
+        ("clock", {"kind": "utc_week", "fixed_seconds": None, "fixed_anchor_ns": None}),
+        ("start_index", -1),
+        ("clock", None),
+        ("clock", []),
+        ("clock", 0),
+        ("periods_per_year", None),
+        ("periods_per_year", []),
+        ("periods_per_year", 0),
+        ("elapsed_years", None),
+        ("elapsed_years", []),
+        ("elapsed_years", 0),
+    ],
+)
+def test_calendar_month_return_decoder_refuses_malformed_native_values(
+    _calendar_wire, field, value
+):
+    from trade_rl.evaluation.native_calendar_returns import (
+        load_native_calendar_month_return_payload,
+    )
+
+    dataset, payload = _calendar_wire
+    payload[field] = value
+    with pytest.raises(ValueError):
+        load_native_calendar_month_return_payload(dataset, payload)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_calendar_month_return_decoder_refuses_invalid_window(_calendar_wire, empty):
+    from trade_rl.evaluation.native_calendar_returns import (
+        load_native_calendar_month_return_payload,
+    )
+
+    dataset, payload = _calendar_wire
+    if empty:
+        payload["values"] = []
+        payload["closes_ns"] = []
+        payload["stop_index"] = payload["start_index"]
+    else:
+        payload["start_index"] = dataset.n_bars
+    with pytest.raises(ValueError):
+        load_native_calendar_month_return_payload(dataset, payload)

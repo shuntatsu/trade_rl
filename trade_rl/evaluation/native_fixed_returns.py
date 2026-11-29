@@ -12,7 +12,9 @@ from fractions import Fraction
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.data.market import MarketDataset
 from trade_rl.data.native_execution_clock import (
+    execution_clock_from_payload,
     execution_clock_payload,
+    frequency_from_payload,
     frequency_payload,
 )
 from trade_rl.evaluation.series import ReturnKind, ReturnSeries
@@ -65,7 +67,22 @@ def load_native_fixed_return_payload(
     """Validate exact schema and Dataset binding before returning the series."""
     if (
         type(payload) is not dict
-        or payload.get("schema_version") != NATIVE_FIXED_RETURN_SCHEMA
+        or len(payload) != 9
+        or any(type(key) is not str for key in payload)
+        or set(payload)
+        != {
+            "schema_version",
+            "dataset_id",
+            "start_index",
+            "stop_index",
+            "kind",
+            "clock",
+            "periods_per_year",
+            "elapsed_years",
+            "values",
+        }
+        or type(payload["schema_version"]) is not str
+        or payload["schema_version"] != NATIVE_FIXED_RETURN_SCHEMA
     ):
         raise ValueError("expected a native fixed return payload")
     if type(dataset) is not MarketDataset:
@@ -77,9 +94,17 @@ def load_native_fixed_return_payload(
         type(raw) is not list
         or any(type(item) is not float for item in raw)
         or type(start) is not int
+        or type(payload["stop_index"]) is not int
+        or type(payload["dataset_id"]) is not str
+        or type(payload["kind"]) is not str
         or not isinstance(frequency, Fraction)
     ):
         raise ValueError("invalid native fixed return payload")
+    # Reject foreign clock/rational wire members before canonical JSON can
+    # normalize them. Exact Dataset binding is still checked below.
+    execution_clock_from_payload(payload["clock"])
+    frequency_from_payload(payload["periods_per_year"])
+    frequency_from_payload(payload["elapsed_years"])
     returns = ReturnSeries(tuple(raw), ReturnKind.BASE_BAR, frequency)
     expected = native_fixed_return_payload(dataset, returns, start_index=start)
     if canonical_json_bytes(payload) != canonical_json_bytes(expected):

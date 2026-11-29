@@ -63,6 +63,14 @@ def validate_coordination_ref(ref_name: str) -> str:
     return ref_name
 
 
+def _valid_node_id(value: object) -> bool:
+    return (
+        type(value) is str
+        and bool(value.strip())
+        and not any(0xD800 <= ord(character) <= 0xDFFF for character in value)
+    )
+
+
 def _repository_state(
     api: GitObjectReadApi, expected_repository: str
 ) -> tuple[int, str]:
@@ -74,7 +82,7 @@ def _repository_state(
     node_id = value.get("node_id")
     if type(number) is not int or number < 1:
         raise ValueError("repository identity requires positive native id")
-    if type(node_id) is not str or not node_id.strip():
+    if not _valid_node_id(node_id):
         raise ValueError("repository identity requires nonempty node_id")
     return number, node_id
 
@@ -121,8 +129,7 @@ def observe_registry_snapshot(
         or len(expected_repository_identity) != 2
         or type(expected_repository_identity[0]) is not int
         or expected_repository_identity[0] < 1
-        or type(expected_repository_identity[1]) is not str
-        or not expected_repository_identity[1].strip()
+        or not _valid_node_id(expected_repository_identity[1])
     ):
         raise ValueError("expected repository identity must be native ID and node ID")
     ref_name = validate_coordination_ref(ref_name)

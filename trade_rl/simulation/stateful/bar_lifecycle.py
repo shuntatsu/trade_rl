@@ -327,7 +327,6 @@ class StatefulBarLifecycle:
             funding_amount=funding_amount,
             observed_equity_before_funding=equity_before_funding,
         )
-        liquidation_before_close = runtime.liquidation_cost
         runtime.record_liquidation_cost(
             executor._update_margin(runtime.book, market_index=processing_index)
         )
@@ -343,11 +342,12 @@ class StatefulBarLifecycle:
                     market_index=processing_index,
                 )
             )
-        if runtime.liquidation_cost != liquidation_before_close:
-            # A close-mark forced close is charged after the mark-to-market
-            # return was appended; restate this bar's return to include it.
+            # Tick rounding can change equity even with zero explicit costs.
+            # Restate the already appended close return after forced settlement.
             retain_debt = executor.insolvency_valuation == "retain_debt"
             net_return = runtime.book.portfolio_value / context.period_start_value - 1.0
+            if not np.isfinite(net_return):
+                raise ValueError("base-bar net return became non-finite")
             if not retain_debt:
                 net_return = max(net_return, -1.0 + 1e-12)
             runtime.book.returns_history[-1] = float(net_return)

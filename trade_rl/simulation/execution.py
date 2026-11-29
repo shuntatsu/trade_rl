@@ -1391,6 +1391,12 @@ class MarketExecutor:
             rate = max(rates)
             if not math.isfinite(rate):
                 raise ValueError("liquidation participation became non-finite")
+            if (
+                rate == 0.0
+                and self.cost.impact_rate != 0.0
+                and self.cost.multiplier != 0.0
+            ):
+                raise ValueError("nonzero execution cost rate cannot be represented")
             participation[symbol] = rate
         return participation
 

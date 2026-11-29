@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 from tools.agent_repo.coordination.registry import (
     CoordinatorRegistry,
@@ -63,7 +63,7 @@ def validate_coordination_ref(ref_name: str) -> str:
     return ref_name
 
 
-def _valid_node_id(value: object) -> bool:
+def _valid_node_id(value: object) -> TypeGuard[str]:
     return (
         type(value) is str
         and bool(value.strip())

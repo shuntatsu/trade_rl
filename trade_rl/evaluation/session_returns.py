@@ -133,10 +133,16 @@ def run_session_elapsed_portfolio_replay(
     admits verified contract-unit data with one declared funding event per
     processing close, available borrow, and the same deterministic restrictions
     as native calendar carry. Only complete settled windows with whole-second
-    processing bars are admitted. A variable session Dataset requires signed
-    carry and independently pinned opens for all rows in the declared window
-    (including the initial row), instead of a nominal processing duration.
+    processing bars are admitted. A variable session Dataset uses signed
+    carry or strict Spot and independently pinned opens for all rows in the
+    declared window (including the initial row), instead of a nominal
+    processing duration.
     """
+    native_variable_session_spot = (
+        type(dataset) is MarketDataset
+        and dataset.native_variable_session
+        and native_session_linear_carry is False
+    )
     boundaries = _preflight_session_execution_window(
         dataset,
         execution_cost,
@@ -146,6 +152,7 @@ def run_session_elapsed_portfolio_replay(
         expected_nominal_bar_seconds=expected_nominal_bar_seconds,
         expected_session_open_ns=expected_session_open_ns,
         native_session_linear_carry=native_session_linear_carry,
+        native_variable_session_spot=native_variable_session_spot,
     )
     replay = run_shared_portfolio_replay(
         dataset,
@@ -158,6 +165,7 @@ def run_session_elapsed_portfolio_replay(
         settle_terminal_position=True,
         strict_spot_cash=not native_session_linear_carry,
         native_session_linear_carry=native_session_linear_carry,
+        native_variable_session_spot=native_variable_session_spot,
         capture_ledger_evidence=True,
     )
     ledger = replay.ledger_evidence
@@ -173,13 +181,13 @@ def run_session_elapsed_portfolio_replay(
         raise ValueError(
             "session elapsed replay did not complete its declared settled window"
         )
-    if native_session_linear_carry:
-        # The signed native replay already produces the duration-bound series.
+    if native_session_linear_carry or native_variable_session_spot:
+        # Explicit native session modes already produce the duration-bound series.
         if (
             type(replay.returns) is not SessionElapsedReturnSeries
             or replay.returns.boundaries_ns != boundaries
         ):
-            raise RuntimeError("signed session replay returned inconsistent boundaries")
+            raise RuntimeError("native session replay returned inconsistent boundaries")
         return replay
     return replace(
         replay,

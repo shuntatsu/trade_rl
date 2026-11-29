@@ -471,9 +471,17 @@ def runtime_execution_policy_digest(
     if type(native_calendar_month_linear_carry) is not bool:
         raise ValueError("native_calendar_month_linear_carry must be boolean")
     if type(variable_session_opens) is not bool or (
-        variable_session_opens and not native_session_linear_carry
+        variable_session_opens and not (native_session_linear_carry or strict_spot_cash)
     ):
-        raise ValueError("variable session opens require signed session linear carry")
+        raise ValueError("variable session opens require signed carry or strict Spot")
+    if variable_session_opens and strict_spot_cash:
+        if not funding_price_rate_present:
+            raise ValueError("variable session Spot requires explicit funding evidence")
+        _require_variable_session_spot_configuration(
+            cost,
+            rule_stress=rule_stress,
+            market_order_profile_present=market_order_profile_digest is not None,
+        )
     if native_fixed_linear_carry and native_calendar_month_linear_carry:
         raise ValueError("fixed and calendar month linear carry modes are exclusive")
     _require_session_carry_mode(
@@ -597,6 +605,11 @@ class _FillResult:
 def _require_native_execution_cost(
     dataset: MarketDataset, cost: ExecutionCostConfig
 ) -> None:
+    label = "native calendar month" if dataset.native_calendar_month else "native fixed"
+    _require_native_spot_cost(cost, label=label)
+
+
+def _require_native_spot_cost(cost: ExecutionCostConfig, *, label: str) -> None:
     if (
         cost.order_type != "market"
         or cost.processing_bar_volume_capacity
@@ -607,12 +620,26 @@ def _require_native_execution_cost(
         or cost.tail_slippage_probability != 0.0
     ):
         raise ValueError(
-            (
-                "native calendar month"
-                if dataset.native_calendar_month
-                else "native fixed"
-            )
+            label
             + " execution requires deterministic unlevered long-only MARKET orders with previous-bar capacity"
+        )
+
+
+def _require_variable_session_spot_configuration(
+    cost: ExecutionCostConfig,
+    *,
+    rule_stress: ExecutionRuleStress | None = None,
+    market_order_profile_present: bool = False,
+) -> None:
+    if type(cost) is not ExecutionCostConfig:
+        raise ValueError("variable session Spot requires explicit execution cost")
+    _require_native_spot_cost(cost, label="variable session Spot")
+    if market_order_profile_present or (
+        rule_stress is not None
+        and (type(rule_stress) is not ExecutionRuleStress or rule_stress.enabled)
+    ):
+        raise ValueError(
+            "variable session Spot excludes market profiles and rule stress"
         )
 
 
@@ -649,6 +676,7 @@ def _preflight_session_execution_window(
     expected_nominal_bar_seconds: int | None,
     native_session_linear_carry: bool = False,
     expected_session_open_ns: tuple[int, ...] | None = None,
+    native_variable_session_spot: bool = False,
 ) -> tuple[int, ...]:
     """Match a caller-established session grid before entering execution."""
     if (
@@ -671,9 +699,14 @@ def _preflight_session_execution_window(
     durations = _ordered_ns_durations(expected_boundaries_ns)
     if boundaries != expected_boundaries_ns:
         raise ValueError("session Dataset differs from the expected boundary sequence")
+    if type(native_variable_session_spot) is not bool or (
+        native_variable_session_spot
+        and (not dataset.native_variable_session or native_session_linear_carry)
+    ):
+        raise ValueError("variable session Spot requires an exclusive explicit mode")
     if dataset.native_variable_session:
-        if native_session_linear_carry is not True:
-            raise ValueError("variable session currently requires signed linear carry")
+        if native_session_linear_carry is not True and not native_variable_session_spot:
+            raise ValueError("variable session requires signed carry or explicit Spot")
         if expected_nominal_bar_seconds is not None:
             raise ValueError("variable session excludes a nominal processing duration")
         if (
@@ -720,21 +753,36 @@ def _preflight_session_execution_window(
             native_session_linear_carry=True,
         )
         return boundaries
-    try:
-        _require_native_execution_cost(dataset, execution_cost)
-    except ValueError as error:
-        raise ValueError(
-            "session elapsed replay requires deterministic unlevered long-only MARKET with previous-bar capacity"
-        ) from error
+    if native_variable_session_spot:
+        _require_variable_session_spot_configuration(execution_cost)
+    else:
+        try:
+            _require_native_execution_cost(dataset, execution_cost)
+        except ValueError as error:
+            raise ValueError(
+                "session elapsed replay requires deterministic unlevered long-only MARKET with previous-bar capacity"
+            ) from error
+    _require_session_spot_rows(dataset, start_index=start_index, stop_index=stop_index)
+    _require_execution_margin_roster(dataset, execution_cost)
+    return boundaries
+
+
+def _session_spot_roster_is_valid(dataset: MarketDataset) -> bool:
+    return all(
+        unit in (VolumeUnit.BASE_ASSET, VolumeUnit.QUOTE_NOTIONAL)
+        for unit in dataset.volume_units
+    ) and bool(np.all(dataset.resolved_array("contract_multipliers") == 1.0))
+
+
+def _require_session_spot_rows(
+    dataset: MarketDataset, *, start_index: int, stop_index: int
+) -> None:
+    """Check the same Spot row contract before an actor or native transition."""
     span = slice(start_index, stop_index + 1)
     processed = slice(start_index + 1, stop_index + 1)
     price_rate = dataset.funding_price_rate
     if (
-        any(
-            unit not in (VolumeUnit.BASE_ASSET, VolumeUnit.QUOTE_NOTIONAL)
-            for unit in dataset.volume_units
-        )
-        or np.any(dataset.resolved_array("contract_multipliers") != 1.0)
+        not _session_spot_roster_is_valid(dataset)
         or np.any(~dataset.resolved_array("information_available")[span])
         or np.any(
             dataset.resolved_array("available_at")[span]
@@ -750,10 +798,13 @@ def _preflight_session_execution_window(
         or np.any(dataset.resolved_array("cash_rate")[processed] < 0.0)
     ):
         raise ValueError(
-            "session elapsed replay requires complete available Spot rows without funding or corporate actions"
+            (
+                "variable session"
+                if dataset.native_variable_session
+                else "session elapsed"
+            )
+            + " replay requires complete available Spot rows without funding or corporate actions"
         )
-    _require_execution_margin_roster(dataset, execution_cost)
-    return boundaries
 
 
 def _require_session_linear_carry_dataset(dataset: MarketDataset) -> None:
@@ -866,6 +917,7 @@ class MarketExecutor:
         native_fixed_linear_carry: bool = False,
         native_calendar_month_linear_carry: bool = False,
         native_session_linear_carry: bool = False,
+        native_variable_session_spot: bool = False,
         fill_cash_observer: Callable[[NativeFillCashObservation], None] | None = None,
     ) -> None:
         if (
@@ -888,8 +940,25 @@ class MarketExecutor:
             native_fixed_linear_carry=native_fixed_linear_carry,
             native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         )
-        if dataset.native_variable_session and not native_session_linear_carry:
-            raise ValueError("variable session requires signed session linear carry")
+        if type(native_variable_session_spot) is not bool or (
+            native_variable_session_spot
+            and (
+                type(dataset) is not MarketDataset
+                or not dataset.native_variable_session
+                or strict_spot_cash is not True
+                or native_session_linear_carry
+                or native_fixed_linear_carry
+                or native_calendar_month_linear_carry
+            )
+        ):
+            raise ValueError(
+                "variable session Spot requires an exclusive strict Spot opt-in"
+            )
+        if dataset.native_variable_session and not (
+            native_session_linear_carry or native_variable_session_spot
+        ):
+            raise ValueError("variable session requires signed carry or explicit Spot")
+        self._native_variable_session_spot = native_variable_session_spot
         if native_session_linear_carry:
             if strict_spot_cash:
                 raise ValueError("native session linear carry excludes strict Spot")
@@ -908,7 +977,9 @@ class MarketExecutor:
         self.dataset = dataset
         self._native_fixed_dataset = (
             dataset
-            if dataset.native_clock is not None or native_session_linear_carry
+            if dataset.native_clock is not None
+            or native_session_linear_carry
+            or native_variable_session_spot
             else None
         )
         if self._native_fixed_dataset is not None and not dataset.identity_verified:
@@ -1003,6 +1074,11 @@ class MarketExecutor:
         return self._native_session_linear_carry
 
     @property
+    def native_variable_session_spot(self) -> bool:
+        """Explicit variable-session cash-only replay, not venue admission."""
+        return self._native_variable_session_spot
+
+    @property
     def _native_linear_carry(self) -> bool:
         return (
             self.native_fixed_linear_carry
@@ -1011,11 +1087,10 @@ class MarketExecutor:
         )
 
     def _validate_native_fixed_configuration(self) -> None:
-        if (
-            self.dataset.native_variable_session
-            and not self.native_session_linear_carry
+        if self.dataset.native_variable_session and not (
+            self.native_session_linear_carry or self.native_variable_session_spot
         ):
-            raise ValueError("variable session requires signed session linear carry")
+            raise ValueError("variable session requires signed carry or explicit Spot")
         if (
             self._native_fixed_dataset is not None
             and self.dataset is not self._native_fixed_dataset
@@ -1025,7 +1100,18 @@ class MarketExecutor:
             raise ValueError(
                 "native fixed execution requires a fresh executor for a different Dataset"
             )
-        if self.dataset.native_clock is not None or self.native_session_linear_carry:
+        if self.native_variable_session_spot:
+            if not _session_spot_roster_is_valid(self.dataset):
+                raise ValueError(
+                    "variable session Spot requires unit-multiplier Spot volume"
+                )
+            _require_variable_session_spot_configuration(
+                self.cost,
+                rule_stress=self.rule_stress,
+                market_order_profile_present=self.market_order_profile is not None,
+            )
+            _require_execution_margin_roster(self.dataset, self.cost)
+        elif self.dataset.native_clock is not None or self.native_session_linear_carry:
             if self._native_linear_carry:
                 _require_native_linear_carry_configuration(
                     self.cost,
@@ -1036,6 +1122,16 @@ class MarketExecutor:
                 )
             else:
                 _require_native_execution_cost(self.dataset, self.cost)
+
+    def _require_variable_session_spot_window(
+        self, *, start_index: int, stop_index: int
+    ) -> None:
+        if not self.native_variable_session_spot:
+            raise ValueError("variable session Spot mode is required")
+        self._validate_native_fixed_configuration()
+        _require_session_spot_rows(
+            self.dataset, start_index=start_index, stop_index=stop_index
+        )
 
     def _validate_strict_spot_configuration(self) -> None:
         if self.strict_spot_cash and (
@@ -2021,6 +2117,7 @@ class MarketExecutor:
         if (
             self.native_calendar_month_linear_carry
             or self.native_session_linear_carry
+            or self.native_variable_session_spot
             or self.dataset.native_variable_session
         ):
             self._validate_native_fixed_configuration()

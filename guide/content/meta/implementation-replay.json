@@ -49,7 +49,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "034a0b1a69276c94fe7697010a95b39763a84e4f89df77747898c12492ff4cb7"
+      "sha256": "6666a3ddabf65f5f833be27958b81c9be4e666b7c3f5d7a069734d339d370c2f"
     },
     {
       "path": "docs/architecture/lean-core.md",
@@ -120,7 +120,7 @@
       "id": "portfolio-replay-run",
       "symbol": "trade_rl.evaluation.replay.run_shared_portfolio_replay",
       "kind": "function",
-      "source_sha256": "ce36d321f7aa948f818e4515955865e81240431855ddf4cfcf6f106038ad1ee4",
+      "source_sha256": "e63a0edf73d3cd755ff21215bda677ce610036bb509b20fcd874da2bd648fcdf",
       "label_ja": "全銘柄portfolio policyを実行",
       "description_ja": "既定は各native barでpolicyを一度呼び、全symbolの目標を共通risk/execution/accountingへ渡します。明示のactor indexでは判断のない区間にrisk検査付き残注文継続を使い、予定と実actorを別のv3台帳へ記録します。既存の終端予約・HOLD・債務保持・observer契約と既定の台帳は維持します。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [
@@ -372,7 +372,7 @@
       "id": "portfolio-session-owner",
       "symbol": "trade_rl.simulation.stateful.portfolio_session.SharedPortfolioSession",
       "kind": "class",
-      "source_sha256": "51ee06cbdf6515e162b5e98ec28e8a07ccddd3ee091aedbecbefc1b287a80238",
+      "source_sha256": "15dd393e288ae612dfc39c897bc0f7881f19a8f09e640d5172b05e0cd08bcb23",
       "label_ja": "数値portfolio sessionを継続",
       "description_ja": "同じBookState・MarketExecutor・native indexを継続し、book viewはcloneを返します。新規判断のない区間は決定論的な成行残注文を現在markでrisk再検査し、許容時はIDと残量を維持、拒否時は通常のHOLD・hard riskへ戻します。終端予約、observer、失敗後の再試行拒否は既存契約のままです。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],

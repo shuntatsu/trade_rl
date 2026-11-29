@@ -26,6 +26,7 @@ from trade_rl.data.market_order_rules import (
 from trade_rl.simulation.accounting import (
     BookState,
     EconomicTerminationReason,
+    _require_market_book_contract,
 )
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
@@ -2375,6 +2376,11 @@ class MarketExecutor:
             )
         if not 0 <= index < self.dataset.n_bars:
             raise ValueError("liquidation index is outside the dataset")
+        _require_market_book_contract(
+            book,
+            n_symbols=self.dataset.n_symbols,
+            contract_multipliers=self.dataset.resolved_array("contract_multipliers"),
+        )
         result_book = book.clone()
         result_book.revalue(self.dataset.resolved_array("mark_price")[index])
         starting_value = max(result_book.portfolio_value, _TOLERANCE)

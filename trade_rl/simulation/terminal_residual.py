@@ -35,7 +35,7 @@ from fractions import Fraction
 import numpy as np
 
 from trade_rl.data.market import MarketDataset
-from trade_rl.simulation.accounting import BookState
+from trade_rl.simulation.accounting import BookState, _require_market_book_contract
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.execution import ExecutionCostConfig, MarketExecutor
 from trade_rl.simulation.liquidity import _TOLERANCE as _LIQUIDITY_TOLERANCE
@@ -227,8 +227,11 @@ def terminal_residual_exit_cost(
     """Value the exit of every nonzero terminal quantity of ``book``.
 
     ``row_index`` is the final processed row (the book's mark row). A flat book
-    returns a zero cost. Unrepresentable nonzero modelled costs fail closed
-    with ``ValueError``, rather than becoming a free mark or an overflow write-off.
+    returns a zero cost only after checking the account's symbol dimension and
+    contract multipliers against the executor's dataset. Symbol ordering and
+    the mark row remain the caller's responsibility. Unrepresentable nonzero
+    modelled costs fail closed with ``ValueError``, rather than becoming a free
+    mark or an overflow write-off.
     """
 
     if not isinstance(executor, MarketExecutor):
@@ -243,9 +246,12 @@ def terminal_residual_exit_cost(
         or not 0 <= row_index < dataset.n_bars
     ):
         raise ValueError("row_index must be a Dataset row")
+    multipliers = dataset.resolved_array("contract_multipliers")
+    _require_market_book_contract(
+        book, n_symbols=dataset.n_symbols, contract_multipliers=multipliers
+    )
     position_values = np.asarray(book.position_values, dtype=np.float64)
     opens = dataset.open[row_index]
-    multipliers = dataset.resolved_array("contract_multipliers")
     fee_rates = dataset.resolved_array("fee_rate")[row_index]
     taker_fee_rates = dataset.resolved_array("taker_fee_rate")[row_index]
     spread_rates = dataset.resolved_array("spread_rate")[row_index]

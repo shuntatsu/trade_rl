@@ -11,7 +11,7 @@ import numpy as np
 
 from trade_rl._validation import _ordered_ns_durations, _require_nominal_session_seconds
 from trade_rl.data.market import MarketDataset, _require_available_marks_at_row
-from trade_rl.simulation.accounting import BookState
+from trade_rl.simulation.accounting import BookState, _require_market_book_contract
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
 from trade_rl.simulation.diagnostics.funding import FundingBoundaryEvidence
 from trade_rl.simulation.liquidity import SymbolCapacityEvidence
@@ -293,8 +293,11 @@ def _execute_stateful_orders_impl(
         raise ValueError("bars must be positive")
     if start_index < 0 or start_index + bars >= dataset.n_bars:
         raise ValueError("execution interval is outside the dataset")
-    if book.quantities.shape != (dataset.n_symbols,):
-        raise ValueError("book quantities do not match market symbols")
+    _require_market_book_contract(
+        book,
+        n_symbols=dataset.n_symbols,
+        contract_multipliers=dataset.resolved_array("contract_multipliers"),
+    )
     if executor.insolvency_valuation == "retain_debt" and book.insolvent:
         raise ValueError(
             "retain_debt execution cannot restart from an already terminated book"

@@ -40,6 +40,12 @@ def _number(value: Any, name: str) -> int:
     return value
 
 
+def _scalar_text(value: Any) -> bool:
+    return type(value) is str and not any(
+        0xD800 <= ord(character) <= 0xDFFF for character in value
+    )
+
+
 def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, int, str]:
     """Fix Issue identity, current state and comment count for later readback."""
 
@@ -59,7 +65,7 @@ def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, in
     count = issue.get("comments")
     updated_at = issue.get("updated_at")
     if (
-        type(node_id) is not str
+        not _scalar_text(node_id)
         or not node_id.strip()
         or type(state) is not str
         or state != "open"
@@ -67,7 +73,7 @@ def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, in
         raise ValueError("open Issue identity or state is invalid")
     if type(count) is not int or count < 0 or count > _MAX_TASK_ISSUE_COMMENTS:
         raise ValueError("open Issue comments count is invalid or unbounded")
-    if type(updated_at) is not str or not updated_at.strip():
+    if not _scalar_text(updated_at) or not updated_at.strip():
         raise ValueError("open Issue updated_at is missing")
     return (number, issue_id, node_id, state, count, updated_at)
 
@@ -93,8 +99,8 @@ def _comment_snapshot(
         body = comment.get("body")
         updated_at = comment.get("updated_at")
         if (
-            type(body) is not str
-            or type(updated_at) is not str
+            not _scalar_text(body)
+            or not _scalar_text(updated_at)
             or not updated_at.strip()
         ):
             raise ValueError("Issue comment body or updated_at is malformed")

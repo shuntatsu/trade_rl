@@ -177,6 +177,49 @@ def _has_admissible_exit(
     return allocation.filled_quantity != 0.0
 
 
+def _checked_modelled_exit_cost(
+    cost: ExecutionCostConfig,
+    *,
+    notional: float,
+    participation: float,
+    fee: float,
+    taker_fee: float,
+    spread: float,
+    expected_slippage: float,
+) -> tuple[float, float]:
+    """Keep the ordinary fill cost representability boundary without RNG."""
+    if not math.isfinite(participation):
+        raise ValueError("terminal residual participation is non-finite")
+    if cost.multiplier == 0.0:
+        return 0.0, 0.0
+    impact = cost.impact_rate * math.sqrt(participation)
+    if cost.impact_rate != 0.0 and impact == 0.0:
+        raise ValueError("terminal residual impact cost cannot be represented")
+    base_rate = (
+        cost.fee_rate
+        + fee
+        + cost.taker_fee_rate
+        + taker_fee
+        + cost.spread_rate
+        + spread
+        + impact
+        + expected_slippage
+    )
+    unit_cost = cost.multiplier * base_rate
+    amount = notional * unit_cost
+    if (
+        not math.isfinite(base_rate)
+        or not math.isfinite(unit_cost)
+        or not math.isfinite(amount)
+    ):
+        raise ValueError("terminal residual modelled cost became non-finite")
+    if (base_rate != 0.0 and unit_cost == 0.0) or (
+        unit_cost != 0.0 and amount == 0.0
+    ):
+        raise ValueError("terminal residual nonzero cost cannot be represented")
+    return unit_cost, amount
+
+
 def terminal_residual_exit_cost(
     executor: MarketExecutor,
     book: BookState,
@@ -186,7 +229,8 @@ def terminal_residual_exit_cost(
     """Value the exit of every nonzero terminal quantity of ``book``.
 
     ``row_index`` is the final processed row (the book's mark row). A flat book
-    returns a zero cost. Non-finite inputs fail closed with ``ValueError``.
+    returns a zero cost. Unrepresentable nonzero modelled costs fail closed
+    with ``ValueError``, rather than becoming a free mark or an overflow write-off.
     """
 
     if not isinstance(executor, MarketExecutor):
@@ -260,22 +304,17 @@ def terminal_residual_exit_cost(
                 ratio = max(notional, open_notional) / capacity_notional
                 if native_capacity is not None:
                     ratio = max(ratio, abs(float(quantity)) / native_capacity)
-                rate = execution_cost.multiplier * (
-                    execution_cost.fee_rate
-                    + float(fee_rates[index])
-                    + execution_cost.taker_fee_rate
-                    + float(taker_fee_rates[index])
-                    + execution_cost.spread_rate
-                    + float(spread_rates[index])
-                    + execution_cost.impact_rate * math.sqrt(ratio)
-                    + slippage
+                unit_cost, exit_cost = _checked_modelled_exit_cost(
+                    execution_cost,
+                    notional=notional,
+                    participation=ratio,
+                    fee=float(fee_rates[index]),
+                    taker_fee=float(taker_fee_rates[index]),
+                    spread=float(spread_rates[index]),
+                    expected_slippage=slippage,
                 )
-                modelled = notional * rate
-                if math.isfinite(ratio) and math.isfinite(modelled):
-                    participation = ratio
-                    unit_cost = rate
-                    exit_cost = modelled
-                    method = "modelled_taker_exit"
+                participation = ratio
+                method = "modelled_taker_exit"
         if not math.isfinite(exit_cost) or exit_cost < 0.0:
             raise ValueError("terminal residual exit cost is invalid")
         total += exit_cost

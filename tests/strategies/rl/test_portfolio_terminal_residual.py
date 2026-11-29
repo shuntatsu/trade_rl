@@ -302,9 +302,7 @@ def test_representable_subnormal_terminal_residual_cost_is_not_erased() -> None:
 
     price = 1e-120
     dataset = replace(
-        _portfolio_dataset(
-            close=np.full((6, 1), price), volume=np.full((6, 1), 1e100)
-        ),
+        _portfolio_dataset(close=np.full((6, 1), price), volume=np.full((6, 1), 1e100)),
         volume_units=(VolumeUnit.QUOTE_NOTIONAL,),
     )
     book = BookState(

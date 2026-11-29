@@ -79,9 +79,9 @@ def _software_gate() -> str:
     ) in gate
     assert "continue-on-error" not in gate
     assert "permissions: {}" in gate
-    return gate.split("      - name: Require comprehensive verification\n", 1)[
-        1
-    ].split("\n  # Review edits", 1)[0]
+    return gate.split("      - name: Require comprehensive verification\n", 1)[1].split(
+        "\n  # Review edits", 1
+    )[0]
 
 
 def test_pr_software_gate_requires_all_four_job_results_without_exceptions() -> None:

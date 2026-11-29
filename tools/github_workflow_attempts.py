@@ -84,6 +84,13 @@ def _text(value: Any, name: str) -> str:
     return value
 
 
+def _scalar_text(value: Any, name: str) -> str:
+    text = _text(value, name)
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in text):
+        raise ValueError(f"{name} must be UTF-8 text")
+    return text
+
+
 def _sha(value: Any, name: str) -> str:
     if type(value) is not str or not _SHA_RE.fullmatch(value):
         raise ValueError(f"{name} must be a lowercase 40-hex SHA")
@@ -126,9 +133,7 @@ def validate_attempt_job_states(
         raise ValueError("attempt jobs must be a native list or tuple")
     for job in jobs:
         job = _mapping(job, "job")
-        name = job.get("name")
-        if type(name) is not str or not name.strip():
-            raise ValueError("job name must be non-empty text")
+        _scalar_text(job.get("name"), "job name")
         job_status, job_conclusion = validate_workflow_state(job, name="job")
         if status == "completed" and job_status != "completed":
             raise ValueError("completed run contains unfinished attempt jobs")
@@ -150,7 +155,7 @@ def _run_identity(raw: Any, *, run_id: int) -> _RunIdentity:
         raise ValueError("workflow head branch is malformed")
     head = _sha(run.get("head_sha"), "workflow head SHA")
     status, conclusion = validate_workflow_state(run, name="run")
-    updated = _text(run.get("updated_at"), "workflow update time")
+    updated = _scalar_text(run.get("updated_at"), "workflow update time")
     return _RunIdentity(run_id, attempt, branch, head, status, conclusion, updated)
 
 
@@ -172,7 +177,7 @@ def _job_identity(
         raise ValueError("job head SHA differs from workflow run")
     if _text(job.get("head_branch"), "job head branch") != branch:
         raise ValueError("job head branch differs from workflow run")
-    name = _text(job.get("name"), "job name")
+    name = _scalar_text(job.get("name"), "job name")
     status, conclusion = validate_workflow_state(job, name="job")
     return {"id": job_id, "name": name, "status": status, "conclusion": conclusion}
 

@@ -132,8 +132,7 @@ def test_main_push_reuses_all_exact_head_software_lanes() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
     main_push = "(github.event_name == 'push' && github.ref == 'refs/heads/main')"
     pr = (
-        "((github.event_name == 'pull_request' || "
-        "github.event_name == 'pull_request_review') && "
+        "(github.event_name == 'pull_request' && "
         "github.event.pull_request.base.ref == 'main')"
     )
     predicate = f"({main_push} || {pr})"
@@ -143,12 +142,20 @@ def test_main_push_reuses_all_exact_head_software_lanes() -> None:
         expected = ("always() && " if job == "core" else "") + predicate
         assert f"    if: {expected}\n" in section
         assert "ref: ${{ github.event.pull_request.head.sha || github.sha }}" in section
-    # Main pushes need software verification, not a fabricated PR review.
+    # Review events refresh the review gate without executing the Full lanes.
     review = source.split("  independent-review:\n", 1)[1]
-    condition = review.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0]
-    assert "github.event_name == 'push'" not in condition
-    assert "github.event_name == 'pull_request'" in condition
-    assert "github.event_name == 'pull_request_review'" in condition
+    assert (
+        "if: github.event_name == 'pull_request_review' "
+        "&& github.event.pull_request.base.ref == 'main'"
+    ) in review
+    assert "github.event_name == 'push'" not in review
+    assert "github.event_name == 'pull_request'" not in review
+    gate = source.split("  pr-software-verification:\n", 1)[1].split(
+        "  independent-review:\n", 1
+    )[0]
+    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert "github.event_name == 'pull_request' " in gate
+    assert "github.event_name == 'pull_request_review'" not in gate
 
 
 def test_main_integrated_software_gate_refuses_skipped_or_incomplete_lanes() -> None:

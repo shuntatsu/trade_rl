@@ -204,14 +204,14 @@ def test_runbook_documents_embargo_boundaries_and_the_non_goals() -> None:
         assert required in text, required
 
 
-def test_the_market_store_job_gates_the_generic_independent_review() -> None:
+def test_the_market_store_job_gates_pr_software_verification() -> None:
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    generic = workflow.split("  independent-review:\n", 1)[1].split(
-        "  ppo-4h-independent-review:\n", 1
+    gate = workflow.split("  pr-software-verification:\n", 1)[1].split(
+        "  independent-review:\n", 1
     )[0]
-    assert "needs: [core, ppo-runtime, guide, market-store]" in generic
-    assert "MARKET_STORE_RESULT: ${{ needs.market-store.result }}" in generic
-    assert 'test "$MARKET_STORE_RESULT" = "success"' in generic
+    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert "MARKET_STORE_RESULT: ${{ needs.market-store.result }}" in gate
+    assert 'test "$MARKET_STORE_RESULT" = "success"' in gate
 
 
 def test_nothing_outside_the_store_imports_it_and_fs1_never_does() -> None:

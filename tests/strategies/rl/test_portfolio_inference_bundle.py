@@ -1208,6 +1208,58 @@ def test_re_pinned_bundle_rejects_unsupported_features_extractor_declaration(
     assert runtime_env._session is None
 
 
+def test_bundle_with_legacy_full_window_mean_transform_fails_before_policy_load(
+    published_bundle: tuple[Any, MarketDataset, SharedPortfolioGymEnv, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, dataset, _, publication = published_bundle
+    from trade_rl.strategies.rl import portfolio_inference_bundle as bundle_module
+
+    legacy = json.loads(
+        (publication.root / "training_context.json").read_text(encoding="utf-8")
+    )
+    transform = legacy["transform"]
+    reference = transform.pop("reference_log_mark")
+    transform["schema"] = "shared_portfolio_observation_transform_v1"
+    transform["output_schema"] = "shared_portfolio_dict_transform_v1"
+    transform["reference_log_price_mean"] = reference
+    transform["reference_price_counts"] = [
+        transform["agent_stop_index"] - transform["start_index"]
+    ] * len(reference)
+    transform["output_layout"]["account"][2] = "log_mark_relative_to_fit_geometric_mean"
+    legacy["transform_digest"] = content_digest(transform)
+    legacy["context"]["transform_digest"] = legacy["transform_digest"]
+    legacy["training_context_digest"] = content_digest(legacy["context"])
+    legacy["policy_layout"]["observation_schema"] = "shared_portfolio_dict_transform_v1"
+
+    def mutate_training_manifest(manifest: dict[str, object]) -> None:
+        manifest["context"] = deepcopy(legacy["context"])
+        manifest["context_digest"] = legacy["training_context_digest"]
+
+    def mutate_context(context: dict[str, object]) -> None:
+        context.clear()
+        context.update(deepcopy(legacy))
+
+    legacy_bundle = _copy_and_repin_bundle(
+        publication,
+        tmp_path / "legacy-transform",
+        mutate_training_manifest=mutate_training_manifest,
+        mutate_context=mutate_context,
+    )
+
+    def must_not_deserialize(*args: object, **kwargs: object) -> object:
+        raise AssertionError("legacy transform must fail before PPO load")
+
+    monkeypatch.setattr(
+        bundle_module, "_load_policy_from_verified_path", must_not_deserialize
+    )
+    runtime_env = _environment(dataset, 5, 7)
+    with pytest.raises(ValueError, match="legacy observation transform"):
+        _load(legacy_bundle, runtime_env)
+    assert runtime_env._session is None
+
+
 def test_loaded_policy_with_wrong_actual_spaces_is_rejected(
     published_bundle: tuple[Any, MarketDataset, SharedPortfolioGymEnv, Any],
     monkeypatch: pytest.MonkeyPatch,

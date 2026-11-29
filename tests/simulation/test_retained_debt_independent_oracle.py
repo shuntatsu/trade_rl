@@ -36,15 +36,21 @@ def test_terminal_short_gap_debt_matches_independent_decimal_account() -> None:
     independent_fee = independent_fill_notional * fee_rate
     independent_cash_after_fill = opening_capital + independent_fill_notional
     independent_cash_after_fill -= independent_fee
+    # The margin/insolvency flatten is a costed taker market close at the gap
+    # open: fee on the closed notional (no venue taker fee, spread or impact).
+    independent_forced_close_fee = short_units * terminal_price * fee_rate
     independent_terminal_equity = (
-        independent_cash_after_fill - short_units * terminal_price
+        independent_cash_after_fill
+        - short_units * terminal_price
+        - independent_forced_close_fee
     )
     independent_return = (
         independent_terminal_equity - opening_capital
     ) / opening_capital
 
-    assert independent_terminal_equity == Decimal("-501")
-    assert independent_return == Decimal("-1.501")
+    assert independent_forced_close_fee == Decimal("4")
+    assert independent_terminal_equity == Decimal("-505")
+    assert independent_return == Decimal("-1.505")
 
     executor = MarketExecutor(market(), cost(), insolvency_valuation="retain_debt")
     entry = short_entry(executor)
@@ -61,10 +67,12 @@ def test_terminal_short_gap_debt_matches_independent_decimal_account() -> None:
     assert terminal.book.exact_quantities == (Fraction(0),)
     assert terminal.book.cash == float(independent_terminal_equity)
     assert terminal.book.portfolio_value == float(independent_terminal_equity)
-    assert terminal.book.total_cost == float(independent_fee)
+    assert terminal.book.total_cost == float(
+        independent_fee + independent_forced_close_fee
+    )
     assert terminal.book.fill_count == 1
     assert terminal.order_book.active_orders == ()
-    assert terminal.interval_cost == 0.0
+    assert terminal.interval_cost == float(independent_forced_close_fee)
     assert terminal.interval_funding == 0.0
     assert terminal.interval_borrow_cost == 0.0
     expected_interval_return = (
@@ -72,7 +80,7 @@ def test_terminal_short_gap_debt_matches_independent_decimal_account() -> None:
     )
     assert terminal.interval_net_return == pytest.approx(expected_interval_return)
     assert terminal.interval_net_return < -1.0
-    assert terminal.book.max_drawdown == pytest.approx(1.501)
+    assert terminal.book.max_drawdown == pytest.approx(1.505)
     assert terminal.book.returns_history[-1] == pytest.approx(expected_interval_return)
     realized_return = terminal.book.portfolio_value / float(opening_capital) - 1.0
     assert realized_return == pytest.approx(float(independent_return))
@@ -99,7 +107,8 @@ def test_default_floor_and_explicit_retained_debt_have_different_terminal_books(
     )
     assert floored.book.portfolio_value == 0.0
     assert floored.bars_advanced == 2
-    assert retained.book.portfolio_value == -501.0
+    # -501 at the gap open less the 0.002 * 2000 costed forced close.
+    assert retained.book.portfolio_value == -505.0
     assert retained.bars_advanced == 1
 
 
@@ -114,9 +123,14 @@ def test_retain_debt_stops_other_symbol_fills_with_same_bar_fee_bankruptcy(
     price = Decimal("100")
     fee_rate = Decimal("3")
     independent_first_fee = quantity * price * fee_rate
-    independent_terminal_equity = equity - independent_first_fee
+    # The bankrupt long is force-closed at the same open as a costed market
+    # close: proceeds equal the fill notional, plus the same fee again.
+    independent_forced_close_fee = quantity * price * fee_rate
+    independent_terminal_equity = (
+        equity - independent_first_fee - independent_forced_close_fee
+    )
     assert independent_first_fee == Decimal("1500")
-    assert independent_terminal_equity == Decimal("-500")
+    assert independent_terminal_equity == Decimal("-2000")
 
     config = replace(
         ExecutionCostConfig.zero(),
@@ -164,8 +178,12 @@ def test_retain_debt_stops_other_symbol_fills_with_same_bar_fee_bankruptcy(
     )
     assert retained_result.fill_count == 1
     assert retained_result.book.fill_count == 1
-    assert retained_result.interval_cost == float(independent_first_fee)
-    assert retained_result.book.total_cost == float(independent_first_fee)
+    assert retained_result.interval_cost == float(
+        independent_first_fee + independent_forced_close_fee
+    )
+    assert retained_result.book.total_cost == float(
+        independent_first_fee + independent_forced_close_fee
+    )
     assert retained_result.filled_notional_by_symbol == pytest.approx([500.0, 0.0])
     assert retained_result.next_index == 1
     assert retained_result.bars_advanced == 1

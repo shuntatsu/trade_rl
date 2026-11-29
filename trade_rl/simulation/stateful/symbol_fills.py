@@ -436,7 +436,9 @@ class StatefulSymbolFillProcessor:
                     cash_after = float(runtime.book.cash)
                     total_cost_after = float(runtime.book.total_cost)
                 remaining_capacity = allocation.capacity_after
-                executor._update_margin(runtime.book)
+                runtime.record_liquidation_cost(
+                    executor._update_margin(runtime.book, market_index=processing_index)
+                )
                 runtime.order_book = runtime.order_book.replace(updated)
                 runtime.append_event(
                     previous=order,

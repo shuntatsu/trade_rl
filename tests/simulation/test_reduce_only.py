@@ -177,7 +177,8 @@ def test_margin_flatten_between_allocations_cannot_reopen_with_reduce_only(
     assert result.book.insolvent
     assert result.book.exact_quantities == (Fraction(0),)
     assert result.fill_count == 1
-    assert result.interval_cost == pytest.approx(0.05)
+    # 0.05 opening fee plus the costed margin close of 1.0 @ 100 (0.1).
+    assert result.interval_cost == pytest.approx(0.15)
     assert not result.order_book.active_orders
     assert all(
         event.filled_quantity == 0 for event in result.order_events if event.reduce_only

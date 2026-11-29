@@ -335,6 +335,7 @@ def test_session_signed_primitive_refuses_continuous_grid():
     with pytest.raises(ValueError, match="verified session"):
         MarketExecutor(fixed(), _cost(), native_session_linear_carry=True)
 
+
 @pytest.mark.parametrize(
     ("dtype", "raw_count"),
     [

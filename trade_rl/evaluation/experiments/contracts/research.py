@@ -127,9 +127,7 @@ class ConsumedEvidence:
 
     @classmethod
     def from_payload(cls, value: object) -> ConsumedEvidence:
-        if not isinstance(value, dict) or any(
-            not isinstance(key, str) for key in value
-        ):
+        if type(value) is not dict or any(type(key) is not str for key in value):
             raise ContractViolationError("consumed evidence must be a JSON object")
         expected = {
             "evidence_kind",
@@ -233,9 +231,7 @@ class StudyResearchContext:
 
     @classmethod
     def from_payload(cls, value: object) -> StudyResearchContext:
-        if not isinstance(value, dict) or any(
-            not isinstance(key, str) for key in value
-        ):
+        if type(value) is not dict or any(type(key) is not str for key in value):
             raise ContractViolationError("research_context must be a JSON object")
         expected = {
             "schema_version",
@@ -246,9 +242,9 @@ class StudyResearchContext:
             raise ContractViolationError("research_context keys differ from contract")
         raw_parents = value["parent_context_digests"]
         raw_consumed = value["consumed_evidence"]
-        if not isinstance(raw_parents, list):
+        if type(raw_parents) is not list:
             raise ContractViolationError("parent_context_digests must be an array")
-        if not isinstance(raw_consumed, list):
+        if type(raw_consumed) is not list:
             raise ContractViolationError("consumed_evidence must be an array")
         return cls(
             parent_context_digests=tuple(

@@ -467,3 +467,89 @@ def test_reader_rejects_uses_list_alias_before_iteration() -> None:
     assert list.__getitem__(payload["uses"], 0) == "NOT_A_USE"
     with pytest.raises(ContractViolationError, match="uses"):
         ConsumedEvidence.from_payload(payload)
+
+
+@pytest.mark.parametrize("field", ["parent_context_digests", "consumed_evidence"])
+def test_context_reader_rejects_list_alias_before_iteration(field: str) -> None:
+    class HiddenList(list):
+        def __iter__(self):
+            return iter([])
+
+    payload = StudyResearchContext((), ()).to_payload()
+    payload[field] = HiddenList(["invalid"])
+    assert list.__getitem__(payload[field], 0) == "invalid"
+    with pytest.raises(
+        ContractViolationError,
+        match=field if field == "parent_context_digests" else "consumed evidence",
+    ):
+        StudyResearchContext.from_payload(
+            json.loads(
+                json.dumps(
+                    {**payload, field: list.__getitem__(payload[field], slice(None))}
+                )
+            )
+        )
+    with pytest.raises(ContractViolationError, match=field):
+        StudyResearchContext.from_payload(payload)
+
+
+@pytest.mark.parametrize("reader", ["context", "evidence"])
+def test_reader_rejects_dict_alias_before_lookup(reader: str) -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    class HiddenDict(dict):
+        def __getitem__(self, key):
+            if key == field:
+                return valid
+            return super().__getitem__(key)
+
+    if reader == "context":
+        decode = StudyResearchContext.from_payload
+        payload = StudyResearchContext((), ()).to_payload()
+        field = "schema_version"
+        valid = _SCHEMA
+    else:
+        decode = ConsumedEvidence.from_payload
+        payload = {
+            "evidence_kind": "EVIDENCE_SET",
+            "evidence_digest": "a" * 64,
+            "development_start": "2020-01-01T00:00:00.000000000",
+            "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+            "uses": ["MODEL_SELECTION"],
+        }
+        field = "evidence_kind"
+        valid = "EVIDENCE_SET"
+    assert decode(payload).to_payload() == payload
+    alias = HiddenDict({**payload, field: "unsupported"})
+    assert dict.__getitem__(alias, field) == "unsupported"
+    with pytest.raises(ContractViolationError, match="JSON object"):
+        decode(alias)
+
+
+@pytest.mark.parametrize("reader", ["context", "evidence"])
+def test_reader_rejects_non_native_key(reader: str) -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    class KeyAlias(str):
+        pass
+
+    if reader == "context":
+        decode = StudyResearchContext.from_payload
+        payload = StudyResearchContext((), ()).to_payload()
+        field = "schema_version"
+    else:
+        decode = ConsumedEvidence.from_payload
+        payload = {
+            "evidence_kind": "EVIDENCE_SET",
+            "evidence_digest": "a" * 64,
+            "development_start": "2020-01-01T00:00:00.000000000",
+            "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+            "uses": ["MODEL_SELECTION"],
+        }
+        field = "evidence_kind"
+    assert decode(payload).to_payload() == payload
+    alias = {
+        KeyAlias(key) if key == field else key: item for key, item in payload.items()
+    }
+    with pytest.raises(ContractViolationError, match="JSON object"):
+        decode(alias)

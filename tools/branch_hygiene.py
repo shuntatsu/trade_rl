@@ -189,11 +189,22 @@ class GitHubApi:
 
             head_name: str | None = None
             head_sha: str | None = None
-            head_repo = head.get("repo")
-            if (
-                isinstance(head_repo, dict)
-                and head_repo.get("full_name") == self._repository
-            ):
+            if "repo" not in head:
+                raise RuntimeError("pull request head repository is missing")
+            head_repo = head["repo"]
+            head_repository: str | None = None
+            if head_repo is not None:
+                if not isinstance(head_repo, dict):
+                    raise RuntimeError("pull request head repository is malformed")
+                full_name = head_repo.get("full_name")
+                if (
+                    type(full_name) is not str
+                    or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name)
+                    is None
+                ):
+                    raise RuntimeError("pull request head repository name is malformed")
+                head_repository = full_name.casefold()
+            if head_repository == self._repository.casefold():
                 raw_head_name = head.get("ref")
                 raw_head_sha = head.get("sha")
                 if not isinstance(raw_head_name, str) or not isinstance(

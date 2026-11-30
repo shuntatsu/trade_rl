@@ -611,6 +611,10 @@ def test_resolved_run_v1_default_semantics_round_trip() -> None:
 
 
 @pytest.mark.parametrize(
+    "schema",
+    ("resolved_run_config_v1", "resolved_run_config_v2", "resolved_run_config_v3"),
+)
+@pytest.mark.parametrize(
     ("field", "value"),
     [
         ("ppo_minimum_hold_bars", 0),
@@ -622,8 +626,18 @@ def test_resolved_run_v1_default_semantics_round_trip() -> None:
         ("pretrade_risk_config", {}),
     ],
 )
-def test_resolved_reader_v1_refuses_unencoded_fields(field: str, value: object) -> None:
-    payload = resolved_config().to_payload()
+def test_resolved_reader_legacy_refuses_unencoded_fields(
+    schema: str, field: str, value: object
+) -> None:
+    config = resolved_config()
+    if schema != "resolved_run_config_v1":
+        config = replace(
+            config,
+            schema_version=schema,
+            ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+            ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+        )
+    payload = config.to_payload()
     payload[field] = value
     with pytest.raises(
         ArtifactIntegrityError, match=rf"keys differ from contract: .*extra=\[.*{field}"
@@ -669,6 +683,8 @@ def test_resolved_legacy_observation_default_duration_round_trip(schema: str) ->
     assert "ppo_minimum_hold_bars" not in payload
     assert "ppo_settle_terminal_position" not in payload
     restored = _resolved_from_payload(payload, field="legacy")
+    assert restored == config
+    assert restored.pretrade_risk_config is None
     assert type(restored.ppo_minimum_hold_bars) is int
     assert restored.ppo_minimum_hold_bars == 0
     assert restored.ppo_settle_terminal_position is False

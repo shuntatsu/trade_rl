@@ -192,11 +192,9 @@ class StudyResearchContext:
             field="parent_context_digests",
         )
         parents = tuple(sorted(parents))
-        if not isinstance(self.consumed_evidence, tuple):
-            raise ContractViolationError("consumed_evidence must be a tuple")
-        if any(
-            not isinstance(item, ConsumedEvidence) for item in self.consumed_evidence
-        ):
+        if type(self.consumed_evidence) is not tuple:
+            raise ContractViolationError("consumed_evidence must be a native tuple")
+        if any(type(item) is not ConsumedEvidence for item in self.consumed_evidence):
             raise ContractViolationError(
                 "consumed_evidence contains an unsupported value"
             )

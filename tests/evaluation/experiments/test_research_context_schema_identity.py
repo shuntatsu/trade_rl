@@ -158,3 +158,97 @@ def test_context_native_nonempty_lineage_oracle() -> None:
     assert type(restored.consumed_evidence[0].evidence_digest) is str
     with pytest.raises(ContractViolationError, match="unique values"):
         StudyResearchContext(("a" * 64, "a" * 64), ())
+
+
+def test_context_rejects_unvalidated_consumed_tuple_member() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    class ForeignEvidence:
+        evidence_digest = "d" * 64
+
+    class ChangingTuple(tuple):
+        def __iter__(self):
+            if not getattr(self, "iterated", False):
+                self.iterated = True
+                return iter(())
+            return iter((ForeignEvidence(),))
+
+    from typing import cast
+
+    supplied = cast(tuple[ConsumedEvidence, ...], ChangingTuple((ForeignEvidence(),)))
+    with pytest.raises(ContractViolationError, match="consumed_evidence"):
+        StudyResearchContext((), supplied)
+
+
+def test_context_rejects_direct_parent_list() -> None:
+    from typing import cast
+
+    parents = cast(tuple[str, ...], ["a" * 64, _HashAlias("a" * 64)])
+    with pytest.raises(
+        ContractViolationError, match="parent_context_digests must be a tuple"
+    ):
+        StudyResearchContext(parents, ())
+
+
+def test_context_rejects_consumed_evidence_subclass() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import (
+        ConsumedEvidence,
+        EvidenceKind,
+        EvidenceUse,
+    )
+
+    class ForeignEvidence(ConsumedEvidence):
+        def to_payload(self) -> dict[str, object]:
+            return {}
+
+    evidence = ForeignEvidence(
+        EvidenceKind.EVIDENCE_SET,
+        "d" * 64,
+        "2020-01-01T00:00:00.000000000",
+        "2020-01-02T00:00:00.000000000",
+        (EvidenceUse.MODEL_SELECTION,),
+    )
+    with pytest.raises(ContractViolationError, match="consumed_evidence"):
+        StudyResearchContext((), (evidence,))
+
+
+def test_context_multi_evidence_order_duplicate_and_nested_reader() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    first = {
+        "evidence_kind": "EVIDENCE_SET",
+        "evidence_digest": "a" * 64,
+        "development_start": "2020-01-01T00:00:00.000000000",
+        "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+        "uses": ["MODEL_SELECTION"],
+    }
+    second = {**first, "evidence_digest": "b" * 64}
+    a, b = (ConsumedEvidence.from_payload(item) for item in (first, second))
+    context = StudyResearchContext((), (b, a))
+    payload = {
+        "schema_version": _SCHEMA,
+        "parent_context_digests": [],
+        "consumed_evidence": [first, second],
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    assert context.to_payload() == payload
+    assert context.digest == hashlib.sha256(encoded.encode()).hexdigest()
+    assert StudyResearchContext.from_payload(json.loads(encoded)) == context
+    with pytest.raises(ContractViolationError, match="unique evidence digests"):
+        StudyResearchContext((), (a, a))
+    with pytest.raises(ContractViolationError, match="unique evidence digests"):
+        StudyResearchContext.from_payload(
+            {**payload, "consumed_evidence": [first, first]}
+        )
+    with pytest.raises(ContractViolationError, match="evidence_digest"):
+        StudyResearchContext.from_payload(
+            {
+                **payload,
+                "consumed_evidence": [
+                    {**first, "evidence_digest": _HashAlias("a" * 64)},
+                    second,
+                ],
+            }
+        )

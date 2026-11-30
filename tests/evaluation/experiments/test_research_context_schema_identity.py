@@ -252,3 +252,42 @@ def test_context_multi_evidence_order_duplicate_and_nested_reader() -> None:
                 ],
             }
         )
+
+
+@pytest.mark.parametrize("reader", [False, True])
+@pytest.mark.parametrize("field", ["development_start", "development_stop_exclusive"])
+@pytest.mark.parametrize("noncanonical", [False, True])
+def test_consumed_evidence_rejects_non_native_timestamp(
+    field: str, reader: bool, noncanonical: bool
+) -> None:
+    from trade_rl.evaluation.experiments.contracts.research import (
+        ConsumedEvidence,
+        EvidenceKind,
+        EvidenceUse,
+    )
+
+    start = "2020-01-01T00:00:00.000000000"
+    stop = "2020-01-02T00:00:00.000000000"
+    if field == "development_start":
+        start = _SchemaAlias(start[:19] if noncanonical else start)
+    else:
+        stop = _SchemaAlias(stop[:19] if noncanonical else stop)
+    with pytest.raises(ContractViolationError, match=field):
+        if reader:
+            ConsumedEvidence.from_payload(
+                {
+                    "evidence_kind": "EVIDENCE_SET",
+                    "evidence_digest": "a" * 64,
+                    "development_start": start,
+                    "development_stop_exclusive": stop,
+                    "uses": ["MODEL_SELECTION"],
+                }
+            )
+        else:
+            ConsumedEvidence(
+                EvidenceKind.EVIDENCE_SET,
+                "a" * 64,
+                start,
+                stop,
+                (EvidenceUse.MODEL_SELECTION,),
+            )

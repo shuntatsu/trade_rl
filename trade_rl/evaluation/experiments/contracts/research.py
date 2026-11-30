@@ -38,7 +38,7 @@ class EvidenceUse(StrEnum):
 
 
 def _canonical_ns_timestamp(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise ContractViolationError(
             f"{field} must use canonical nanosecond timestamp formatting"
         )

@@ -453,7 +453,10 @@ def compare_evidence_sets(
 ) -> dict[str, object]:
     """Compare baseline/candidate EvidenceSets with matched PPO seeds."""
 
-    if schema_version not in _SUPPORTED_COMPARISON_SCHEMAS:
+    if (
+        type(schema_version) is not str
+        or schema_version not in _SUPPORTED_COMPARISON_SCHEMAS
+    ):
         raise ArtifactIntegrityError("unsupported factor-effect comparison schema")
 
     include_shared_cash_ppo = (

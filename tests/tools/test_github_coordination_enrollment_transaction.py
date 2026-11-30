@@ -559,3 +559,14 @@ def test_observed_repository_switch_inside_post_cas_snapshot_is_not_success(
     assert graphql.mutations == 1
     assert graphql.oid == AFTER
     assert graphql.calls.count("mutation") == 1
+
+
+@pytest.mark.parametrize("node_id", ["I_\ud800", "I_\udfff", "I_\ud83d\ude00"])
+def test_invalid_expected_issue_node_id_never_touches_any_transport(
+    node_id: str,
+) -> None:
+    graphql, rest, objects = fixture()
+    with pytest.raises(ValueError, match="expected Issue node ID.*UTF-8 scalar text"):
+        run(graphql, rest, objects, expected_issue_node_id=node_id)
+    assert not rest.calls and not objects.calls and not graphql.calls
+    assert graphql.mutations == 0 and graphql.oid == BEFORE

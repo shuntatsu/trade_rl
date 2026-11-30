@@ -311,7 +311,11 @@ class ResolvedRunConfig:
                     raise ContractViolationError(
                         "PPO minimum hold requires the age-aware observation"
                     )
-            elif self.ppo_minimum_hold_bars != 0 or self.ppo_settle_terminal_position:
+            elif (
+                type(self.ppo_minimum_hold_bars) is not int
+                or self.ppo_minimum_hold_bars != 0
+                or self.ppo_settle_terminal_position is not False
+            ):
                 raise ContractViolationError(
                     "legacy resolved-run config cannot define duration semantics"
                 )

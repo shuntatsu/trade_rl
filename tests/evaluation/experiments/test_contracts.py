@@ -554,6 +554,13 @@ def test_resolved_reader_rejects_huge_integer_as_integrity_error(
     ("overrides", "message"),
     [
         ({"ppo_minimum_hold_bars": 1}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": -1}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": True}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": None}, "must not define duration semantics"),
+        ({"pretrade_risk_config": {}}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": False}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": 0}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": ""}, "must not define pre-trade risk"),
         ({"ppo_settle_terminal_position": True}, "must not define duration semantics"),
         ({"ppo_minimum_hold_bars": False}, "must not define duration semantics"),
         ({"ppo_minimum_hold_bars": 0.0}, "must not define duration semantics"),
@@ -584,6 +591,7 @@ def test_resolved_run_v1_refuses_unencoded_semantics(
 def test_resolved_run_v1_default_semantics_round_trip() -> None:
     config = resolved_config()
     payload = config.to_payload()
+    assert type(config.ppo_minimum_hold_bars) is int
     assert config.ppo_minimum_hold_bars == 0
     assert config.ppo_settle_terminal_position is False
     assert config.pretrade_risk_config is None
@@ -594,8 +602,12 @@ def test_resolved_run_v1_default_semantics_round_trip() -> None:
     }.intersection(payload)
     restored = _resolved_from_payload(payload, field="legacy")
     assert restored == config
+    assert type(restored.ppo_minimum_hold_bars) is int
+    assert restored.ppo_minimum_hold_bars == 0
+    assert restored.ppo_settle_terminal_position is False
+    assert restored.pretrade_risk_config is None
     assert restored.to_payload() == payload
-    assert config.digest == content_digest(payload)
+    assert restored.digest == config.digest == content_digest(payload)
 
 
 @pytest.mark.parametrize(
@@ -617,3 +629,48 @@ def test_resolved_reader_v1_refuses_unencoded_fields(field: str, value: object) 
         ArtifactIntegrityError, match=rf"keys differ from contract: .*extra=\[.*{field}"
     ):
         _resolved_from_payload(payload, field="legacy")
+
+
+@pytest.mark.parametrize("schema", ("resolved_run_config_v2", "resolved_run_config_v3"))
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ppo_minimum_hold_bars": False},
+        {"ppo_minimum_hold_bars": 0.0},
+        {"ppo_settle_terminal_position": 0},
+        {"ppo_settle_terminal_position": ""},
+        {"ppo_settle_terminal_position": None},
+    ],
+)
+def test_resolved_legacy_observation_config_rejects_duration_aliases(
+    schema: str, overrides: dict[str, object]
+) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    with pytest.raises(
+        ContractViolationError, match="cannot define duration semantics"
+    ):
+        replace(config, **overrides)
+
+
+@pytest.mark.parametrize("schema", ("resolved_run_config_v2", "resolved_run_config_v3"))
+def test_resolved_legacy_observation_default_duration_round_trip(schema: str) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    payload = config.to_payload()
+    assert "ppo_minimum_hold_bars" not in payload
+    assert "ppo_settle_terminal_position" not in payload
+    restored = _resolved_from_payload(payload, field="legacy")
+    assert type(restored.ppo_minimum_hold_bars) is int
+    assert restored.ppo_minimum_hold_bars == 0
+    assert restored.ppo_settle_terminal_position is False
+    assert restored.to_payload() == payload
+    assert restored.digest == config.digest == content_digest(payload)

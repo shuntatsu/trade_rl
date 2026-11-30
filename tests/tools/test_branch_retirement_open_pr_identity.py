@@ -17,17 +17,29 @@ _SOURCE = "b" * 40
 _BRANCH = "fix/synthetic"
 
 
-def _api(monkeypatch: pytest.MonkeyPatch, fields: dict[str, object]) -> GitHubApi:
+def _api(
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, object],
+    *,
+    base_fields: dict[str, object] | None = None,
+    additional_heads: tuple[dict[str, object], ...] = (),
+) -> GitHubApi:
     api = GitHubApi(
         repository=_REPO, token="synthetic", api_url="https://api.github.test"
     )
     payload = [
         {
-            "number": 123,
+            "number": 123 + index,
             "state": "open",
-            "head": {"ref": _BRANCH, "sha": _SOURCE, **fields},
-            "base": {"ref": "main", "sha": _MAIN, "repo": {"full_name": _REPO}},
+            "head": {"ref": _BRANCH, "sha": _SOURCE, **head_fields},
+            "base": {
+                "ref": "main",
+                "sha": _MAIN,
+                "repo": {"full_name": _REPO},
+                **(base_fields or {}),
+            },
         }
+        for index, head_fields in enumerate((fields, *additional_heads))
     ]
 
     def fake_pages(suffix: str, *, state: str | None = None) -> list[dict]:
@@ -113,6 +125,118 @@ def test_apply_rechecks_head_repository_before_transport(
     monkeypatch.setattr(api, "active_workflow_branch_names", frozenset)
     monkeypatch.setattr(api, "delete_branches_with_leases", calls.append)
     with pytest.raises(RuntimeError, match="head repository"):
+        apply_merged_retirement(
+            api,
+            preview,
+            default_branch="main",
+            expected_main_sha=_MAIN,
+            reachable_from_main=reachable,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ref": ""},
+        {"ref": "fix//synthetic"},
+        {"ref": "fix/synthetic "},
+        {"ref": "fix/\ud800"},
+        {"ref": 123},
+        {"sha": ""},
+        {"sha": "0" * 40},
+        {"sha": "G" * 40},
+        {"sha": None},
+    ],
+)
+@pytest.mark.parametrize("side", ["head", "base"])
+def test_malformed_local_ref_aborts_stale_preview(
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, object],
+    side: str,
+) -> None:
+    from tools.branch_hygiene import apply_merged_retirement
+
+    # A local PR was created after the retirement preview. An invalid
+    # ref observation cannot authorize deletion of the old merged source.
+    api = _api(
+        monkeypatch,
+        {
+            "repo": {"full_name": _REPO if side == "head" else "other/fork"},
+            **(fields if side == "head" else {}),
+        },
+        base_fields=(
+            {"ref": _BRANCH, "sha": _SOURCE, **fields} if side == "base" else None
+        ),
+    )
+    branches = (BranchInfo("main", _MAIN, False), BranchInfo(_BRANCH, _SOURCE, False))
+    sources = (MergedPullRequestSource(_BRANCH, _SOURCE),)
+    reachable = frozenset((_MAIN, _SOURCE))
+    preview = plan_merged_retirement(
+        branches,
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=reachable,
+        merged_pr_sources=sources,
+    )
+    calls: list[object] = []
+    monkeypatch.setattr(api, "branches", lambda: branches)
+    monkeypatch.setattr(api, "merged_pr_source_refs", lambda: sources)
+    monkeypatch.setattr(api, "active_workflow_branch_names", frozenset)
+    monkeypatch.setattr(api, "delete_branches_with_leases", calls.append)
+    with pytest.raises(RuntimeError) as error:
+        apply_merged_retirement(
+            api,
+            preview,
+            default_branch="main",
+            expected_main_sha=_MAIN,
+            reachable_from_main=reachable,
+        )
+    assert calls == []
+    assert str(error.value) == f"pull request {side} ref has an invalid shape"
+
+
+@pytest.mark.parametrize(
+    "heads",
+    [
+        (
+            {"repo": {"full_name": "other/fork"}},
+            {"repo": {"full_name": "SHUNTATSU/Trade_RL"}},
+        ),
+        (
+            {"repo": {"full_name": "SHUNTATSU/Trade_RL"}},
+            {"repo": {"full_name": "other/fork"}},
+        ),
+        ({"repo": {"full_name": _REPO}},),
+    ],
+)
+def test_apply_rechecks_new_local_open_pr(
+    monkeypatch: pytest.MonkeyPatch,
+    heads: tuple[dict[str, object], ...],
+) -> None:
+    from tools.branch_hygiene import apply_merged_retirement
+
+    api = _api(monkeypatch, heads[0], additional_heads=heads[1:])
+    branches = (BranchInfo("main", _MAIN, False), BranchInfo(_BRANCH, _SOURCE, False))
+    sources = (MergedPullRequestSource(_BRANCH, _SOURCE),)
+    reachable = frozenset((_MAIN, _SOURCE))
+    preview = plan_merged_retirement(
+        branches,
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=reachable,
+        merged_pr_sources=sources,
+    )
+    calls: list[object] = []
+    monkeypatch.setattr(api, "branches", lambda: branches)
+    monkeypatch.setattr(api, "merged_pr_source_refs", lambda: sources)
+    monkeypatch.setattr(api, "active_workflow_branch_names", frozenset)
+    monkeypatch.setattr(api, "delete_branches_with_leases", calls.append)
+    with pytest.raises(
+        RuntimeError, match="PR/workflow/protection changed before retirement"
+    ):
         apply_merged_retirement(
             api,
             preview,

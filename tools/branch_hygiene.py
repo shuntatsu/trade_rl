@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeGuard
 
+from tools.github_workflow_ref_guard import _valid_branch_name
+
 API_VERSION = "2022-11-28"
 _RETIREMENT_ORIGIN_URLS = frozenset(
     {
@@ -184,7 +186,12 @@ class GitHubApi:
                 raise RuntimeError("pull request base repository does not match target")
             base_name = base.get("ref")
             base_sha = base.get("sha")
-            if not isinstance(base_name, str) or not isinstance(base_sha, str):
+            if (
+                not isinstance(base_name, str)
+                or not _valid_branch_name(base_name)
+                or type(base_sha) is not str
+                or not _is_nonzero_oid(base_sha)
+            ):
                 raise RuntimeError("pull request base ref has an invalid shape")
 
             head_name: str | None = None
@@ -207,8 +214,11 @@ class GitHubApi:
             if head_repository == self._repository.casefold():
                 raw_head_name = head.get("ref")
                 raw_head_sha = head.get("sha")
-                if not isinstance(raw_head_name, str) or not isinstance(
-                    raw_head_sha, str
+                if (
+                    not isinstance(raw_head_name, str)
+                    or not _valid_branch_name(raw_head_name)
+                    or type(raw_head_sha) is not str
+                    or not _is_nonzero_oid(raw_head_sha)
                 ):
                     raise RuntimeError("pull request head ref has an invalid shape")
                 head_name = raw_head_name

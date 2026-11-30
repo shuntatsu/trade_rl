@@ -280,3 +280,88 @@ def test_reader_rejects_matching_nonnative_embedded_digest() -> None:
         _comparison_from_payload(payload)
     assert isinstance(error.value.__cause__, ContractViolationError)
     assert str(error.value.__cause__) == "factor_effect digest reference mismatch"
+
+
+class _IntAlias(int):
+    def __ne__(self, other: object) -> bool:
+        return False
+
+
+class _FloatAlias(float):
+    def __ne__(self, other: object) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "study_digest",
+        "experiment_digest",
+        "baseline_evidence_digest",
+        "candidate_evidence_digest",
+        "verification_digest",
+        "baseline_analysis_digest",
+        "candidate_analysis_digest",
+        "factor_effect_digest",
+    ],
+)
+def test_reader_rejects_nonnative_digest(field: str) -> None:
+    payload = _comparison().to_payload()
+    payload[field] = _SchemaAlias(str(payload[field]))
+    with pytest.raises(
+        ArtifactIntegrityError, match="comparison.json violates"
+    ) as error:
+        _comparison_from_payload(payload)
+    assert isinstance(error.value.__cause__, ContractViolationError)
+    assert str(error.value.__cause__) == f"{field} must be a lowercase SHA-256 digest"
+
+
+@pytest.mark.parametrize("value", [_IntAlias(7), _FloatAlias(7.25)])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reader", [False, True])
+def test_rejects_nonnative_factor_effect_numbers(
+    value: int | float, nested: bool, reader: bool
+) -> None:
+    # A same-digest JSON round trip would otherwise change comparison behavior.
+    assert not (value != 99)
+    assert json.loads(json.dumps(value)) != 99
+    body = {"value": {"sequence": [value]} if nested else value}
+    digest = content_digest(body)
+    factor_effect = {**body, "analysis_digest": digest}
+    comparison = _comparison()
+    if reader:
+        payload = comparison.to_payload()
+        payload.update(factor_effect_digest=digest, factor_effect=factor_effect)
+        with pytest.raises(
+            ArtifactIntegrityError, match="comparison.json violates"
+        ) as error:
+            _comparison_from_payload(payload)
+        assert isinstance(error.value.__cause__, ContractViolationError)
+        assert (
+            str(error.value.__cause__)
+            == "factor_effect must contain native JSON numbers"
+        )
+    else:
+        with pytest.raises(
+            ContractViolationError,
+            match="factor_effect must contain native JSON numbers",
+        ):
+            replace(
+                comparison, factor_effect_digest=digest, factor_effect=factor_effect
+            )
+
+
+@pytest.mark.parametrize("value", [7, 7.25, -0.0, True, None])
+def test_native_factor_effect_scalar_roundtrip(value: object) -> None:
+    body = {"nested": {"sequence": [value]}}
+    digest = content_digest(body)
+    comparison = replace(
+        _comparison(),
+        factor_effect_digest=digest,
+        factor_effect={**body, "analysis_digest": digest},
+    )
+    payload = json.loads(json.dumps(comparison.to_payload()))
+    restored = _comparison_from_payload(payload)
+    assert restored.digest == comparison.digest
+    assert restored.to_payload() == payload
+    assert json.dumps(restored.to_payload()) == json.dumps(comparison.to_payload())

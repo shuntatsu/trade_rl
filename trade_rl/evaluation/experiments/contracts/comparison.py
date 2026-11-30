@@ -13,20 +13,25 @@ from trade_rl.evaluation.experiments.errors import ContractViolationError
 _COMPARISON_SCHEMA = "controlled_experiment_comparison_v1"
 
 
-def _require_native_strings(value: JsonValue) -> None:
-    """Reject aliases surviving canonical conversion, including nested keys."""
+def _require_native_scalars(value: JsonValue) -> None:
+    """Reject scalar aliases surviving canonical conversion, including nested keys."""
     if isinstance(value, str):
         if type(value) is not str:
             raise ContractViolationError(
                 "factor_effect must contain native JSON strings"
             )
+    elif isinstance(value, (int, float)):
+        if type(value) not in (bool, int, float):
+            raise ContractViolationError(
+                "factor_effect must contain native JSON numbers"
+            )
     elif isinstance(value, dict):
         for key, child in value.items():
-            _require_native_strings(key)
-            _require_native_strings(child)
+            _require_native_scalars(key)
+            _require_native_scalars(child)
     elif isinstance(value, list):
         for child in value:
-            _require_native_strings(child)
+            _require_native_scalars(child)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +79,7 @@ class ExperimentComparison:
             or analysis_digest != self.factor_effect_digest
         ):
             raise ContractViolationError("factor_effect digest reference mismatch")
-        _require_native_strings(payload)
+        _require_native_scalars(payload)
         body = dict(payload)
         body.pop("analysis_digest", None)
         if content_digest(body) != self.factor_effect_digest:

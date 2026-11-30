@@ -5,12 +5,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 
-from trade_rl.artifacts.canonical import freeze_json_value, to_json_value
+from trade_rl.artifacts.canonical import JsonValue, freeze_json_value, to_json_value
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.contracts._common import contract_sha256
 from trade_rl.evaluation.experiments.errors import ContractViolationError
 
 _COMPARISON_SCHEMA = "controlled_experiment_comparison_v1"
+
+
+def _require_native_strings(value: JsonValue) -> None:
+    """Reject aliases surviving canonical conversion, including nested keys."""
+    if isinstance(value, str):
+        if type(value) is not str:
+            raise ContractViolationError(
+                "factor_effect must contain native JSON strings"
+            )
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            _require_native_strings(key)
+            _require_native_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            _require_native_strings(child)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,8 +63,7 @@ class ExperimentComparison:
         schema_version = self.schema_version
         if type(schema_version) is not str or schema_version != _COMPARISON_SCHEMA:
             raise ContractViolationError("unsupported ExperimentComparison schema")
-        frozen = freeze_json_value(self.factor_effect)
-        payload = to_json_value(frozen)
+        payload = to_json_value(self.factor_effect)
         if not isinstance(payload, dict):
             raise ContractViolationError("factor_effect must be a JSON object")
         if any(type(key) is not str for key in payload):
@@ -59,11 +74,12 @@ class ExperimentComparison:
             or analysis_digest != self.factor_effect_digest
         ):
             raise ContractViolationError("factor_effect digest reference mismatch")
+        _require_native_strings(payload)
         body = dict(payload)
         body.pop("analysis_digest", None)
         if content_digest(body) != self.factor_effect_digest:
             raise ContractViolationError("factor_effect content digest mismatch")
-        object.__setattr__(self, "factor_effect", frozen)
+        object.__setattr__(self, "factor_effect", freeze_json_value(payload))
         object.__setattr__(self, "schema_version", schema_version)
 
     def to_payload(self) -> dict[str, object]:

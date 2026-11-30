@@ -177,3 +177,106 @@ def test_constructor_rejects_false_embedded_digest_key() -> None:
                 ): comparison.factor_effect_digest,
             },
         )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"nested": {"mode": _SchemaAlias("invalid")}},
+        {"nested": {_SchemaAlias("mode"): "invalid"}},
+        {"nested": [_SchemaAlias("invalid")]},
+        {"mode": _SchemaAlias("invalid")},
+    ],
+)
+@pytest.mark.parametrize("reader", [False, True])
+def test_rejects_nested_nonnative_factor_effect_strings(
+    body: dict[str, object], reader: bool
+) -> None:
+    comparison = _comparison()
+    digest = content_digest(body)
+    factor_effect = {**body, "analysis_digest": digest}
+    if reader:
+        payload = comparison.to_payload()
+        payload.update(factor_effect_digest=digest, factor_effect=factor_effect)
+        with pytest.raises(
+            ArtifactIntegrityError, match="comparison.json violates"
+        ) as error:
+            _comparison_from_payload(payload)
+        assert isinstance(error.value.__cause__, ContractViolationError)
+        assert (
+            str(error.value.__cause__)
+            == "factor_effect must contain native JSON strings"
+        )
+    else:
+        with pytest.raises(
+            ContractViolationError,
+            match="factor_effect must contain native JSON strings",
+        ):
+            replace(
+                comparison, factor_effect_digest=digest, factor_effect=factor_effect
+            )
+
+
+def test_native_nested_factor_effect_preserves_identity() -> None:
+    body = {"nested": {"mode": "valid", "sequence": ["日本語", 1, True, None, -0.0]}}
+    digest = content_digest(body)
+    comparison = replace(
+        _comparison(),
+        factor_effect_digest=digest,
+        factor_effect={**body, "analysis_digest": digest},
+    )
+    payload = json.loads(json.dumps(comparison.to_payload()))
+    assert _comparison_from_payload(payload).digest == comparison.digest
+    assert _comparison_from_payload(payload).to_payload() == payload
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_tampered_factor_effect_body_rejected(reader: bool) -> None:
+    comparison = _comparison()
+    effect = {
+        "schema_version": "tampered",
+        "analysis_digest": comparison.factor_effect_digest,
+    }
+    if reader:
+        payload = comparison.to_payload()
+        payload["factor_effect"] = effect
+        with pytest.raises(
+            ArtifactIntegrityError, match="comparison.json violates"
+        ) as error:
+            _comparison_from_payload(payload)
+        assert isinstance(error.value.__cause__, ContractViolationError)
+        assert str(error.value.__cause__) == "factor_effect content digest mismatch"
+    else:
+        with pytest.raises(
+            ContractViolationError, match="factor_effect content digest mismatch"
+        ):
+            replace(comparison, factor_effect=effect)
+
+
+def test_nondict_factor_effect_rejected_by_constructor_and_reader() -> None:
+    comparison = _comparison()
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must be a JSON object"
+    ):
+        replace(comparison, factor_effect=[])
+    payload = comparison.to_payload()
+    payload["factor_effect"] = []
+    with pytest.raises(
+        ArtifactIntegrityError, match="factor_effect must be a JSON object"
+    ):
+        _comparison_from_payload(payload)
+
+
+def test_reader_rejects_matching_nonnative_embedded_digest() -> None:
+    comparison = _comparison()
+    payload = comparison.to_payload()
+    payload["factor_effect"] = {
+        "schema_version": "synthetic-test-only",
+        "analysis_digest": _SchemaAlias(comparison.factor_effect_digest),
+    }
+    with pytest.raises(
+        ArtifactIntegrityError, match="comparison.json violates"
+    ) as error:
+        _comparison_from_payload(payload)
+    assert isinstance(error.value.__cause__, ContractViolationError)
+    assert str(error.value.__cause__) == "factor_effect digest reference mismatch"

@@ -600,3 +600,29 @@ def test_valid_nonmatching_expected_issue_node_identity_is_not_normalized(
         run(graphql, rest, objects, expected_issue_node_id=node_id)
     assert rest.calls and graphql.calls and not objects.calls
     assert graphql.mutations == 0 and graphql.oid == BEFORE
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        None,
+        7,
+        False,
+        _HostileNodeId("coordination/registry.json"),
+        "",
+        "/registry.json",
+        "coordination/../registry.json",
+        "coordination//registry.json",
+        "coordination/registry json",
+        "coordination/\ud800.json",
+        "coordination/\x00.json",
+    ],
+)
+def test_invalid_registry_path_never_touches_transport(path: object) -> None:
+    graphql, rest, objects = fixture()
+    with pytest.raises(
+        ValueError, match="registry path must be a safe relative Git tree path"
+    ):
+        run(graphql, rest, objects, registry_path=path)
+    assert not rest.calls and not graphql.calls and not objects.calls
+    assert graphql.mutations == 0 and graphql.oid == BEFORE

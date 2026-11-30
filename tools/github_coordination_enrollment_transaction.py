@@ -25,7 +25,10 @@ from tools.github_coordination_ref_cas import (
     _validated_test_only_update,
     compare_and_swap_registry_plan,
 )
-from tools.github_coordination_registry_reader import GitObjectReadApi
+from tools.github_coordination_registry_reader import (
+    GitObjectReadApi,
+    validate_registry_path,
+)
 from tools.github_coordination_registry_snapshot import observe_registry_snapshot
 
 
@@ -77,6 +80,7 @@ def execute_source_bound_disposable_enrollment(
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     expected_issue_node_id = _text(expected_issue_node_id, "expected Issue node ID")
+    registry_path = validate_registry_path(registry_path)
 
     source = _read_state(
         rest,

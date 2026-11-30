@@ -322,3 +322,37 @@ def test_invalid_task_mode_or_time_is_not_enrollment() -> None:
             ),
         )
     assert all(method == "GET" for method, _ in api.calls)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        None,
+        7,
+        False,
+        "",
+        "/registry.json",
+        "coordination/../registry.json",
+        "coordination//registry.json",
+        "coordination/registry json",
+        "coordination/\ud800.json",
+        "coordination/\x00.json",
+    ],
+)
+def test_invalid_registry_path_never_reads_source(path: object) -> None:
+    api = FakeGitHub()
+    with pytest.raises(
+        ValueError, match="registry path must be a safe relative Git tree path"
+    ):
+        audit(api, registry_path=path)
+    assert not api.calls
+
+
+@pytest.mark.parametrize(
+    "ref", [None, 7, "refs/heads/main", "refs/heads/coordination/a..b"]
+)
+def test_invalid_registry_ref_never_reads_source(ref: object) -> None:
+    api = FakeGitHub()
+    with pytest.raises(ValueError, match="safe coordination branch ref"):
+        audit(api, registry_ref=ref)
+    assert not api.calls

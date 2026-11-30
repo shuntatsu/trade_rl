@@ -7,10 +7,7 @@ from typing import cast
 
 from trade_rl.artifacts.canonical import freeze_json_value, to_json_value
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.evaluation.experiments.contracts._common import (
-    contract_sha256,
-    contract_text,
-)
+from trade_rl.evaluation.experiments.contracts._common import contract_sha256
 from trade_rl.evaluation.experiments.errors import ContractViolationError
 
 _COMPARISON_SCHEMA = "controlled_experiment_comparison_v1"
@@ -43,8 +40,8 @@ class ExperimentComparison:
             (self.factor_effect_digest, "factor_effect_digest"),
         ):
             contract_sha256(value, field=field)
-        schema_version = contract_text(self.schema_version, field="schema_version")
-        if schema_version != _COMPARISON_SCHEMA:
+        schema_version = self.schema_version
+        if type(schema_version) is not str or schema_version != _COMPARISON_SCHEMA:
             raise ContractViolationError("unsupported ExperimentComparison schema")
         frozen = freeze_json_value(self.factor_effect)
         payload = to_json_value(frozen)

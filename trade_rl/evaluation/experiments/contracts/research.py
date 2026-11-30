@@ -77,6 +77,10 @@ class ConsumedEvidence:
     def __post_init__(self) -> None:
         if not isinstance(self.evidence_kind, EvidenceKind):
             raise ContractViolationError("evidence_kind is unsupported")
+        if type(self.evidence_digest) is not str:
+            raise ContractViolationError(
+                "evidence_digest must be a native SHA-256 string"
+            )
         evidence_digest = contract_sha256(
             self.evidence_digest,
             field="evidence_digest",
@@ -176,8 +180,15 @@ class StudyResearchContext:
     schema_version: str = "study_research_context_v1"
 
     def __post_init__(self) -> None:
+        raw_parents = self.parent_context_digests
+        if isinstance(raw_parents, tuple):
+            raw_parents = tuple(raw_parents)
+            if any(type(item) is not str for item in raw_parents):
+                raise ContractViolationError(
+                    "parent_context_digests must contain native SHA-256 strings"
+                )
         parents = contract_sha256_tuple(
-            self.parent_context_digests,
+            raw_parents,
             field="parent_context_digests",
         )
         parents = tuple(sorted(parents))

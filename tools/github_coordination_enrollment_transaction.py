@@ -16,6 +16,7 @@ from tools.github_coordination_enrollment_audit import (
     _audit_task_enrollment,
     _commit_ref,
     _read_state,
+    _text,
 )
 from tools.github_coordination_ref_cas import (
     GraphQLApi,
@@ -75,8 +76,7 @@ def execute_source_bound_disposable_enrollment(
         raise ValueError("Task, lease and status require native Task contracts")
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    if type(expected_issue_node_id) is not str or not expected_issue_node_id.strip():
-        raise ValueError("expected Issue node identity is required")
+    expected_issue_node_id = _text(expected_issue_node_id, "expected Issue node ID")
 
     source = _read_state(
         rest,

@@ -291,3 +291,71 @@ def test_consumed_evidence_rejects_non_native_timestamp(
                 stop,
                 (EvidenceUse.MODEL_SELECTION,),
             )
+
+
+def test_context_rejects_parent_tuple_with_hidden_members() -> None:
+    class EmptyTuple(tuple):
+        def __iter__(self):
+            return iter(())
+
+    parents = EmptyTuple(("b" * 64,))
+    assert tuple.__len__(parents) == 1
+    with pytest.raises(ContractViolationError, match="parent_context_digests"):
+        StudyResearchContext(parents, ())
+
+
+def test_consumed_evidence_rejects_changing_uses_tuple() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import (
+        ConsumedEvidence,
+        EvidenceKind,
+        EvidenceUse,
+    )
+
+    class ChangingTuple(tuple):
+        def __iter__(self):
+            self.calls = getattr(self, "calls", 0) + 1
+            return tuple.__iter__(self) if self.calls <= 2 else iter(())
+
+    uses = ChangingTuple((EvidenceUse.MODEL_SELECTION,))
+    with pytest.raises(ContractViolationError, match="uses"):
+        ConsumedEvidence(
+            EvidenceKind.EVIDENCE_SET,
+            "a" * 64,
+            "2020-01-01T00:00:00.000000000",
+            "2020-01-02T00:00:00.000000000",
+            uses,
+        )
+
+
+def test_context_native_multi_use_order_and_digest() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import (
+        ConsumedEvidence,
+        EvidenceKind,
+        EvidenceUse,
+    )
+
+    evidence = ConsumedEvidence(
+        EvidenceKind.EVIDENCE_SET,
+        "a" * 64,
+        "2020-01-01T00:00:00.000000000",
+        "2020-01-02T00:00:00.000000000",
+        (EvidenceUse.MODEL_SELECTION, EvidenceUse.EVALUATION_DESIGN),
+    )
+    context = StudyResearchContext(("c" * 64, "b" * 64), (evidence,))
+    expected = {
+        "schema_version": _SCHEMA,
+        "parent_context_digests": ["b" * 64, "c" * 64],
+        "consumed_evidence": [
+            {
+                "evidence_kind": "EVIDENCE_SET",
+                "evidence_digest": "a" * 64,
+                "development_start": "2020-01-01T00:00:00.000000000",
+                "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+                "uses": ["EVALUATION_DESIGN", "MODEL_SELECTION"],
+            }
+        ],
+    }
+    encoded = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+    assert context.to_payload() == expected
+    assert context.digest == hashlib.sha256(encoded.encode()).hexdigest()
+    assert StudyResearchContext.from_payload(json.loads(encoded)) == context

@@ -97,6 +97,8 @@ class ConsumedEvidence:
             raise ContractViolationError(
                 "development_stop_exclusive must be strictly later than development_start"
             )
+        if type(self.uses) is not tuple:
+            raise ContractViolationError("uses must be a native tuple")
         uses = cast(
             tuple[EvidenceUse, ...],
             contract_unique_enum_tuple(
@@ -181,12 +183,14 @@ class StudyResearchContext:
 
     def __post_init__(self) -> None:
         raw_parents = self.parent_context_digests
-        if isinstance(raw_parents, tuple):
-            raw_parents = tuple(raw_parents)
-            if any(type(item) is not str for item in raw_parents):
-                raise ContractViolationError(
-                    "parent_context_digests must contain native SHA-256 strings"
-                )
+        if type(raw_parents) is not tuple:
+            raise ContractViolationError(
+                "parent_context_digests must be a tuple (native)"
+            )
+        if any(type(item) is not str for item in raw_parents):
+            raise ContractViolationError(
+                "parent_context_digests must contain native SHA-256 strings"
+            )
         parents = contract_sha256_tuple(
             raw_parents,
             field="parent_context_digests",

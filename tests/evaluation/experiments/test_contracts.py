@@ -682,6 +682,7 @@ def test_resolved_legacy_observation_default_duration_round_trip(schema: str) ->
     payload = config.to_payload()
     assert "ppo_minimum_hold_bars" not in payload
     assert "ppo_settle_terminal_position" not in payload
+    assert "pretrade_risk_config" not in payload
     restored = _resolved_from_payload(payload, field="legacy")
     assert restored == config
     assert restored.pretrade_risk_config is None
@@ -690,3 +691,60 @@ def test_resolved_legacy_observation_default_duration_round_trip(schema: str) ->
     assert restored.ppo_settle_terminal_position is False
     assert restored.to_payload() == payload
     assert restored.digest == config.digest == content_digest(payload)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ("resolved_run_config_v2", "resolved_run_config_v3", "resolved_run_config_v4"),
+)
+@pytest.mark.parametrize(
+    "risk",
+    [
+        {},
+        False,
+        0,
+        "",
+        PreTradeRiskConfig(
+            max_gross=0.5,
+            max_abs_weight=0.1,
+            max_turnover=1.0,
+            drawdown_start=0.1,
+            drawdown_stop=0.2,
+        ),
+    ],
+)
+def test_resolved_legacy_observation_config_rejects_unencoded_risk(
+    schema: str, risk: object
+) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    with pytest.raises(ContractViolationError, match="cannot define pre-trade risk"):
+        replace(config, **{"pretrade_risk_config": risk})
+
+
+@pytest.mark.parametrize("risk", [None, {}])
+def test_resolved_reader_v4_refuses_unencoded_risk(risk: object) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version="resolved_run_config_v4",
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    payload = config.to_payload()
+    assert "pretrade_risk_config" not in payload
+    assert payload["ppo_minimum_hold_bars"] == 0
+    assert payload["ppo_settle_terminal_position"] is False
+    restored = _resolved_from_payload(payload, field="legacy")
+    assert restored == config
+    assert restored.pretrade_risk_config is None
+    assert restored.digest == config.digest == content_digest(payload)
+    payload["pretrade_risk_config"] = risk
+    with pytest.raises(
+        ArtifactIntegrityError,
+        match=r"keys differ from contract: .*extra=\[.*pretrade_risk_config",
+    ):
+        _resolved_from_payload(payload, field="legacy")

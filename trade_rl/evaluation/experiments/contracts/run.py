@@ -344,6 +344,7 @@ class ResolvedRunConfig:
                         raise ContractViolationError(
                             "PPO drawdown stop must not exceed 20%"
                         )
+            # v2-v4 do not encode a pre-trade risk field.
             elif self.pretrade_risk_config is not None:
                 raise ContractViolationError(
                     "legacy resolved-run config cannot define pre-trade risk"

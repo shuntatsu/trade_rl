@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -108,8 +110,9 @@ def test_native_v1_identity_round_trips() -> None:
 )
 def test_constructor_rejects_nonnative_digest(field: str) -> None:
     comparison = _comparison()
-    with pytest.raises(ContractViolationError, match=field):
+    with pytest.raises(ContractViolationError) as error:
         replace(comparison, **{field: _SchemaAlias(getattr(comparison, field))})
+    assert str(error.value) == f"{field} must be a lowercase SHA-256 digest"
 
 
 def test_constructor_rejects_false_embedded_digest_identity() -> None:
@@ -351,10 +354,16 @@ def test_rejects_nonnative_factor_effect_numbers(
             )
 
 
-@pytest.mark.parametrize("value", [7, 7.25, -0.0, True, None])
+@pytest.mark.parametrize(
+    "value", [False, True, 0, 0.0, -0.0, 7, 7.25, None, "", "日本語"]
+)
 def test_native_factor_effect_scalar_roundtrip(value: object) -> None:
     body = {"nested": {"sequence": [value]}}
-    digest = content_digest(body)
+    # Expected bytes are derived from the original input, not production output.
+    expected = json.dumps(
+        body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = sha256(expected).hexdigest()
     comparison = replace(
         _comparison(),
         factor_effect_digest=digest,
@@ -362,6 +371,65 @@ def test_native_factor_effect_scalar_roundtrip(value: object) -> None:
     )
     payload = json.loads(json.dumps(comparison.to_payload()))
     restored = _comparison_from_payload(payload)
+    for result in (comparison, restored):
+        effect = result.to_payload()["factor_effect"]
+        assert isinstance(effect, dict)
+        actual = dict(effect)
+        assert actual.pop("analysis_digest") == digest
+        assert (
+            json.dumps(
+                actual,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            == expected
+        )
+        actual_value = actual["nested"]["sequence"][0]
+        assert type(actual_value) is type(value)
+        if isinstance(value, float):
+            assert math.copysign(1.0, actual_value) == math.copysign(1.0, value)
+        assert result.factor_effect_digest == digest
     assert restored.digest == comparison.digest
     assert restored.to_payload() == payload
     assert json.dumps(restored.to_payload()) == json.dumps(comparison.to_payload())
+
+
+class _DictAlias(dict):
+    pass
+
+
+class _ListAlias(list):
+    pass
+
+
+def test_factor_effect_canonical_container_conversion_is_lossless() -> None:
+    original = {"nested": {"sequence": [False, 0, -0.0, "日本語"]}}
+    digest = sha256(
+        json.dumps(
+            original, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    assert digest == "8d8c46206caa65c346582c7754f2a12bc08c0ede235f59ad98d689f4a637a066"
+    sequence = _ListAlias(original["nested"]["sequence"])
+    nested = _DictAlias({"sequence": sequence})
+    supplied = _DictAlias({"nested": nested, "analysis_digest": digest})
+    comparison = replace(
+        _comparison(), factor_effect_digest=digest, factor_effect=supplied
+    )
+    payload = comparison.to_payload()
+    assert type(payload["factor_effect"]) is dict
+    assert type(payload["factor_effect"]["nested"]) is dict
+    assert type(payload["factor_effect"]["nested"]["sequence"]) is list
+    sequence[0] = True
+    nested["sequence"] = []
+    supplied.clear()
+    assert json.dumps(payload["factor_effect"], ensure_ascii=False) == json.dumps(
+        {**original, "analysis_digest": digest}, ensure_ascii=False
+    )
+    assert comparison.to_payload() == payload
+    assert (
+        _comparison_from_payload(json.loads(json.dumps(payload))).digest
+        == comparison.digest
+    )

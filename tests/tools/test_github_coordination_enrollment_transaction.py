@@ -631,15 +631,29 @@ def test_invalid_registry_path_never_touches_transport(path: object) -> None:
 @pytest.mark.parametrize(
     "ref_name",
     [
+        None,
+        7,
+        False,
+        _HostileNodeId(REGISTRY_REF),
+        "refs/heads/main",
+        "refs/heads/coordination/a..b",
         "refs/heads/coordination/.hidden",
         "refs/heads/coordination/registry.lock",
         "refs/heads/coordination/registry.",
         "refs/heads/coordination/a@{b",
         "refs/heads/coordination/a\\b",
         "refs/heads/coordination/a\x00b",
+        "refs/heads/coordination/a?b",
+        "refs/heads/coordination/a*b",
+        "refs/heads/coordination/a:b",
+        "refs/heads/coordination/a[b",
+        "refs/heads/coordination/a~b",
+        "refs/heads/coordination/a^b",
+        "refs/heads/coordination/a\ud800b",
+        "refs/heads/coordination/a\x7fb",
     ],
 )
-def test_invalid_snapshot_ref_never_touches_transport(ref_name: str) -> None:
+def test_invalid_snapshot_ref_never_touches_transport(ref_name: object) -> None:
     graphql, rest, objects = fixture()
     with pytest.raises(ValueError, match="safe coordination branch ref"):
         run(graphql, rest, objects, ref_name=ref_name)

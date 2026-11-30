@@ -324,12 +324,17 @@ def test_invalid_task_mode_or_time_is_not_enrollment() -> None:
     assert all(method == "GET" for method, _ in api.calls)
 
 
+class _ForeignRegistryText(str):
+    pass
+
+
 @pytest.mark.parametrize(
     "path",
     [
         None,
         7,
         False,
+        _ForeignRegistryText(PATH),
         "",
         "/registry.json",
         "coordination/../registry.json",
@@ -349,7 +354,29 @@ def test_invalid_registry_path_never_reads_source(path: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "ref", [None, 7, "refs/heads/main", "refs/heads/coordination/a..b"]
+    "ref",
+    [
+        None,
+        7,
+        False,
+        _ForeignRegistryText(REF),
+        "refs/heads/main",
+        "refs/heads/coordination/a..b",
+        "refs/heads/coordination/.hidden",
+        "refs/heads/coordination/registry.lock",
+        "refs/heads/coordination/registry.",
+        "refs/heads/coordination/a@{b",
+        "refs/heads/coordination/a\\b",
+        "refs/heads/coordination/a\x00b",
+        "refs/heads/coordination/a?b",
+        "refs/heads/coordination/a*b",
+        "refs/heads/coordination/a:b",
+        "refs/heads/coordination/a[b",
+        "refs/heads/coordination/a~b",
+        "refs/heads/coordination/a^b",
+        "refs/heads/coordination/a\ud800b",
+        "refs/heads/coordination/a\x7fb",
+    ],
 )
 def test_invalid_registry_ref_never_reads_source(ref: object) -> None:
     api = FakeGitHub()

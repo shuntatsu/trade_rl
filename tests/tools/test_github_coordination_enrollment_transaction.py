@@ -626,3 +626,22 @@ def test_invalid_registry_path_never_touches_transport(path: object) -> None:
         run(graphql, rest, objects, registry_path=path)
     assert not rest.calls and not graphql.calls and not objects.calls
     assert graphql.mutations == 0 and graphql.oid == BEFORE
+
+
+@pytest.mark.parametrize(
+    "ref_name",
+    [
+        "refs/heads/coordination/.hidden",
+        "refs/heads/coordination/registry.lock",
+        "refs/heads/coordination/registry.",
+        "refs/heads/coordination/a@{b",
+        "refs/heads/coordination/a\\b",
+        "refs/heads/coordination/a\x00b",
+    ],
+)
+def test_invalid_snapshot_ref_never_touches_transport(ref_name: str) -> None:
+    graphql, rest, objects = fixture()
+    with pytest.raises(ValueError, match="safe coordination branch ref"):
+        run(graphql, rest, objects, ref_name=ref_name)
+    assert not rest.calls and not graphql.calls and not objects.calls
+    assert graphql.mutations == 0 and graphql.oid == BEFORE

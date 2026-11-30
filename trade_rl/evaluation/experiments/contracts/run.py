@@ -174,7 +174,9 @@ class ResolvedRunConfig:
             self.execution_overlay,
             field="execution_overlay",
         )
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if type(schema_version) is not str or not schema_version:
+            raise ContractViolationError("schema_version must be non-empty")
         if schema_version in {_RESOLVED_RUN_CONFIG_V6, _RESOLVED_RUN_CONFIG_V7}:
             try:
                 supervised_forecast_horizon_hours = (

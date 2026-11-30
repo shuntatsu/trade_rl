@@ -90,3 +90,45 @@ def test_native_schema_roundtrip_and_digest(version: int) -> None:
     assert restored.to_payload() == payload
     assert restored.digest == config.digest == hashlib.sha256(canonical).hexdigest()
     assert type(restored.schema_version) is str
+
+
+class _DispatchMustNotInspect(str):
+    def __hash__(self) -> int:
+        raise AssertionError("schema dispatch inspected hash before type validation")
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError(
+            "schema dispatch inspected equality before type validation"
+        )
+
+    def __ne__(self, other: object) -> bool:
+        raise AssertionError(
+            "schema dispatch inspected inequality before type validation"
+        )
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+def test_constructor_rejects_before_schema_dispatch(version: int) -> None:
+    config = _config(version)
+    with pytest.raises(ContractViolationError, match="schema_version"):
+        replace(config, schema_version=_DispatchMustNotInspect(config.schema_version))
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+def test_reader_rejects_before_schema_dispatch(version: int) -> None:
+    config = _config(version)
+    payload = config.to_payload()
+    payload["schema_version"] = _DispatchMustNotInspect(config.schema_version)
+    with pytest.raises(ArtifactIntegrityError, match="schema_version"):
+        _resolved_from_payload(payload, field="config")
+
+
+@pytest.mark.parametrize("value", ["", "   ", " resolved_run_config_v7 ", None, 7])
+def test_native_invalid_schema_remains_rejected(value: object) -> None:
+    config = _config(7)
+    with pytest.raises(ContractViolationError):
+        replace(config, schema_version=value)  # type: ignore[arg-type]
+    payload = config.to_payload()
+    payload["schema_version"] = value
+    with pytest.raises(ArtifactIntegrityError):
+        _resolved_from_payload(payload, field="config")

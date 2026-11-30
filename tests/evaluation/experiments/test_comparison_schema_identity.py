@@ -91,3 +91,89 @@ def test_native_v1_identity_round_trips() -> None:
         restored.digest
         == "74d65bd556a32acb2a3bcab2ac51ebcf7f445a61d51ec750b85ae794bc6d986b"
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "study_digest",
+        "experiment_digest",
+        "baseline_evidence_digest",
+        "candidate_evidence_digest",
+        "verification_digest",
+        "baseline_analysis_digest",
+        "candidate_analysis_digest",
+        "factor_effect_digest",
+    ],
+)
+def test_constructor_rejects_nonnative_digest(field: str) -> None:
+    comparison = _comparison()
+    with pytest.raises(ContractViolationError, match=field):
+        replace(comparison, **{field: _SchemaAlias(getattr(comparison, field))})
+
+
+def test_constructor_rejects_false_embedded_digest_identity() -> None:
+    comparison = _comparison()
+    body = {"schema_version": "synthetic-test-only"}
+    assert comparison.factor_effect_digest != "0" * 64
+    with pytest.raises(ContractViolationError, match="digest reference mismatch"):
+        replace(
+            comparison,
+            factor_effect={**body, "analysis_digest": _SchemaAlias("0" * 64)},
+        )
+
+
+@pytest.mark.parametrize(
+    "embedded_digest",
+    [_SchemaAlias("0" * 64), "0" * 64, None],
+)
+def test_reader_rejects_false_embedded_digest_identity(
+    embedded_digest: object,
+) -> None:
+    payload = _comparison().to_payload()
+    payload["factor_effect"] = {
+        "schema_version": "synthetic-test-only",
+        "analysis_digest": embedded_digest,
+    }
+    with pytest.raises(
+        ArtifactIntegrityError, match="comparison.json violates"
+    ) as error:
+        _comparison_from_payload(payload)
+    assert isinstance(error.value.__cause__, ContractViolationError)
+    assert str(error.value.__cause__) == "factor_effect digest reference mismatch"
+
+
+def test_constructor_rejects_matching_but_nonnative_embedded_digest() -> None:
+    comparison = _comparison()
+    with pytest.raises(ContractViolationError, match="digest reference mismatch"):
+        replace(
+            comparison,
+            factor_effect={
+                "schema_version": "synthetic-test-only",
+                "analysis_digest": _SchemaAlias(comparison.factor_effect_digest),
+            },
+        )
+
+
+class _ReferenceKeyAlias(str):
+    def __hash__(self) -> int:
+        return hash("analysis_digest")
+
+    def __eq__(self, other: object) -> bool:
+        return other == "analysis_digest"
+
+
+def test_constructor_rejects_false_embedded_digest_key() -> None:
+    comparison = _comparison()
+    with pytest.raises(
+        ContractViolationError, match="factor_effect digest reference mismatch"
+    ):
+        replace(
+            comparison,
+            factor_effect={
+                "schema_version": "synthetic-test-only",
+                _ReferenceKeyAlias(
+                    "not_analysis_digest"
+                ): comparison.factor_effect_digest,
+            },
+        )

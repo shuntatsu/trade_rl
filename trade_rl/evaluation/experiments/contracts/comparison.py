@@ -39,6 +39,10 @@ class ExperimentComparison:
             (self.candidate_analysis_digest, "candidate_analysis_digest"),
             (self.factor_effect_digest, "factor_effect_digest"),
         ):
+            if type(value) is not str:
+                raise ContractViolationError(
+                    f"{field} must be a lowercase SHA-256 digest"
+                )
             contract_sha256(value, field=field)
         schema_version = self.schema_version
         if type(schema_version) is not str or schema_version != _COMPARISON_SCHEMA:
@@ -47,8 +51,13 @@ class ExperimentComparison:
         payload = to_json_value(frozen)
         if not isinstance(payload, dict):
             raise ContractViolationError("factor_effect must be a JSON object")
+        if any(type(key) is not str for key in payload):
+            raise ContractViolationError("factor_effect digest reference mismatch")
         analysis_digest = payload.get("analysis_digest")
-        if analysis_digest != self.factor_effect_digest:
+        if (
+            type(analysis_digest) is not str
+            or analysis_digest != self.factor_effect_digest
+        ):
             raise ContractViolationError("factor_effect digest reference mismatch")
         body = dict(payload)
         body.pop("analysis_digest", None)

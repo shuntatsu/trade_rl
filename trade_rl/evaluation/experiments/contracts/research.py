@@ -140,19 +140,20 @@ class ConsumedEvidence:
         }
         if set(value) != expected:
             raise ContractViolationError("consumed evidence keys differ from contract")
+        raw_kind = value["evidence_kind"]
+        if type(raw_kind) is not str:
+            raise ContractViolationError("evidence_kind must be a native string")
         try:
-            kind = EvidenceKind(
-                _payload_text(value["evidence_kind"], field="evidence_kind")
-            )
+            kind = EvidenceKind(raw_kind)
         except ValueError as error:
             raise ContractViolationError("evidence_kind is unsupported") from error
         raw_uses = value["uses"]
-        if not isinstance(raw_uses, list):
+        if type(raw_uses) is not list:
             raise ContractViolationError("uses must be an array")
+        if any(type(item) is not str for item in raw_uses):
+            raise ContractViolationError("uses must contain native strings")
         try:
-            uses = tuple(
-                EvidenceUse(_payload_text(item, field="uses")) for item in raw_uses
-            )
+            uses = tuple(EvidenceUse(item) for item in raw_uses)
         except ValueError as error:
             raise ContractViolationError(
                 "uses contains an unsupported value"

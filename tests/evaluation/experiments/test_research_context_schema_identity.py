@@ -403,3 +403,67 @@ def test_consumed_evidence_rejects_enum_identity_proxy(field: str) -> None:
             "2020-01-02T00:00:00.000000000",
             uses,
         )
+
+
+@pytest.mark.parametrize("field", ["evidence_kind", "uses"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_reader_rejects_enum_wire_alias(field: str, nested: bool) -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    class EnumAlias(str):
+        def __hash__(self) -> int:
+            return hash(
+                "EVIDENCE_SET" if field == "evidence_kind" else "MODEL_SELECTION"
+            )
+
+        def __eq__(self, other: object) -> bool:
+            return other == (
+                "EVIDENCE_SET" if field == "evidence_kind" else "MODEL_SELECTION"
+            )
+
+    evidence = {
+        "evidence_kind": "EVIDENCE_SET",
+        "evidence_digest": "a" * 64,
+        "development_start": "2020-01-01T00:00:00.000000000",
+        "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+        "uses": ["MODEL_SELECTION"],
+    }
+    assert ConsumedEvidence.from_payload(evidence).to_payload() == evidence
+    payload = dict(evidence)
+    payload[field] = (
+        EnumAlias("NOT_A_KIND")
+        if field == "evidence_kind"
+        else [EnumAlias("NOT_A_USE")]
+    )
+    with pytest.raises(ContractViolationError, match=field):
+        ConsumedEvidence.from_payload(json.loads(json.dumps(payload)))
+    with pytest.raises(ContractViolationError, match=field):
+        if nested:
+            StudyResearchContext.from_payload(
+                {
+                    "schema_version": _SCHEMA,
+                    "parent_context_digests": [],
+                    "consumed_evidence": [payload],
+                }
+            )
+        else:
+            ConsumedEvidence.from_payload(payload)
+
+
+def test_reader_rejects_uses_list_alias_before_iteration() -> None:
+    from trade_rl.evaluation.experiments.contracts.research import ConsumedEvidence
+
+    class UsesAlias(list):
+        def __iter__(self):
+            return iter(["MODEL_SELECTION"])
+
+    payload = {
+        "evidence_kind": "EVIDENCE_SET",
+        "evidence_digest": "a" * 64,
+        "development_start": "2020-01-01T00:00:00.000000000",
+        "development_stop_exclusive": "2020-01-02T00:00:00.000000000",
+        "uses": UsesAlias(["NOT_A_USE"]),
+    }
+    assert list.__getitem__(payload["uses"], 0) == "NOT_A_USE"
+    with pytest.raises(ContractViolationError, match="uses"):
+        ConsumedEvidence.from_payload(payload)

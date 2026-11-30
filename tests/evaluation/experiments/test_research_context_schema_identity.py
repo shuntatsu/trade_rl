@@ -359,3 +359,47 @@ def test_context_native_multi_use_order_and_digest() -> None:
     assert context.to_payload() == expected
     assert context.digest == hashlib.sha256(encoded.encode()).hexdigest()
     assert StudyResearchContext.from_payload(json.loads(encoded)) == context
+
+
+@pytest.mark.parametrize("field", ["evidence_kind", "uses"])
+def test_consumed_evidence_rejects_enum_identity_proxy(field: str) -> None:
+    from typing import cast
+
+    from trade_rl.evaluation.experiments.contracts.research import (
+        ConsumedEvidence,
+        EvidenceKind,
+        EvidenceUse,
+    )
+
+    class KindProxy:
+        @property
+        def __class__(self) -> type[EvidenceKind]:
+            return EvidenceKind
+
+        value = "NOT_A_KIND"
+
+    class UseProxy:
+        @property
+        def __class__(self) -> type[EvidenceUse]:
+            return EvidenceUse
+
+        value = "NOT_A_USE"
+
+    kind = (
+        cast(EvidenceKind, KindProxy())
+        if field == "evidence_kind"
+        else EvidenceKind.EVIDENCE_SET
+    )
+    uses = (
+        (cast(EvidenceUse, UseProxy()),)
+        if field == "uses"
+        else (EvidenceUse.MODEL_SELECTION,)
+    )
+    with pytest.raises(ContractViolationError, match=field + ".*unsupported"):
+        ConsumedEvidence(
+            kind,
+            "a" * 64,
+            "2020-01-01T00:00:00.000000000",
+            "2020-01-02T00:00:00.000000000",
+            uses,
+        )

@@ -75,7 +75,7 @@ class ConsumedEvidence:
     uses: tuple[EvidenceUse, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.evidence_kind, EvidenceKind):
+        if type(self.evidence_kind) is not EvidenceKind:
             raise ContractViolationError("evidence_kind is unsupported")
         if type(self.evidence_digest) is not str:
             raise ContractViolationError(
@@ -99,6 +99,8 @@ class ConsumedEvidence:
             )
         if type(self.uses) is not tuple:
             raise ContractViolationError("uses must be a native tuple")
+        if any(type(item) is not EvidenceUse for item in self.uses):
+            raise ContractViolationError("uses contains an unsupported value")
         uses = cast(
             tuple[EvidenceUse, ...],
             contract_unique_enum_tuple(

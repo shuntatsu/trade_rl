@@ -12,7 +12,6 @@ from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.contracts._common import (
     contract_sha256,
     contract_sha256_tuple,
-    contract_text,
     contract_unique_enum_tuple,
 )
 from trade_rl.evaluation.experiments.errors import ContractViolationError
@@ -198,8 +197,11 @@ class StudyResearchContext:
             raise ContractViolationError(
                 "consumed_evidence must contain unique evidence digests"
             )
-        schema_version = contract_text(self.schema_version, field="schema_version")
-        if schema_version != "study_research_context_v1":
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "study_research_context_v1"
+        ):
             raise ContractViolationError("unsupported research context schema_version")
 
         object.__setattr__(self, "parent_context_digests", parents)

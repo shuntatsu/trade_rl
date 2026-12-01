@@ -11,6 +11,8 @@ from typing import ClassVar
 import numpy as np
 
 from trade_rl._validation import require_aware_datetime, require_non_empty
+from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
+from trade_rl.data.timestamps import utc_timestamp_ns
 
 
 class MarketCalendarKind(str, Enum):
@@ -220,6 +222,8 @@ class InstrumentContract:
             raise ValueError(
                 "execution rule timestamps must be one-dimensional datetime64"
             )
+        # Validate before even static rules are broadcast on a caller clock.
+        timestamp_ns = _datetime64_values_to_ns_exact(values).view(np.int64)
         if not self.execution_rules:
             shape = values.shape
             return (
@@ -227,17 +231,16 @@ class InstrumentContract:
                 np.full(shape, self.lot_size, dtype=np.float64),
                 np.full(shape, self.minimum_notional, dtype=np.float64),
             )
-        timestamp_ns = values.astype("datetime64[ns]").astype(np.int64)
         effective_ns = np.asarray(
-            [
-                np.datetime64(
-                    item.effective_at.astimezone(timezone.utc).replace(tzinfo=None),
-                    "ns",
-                ).astype(np.int64)
-                for item in self.execution_rules
-            ],
+            [utc_timestamp_ns(item.effective_at) for item in self.execution_rules],
             dtype=np.int64,
         )
+        # Aware datetimes sharing one tzinfo can sort by wall time rather
+        # than UTC across a DST fold. Do not reinterpret the stored history.
+        if np.any(effective_ns[1:] <= effective_ns[:-1]):
+            raise ValueError(
+                "execution rule effective_at UTC order must be strictly increasing"
+            )
         indices = np.searchsorted(effective_ns, timestamp_ns, side="right") - 1
         if np.any(indices < 0):
             raise ValueError("execution rule history does not cover all timestamps")

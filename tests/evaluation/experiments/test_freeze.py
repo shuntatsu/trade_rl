@@ -172,3 +172,60 @@ def test_winner_rejects_control_and_rejected_candidate_resurrection(
             frozen_by="researcher",
             frozen_at=_FREEZE_AT,
         )
+
+
+class _ForgedCandidateName(str):
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+
+class _CandidateNameTrap(str):
+    def __eq__(self, other):
+        raise AssertionError("strategy compared before native type validation")
+
+    def __ne__(self, other):
+        raise AssertionError("strategy compared before native type validation")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(_ForgedCandidateName("cash"), id="forged-control"),
+        pytest.param(_CandidateNameTrap("ppo"), id="comparison-trap"),
+    ],
+)
+def test_freeze_rejects_forged_candidate_name_before_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    root, _, _, candidate, _ = _decided_first_experiment(
+        tmp_path,
+        monkeypatch,
+        decision=ExperimentDecisionKind.ACCEPT_CANDIDATE,
+    )
+    args = dict(
+        outcome=StudyOutcome.WINNER,
+        selected_evidence_digest=candidate.fingerprint,
+        rationale="synthetic",
+        frozen_by="tester",
+        frozen_at=_FREEZE_AT,
+    )
+    with pytest.raises(
+        ContractViolationError,
+        match="WINNER selected_strategy must be a candidate strategy",
+    ):
+        freeze_study(root, selected_strategy=name, **args)
+    assert not (root / "freeze.json").exists()
+    assert inspect_study(root).freeze is None
+    frozen = freeze_study(root, selected_strategy="ppo", **args)
+    assert frozen.selected_strategy == "ppo"
+    assert inspect_study(root).freeze == frozen
+    with pytest.raises(
+        ContractViolationError,
+        match="^WINNER selected_strategy must be a candidate strategy$",
+    ):
+        replace(frozen, selected_strategy=name)

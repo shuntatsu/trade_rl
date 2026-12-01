@@ -54,7 +54,12 @@ class ExperimentDecision:
         rationale = contract_text(self.rationale, field="rationale")
         decided_by = contract_text(self.decided_by, field="decided_by")
         decided_at = contract_aware_datetime(self.decided_at, field="decided_at")
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "controlled_experiment_decision_v1"
+        ):
+            raise ContractViolationError("unsupported ExperimentDecision schema")
 
         object.__setattr__(self, "study_digest", study_digest)
         object.__setattr__(self, "experiment_digest", experiment_digest)

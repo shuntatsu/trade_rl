@@ -80,6 +80,16 @@ def portable_sum(values: np.ndarray | Sequence[float]) -> float:
     return math.fsum(_float_values(array))
 
 
+def _sum_owned_float_history(values: list[float]) -> float:
+    """Sum a private history already materialized as native Python floats."""
+
+    if len(values) > _SCALAR_VALIDATION_LIMIT:
+        return portable_sum(values)
+    if not all(map(math.isfinite, values)):
+        raise ValueError("portable sum input must contain only finite values")
+    return math.fsum(values)
+
+
 def portable_mean(values: np.ndarray | Sequence[float]) -> float:
     """Return the population mean of one finite non-empty sequence."""
 

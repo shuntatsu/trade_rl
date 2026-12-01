@@ -12,6 +12,7 @@ from trade_rl.data.features.numerics import (
     _correlation_from_variances,
     _covariance_with_reference_mean,
     _mean_and_variance,
+    _sum_owned_float_history,
     portable_covariance,
     portable_mean,
     portable_std,
@@ -302,6 +303,12 @@ def calculate_cross_asset_feature_events(
     # Cross-sectional momentum rank. Histories are advanced only on each asset's
     # newly available native event, then ranked at rows with at least one event.
     histories: list[list[float]] = [[] for _ in range(n_symbols)]
+    native_history = (
+        type(spec) is FeatureSpec
+        and type(spec.lookback) is int
+        and type(spec.min_periods) is int
+    )
+    sum_history = _sum_owned_float_history if native_history else portable_sum
     for index in range(n_bars):
         current = event_mask[index]
         for symbol_index in np.flatnonzero(current):
@@ -317,7 +324,7 @@ def calculate_cross_asset_feature_events(
         if indices.size == 0:
             continue
         momentum = np.asarray(
-            [portable_sum(histories[int(symbol_index)]) for symbol_index in indices],
+            [sum_history(histories[int(symbol_index)]) for symbol_index in indices],
             dtype=np.float64,
         )
         values[index, indices] = _normalized_ranks(momentum)

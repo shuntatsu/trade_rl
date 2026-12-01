@@ -221,6 +221,15 @@ class OrderAdmissionError(ValueError):
     """Raised when admission inputs are structurally invalid."""
 
 
+def _require_order_symbol(symbol_index: int, n_symbols: int) -> None:
+    if (
+        isinstance(symbol_index, bool)
+        or not isinstance(symbol_index, int)
+        or not 0 <= symbol_index < n_symbols
+    ):
+        raise OrderAdmissionError("order symbol is outside the book")
+
+
 @dataclass(frozen=True, slots=True)
 class AdmissionDecision:
     accepted: bool
@@ -303,8 +312,7 @@ class OrderAdmissionPolicy:
             raise OrderAdmissionError(
                 "reference_prices must match book symbols and be finite"
             )
-        if intent.symbol_index >= quantities.size:
-            raise OrderAdmissionError("order symbol is outside the book")
+        _require_order_symbol(intent.symbol_index, quantities.size)
         if (
             isinstance(processing_index, bool)
             or not isinstance(processing_index, int)

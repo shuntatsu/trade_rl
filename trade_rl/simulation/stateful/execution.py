@@ -15,8 +15,10 @@ from trade_rl.simulation.accounting import BookState, _require_market_book_contr
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
 from trade_rl.simulation.diagnostics.funding import FundingBoundaryEvidence
 from trade_rl.simulation.liquidity import SymbolCapacityEvidence
+from trade_rl.simulation.orders.admission import _require_order_symbol
 from trade_rl.simulation.orders.model import (
     OrderBookState,
+    OrderDomainError,
     OrderEvent,
     OrderIntent,
     OrderStatus,
@@ -302,6 +304,27 @@ def _execute_stateful_orders_impl(
         raise ValueError(
             "retain_debt execution cannot restart from an already terminated book"
         )
+
+    # All supplied orders belong to the decision-time snapshot. Validate
+    # before submission events, market array indexing or accounting.
+    for intent in (*intents, *(order.intent for order in order_book.active_orders)):
+        _require_order_symbol(intent.symbol_index, dataset.n_symbols)
+        if (
+            isinstance(intent.submit_index, bool)
+            or not isinstance(intent.submit_index, int)
+            or not 0 <= intent.submit_index <= start_index
+        ):
+            raise OrderDomainError("order submission must be known at start_index")
+    for order in order_book.active_orders:
+        for index in (order.last_processed_index, order.trigger_index):
+            if index is not None and (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not order.intent.submit_index <= index <= start_index
+            ):
+                raise OrderDomainError(
+                    "pending order state must be known at start_index"
+                )
 
     executor._validate_native_fixed_configuration()
     native_fixed = dataset.native_clock is not None

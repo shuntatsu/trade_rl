@@ -621,6 +621,13 @@ class PendingOrder:
     ) -> PendingOrder:
         self._ensure_active()
         self._validate_processing_index(processing_index)
+        if processing_index < self.intent.eligible_index:
+            raise OrderDomainError("fill precedes eligible_index")
+        if (
+            self.intent.expiry_index is not None
+            and processing_index > self.intent.expiry_index
+        ):
+            raise OrderDomainError("fill exceeds expiry_index")
         if not _is_finite(quantity) or abs(quantity) <= _QUANTITY_TOLERANCE:
             raise OrderDomainError("fill quantity must be finite and non-zero")
         if math.copysign(1.0, quantity) != math.copysign(1.0, self.remaining_quantity):

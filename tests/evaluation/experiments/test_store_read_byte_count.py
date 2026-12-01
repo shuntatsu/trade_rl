@@ -7,7 +7,7 @@ from typing import BinaryIO
 
 import pytest
 
-from trade_rl.evaluation.experiments import store as store_module
+from trade_rl.artifacts import verified_file
 from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
 from trade_rl.evaluation.experiments.store import StudyStore
 
@@ -24,7 +24,7 @@ def test_study_json_read_checks_descriptor_byte_count(
     if fault == "malformed_short":
         original = original.rstrip()
     target.write_bytes(original)
-    real_open = store_module.open_regular_binary
+    real_open = verified_file.open_regular_binary
     observed: list[int] = []
 
     class FaultRead:
@@ -49,7 +49,7 @@ def test_study_json_read_checks_descriptor_byte_count(
         with real_open(path, field=field) as handle:
             yield FaultRead(handle)
 
-    monkeypatch.setattr(store_module, "open_regular_binary", faulty_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", faulty_open)
     if fault == "complete":
         assert store.read_json("plan.json") == {"value": 1}
     else:
@@ -69,7 +69,7 @@ def test_study_json_concurrent_growth_bounds_descriptor_read(
     target = store.publish_json_once("plan.json", {"value": 1})
     original = target.read_bytes()
     appended = b" " * 131072
-    real_open = store_module.open_regular_binary
+    real_open = verified_file.open_regular_binary
     observed: list[tuple[int, int]] = []
 
     class GrowingRead:
@@ -92,7 +92,7 @@ def test_study_json_concurrent_growth_bounds_descriptor_read(
         with real_open(path, field=field) as handle:
             yield GrowingRead(handle)
 
-    monkeypatch.setattr(store_module, "open_regular_binary", growing_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", growing_open)
     with pytest.raises(ArtifactIntegrityError, match="changed during read"):
         store.read_json("plan.json")
     assert observed == [(len(original) + 1, len(original) + 1)]

@@ -54,7 +54,7 @@ def contract_positive_int(
 
 
 def contract_finite(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) is not int and type(value) is not float:
         raise ContractViolationError(f"{field} must be finite")
     try:
         resolved = float(value)

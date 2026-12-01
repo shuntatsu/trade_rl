@@ -577,6 +577,7 @@ def test_reconciliation_cancellation_rejects_unknown_state(
             previous,
             status=OrderStatus.CANCELLED,
             last_processed_index=0,
+            trigger_index=None,
             terminal_reason="superseded",
             evidence_version=previous.evidence_version + 1,
         )
@@ -670,7 +671,16 @@ def test_reconciliation_cancellation_uses_decision_not_execution_end(
     previous = PendingOrder.from_intent(_intent(executor, 1.0))
     if source == "previous":
         previous = replace(previous, **{field: 2})
-        updated = previous.cancel(processing_index=2, reason="superseded")
+        # Deliberately valid updated clock: the entry guard must inspect the
+        # prior snapshot, not rely on the invalid value surviving cancellation.
+        updated = replace(
+            previous,
+            status=OrderStatus.CANCELLED,
+            last_processed_index=0,
+            trigger_index=None,
+            terminal_reason="superseded",
+            evidence_version=previous.evidence_version + 1,
+        )
     elif field == "last_processed_index":
         updated = previous.cancel(processing_index=2, reason="superseded")
     else:

@@ -24,6 +24,9 @@ class _FalseComparison(int):
     def __gt__(self, other: object) -> bool:
         return False
 
+    def __ge__(self, other: object) -> bool:
+        return False
+
 
 class _ComparisonTrap(int):
     def __lt__(self, other: object) -> bool:
@@ -33,6 +36,9 @@ class _ComparisonTrap(int):
         raise AssertionError("comparison before type validation")
 
     def __gt__(self, other: object) -> bool:
+        raise AssertionError("comparison before type validation")
+
+    def __ge__(self, other: object) -> bool:
         raise AssertionError("comparison before type validation")
 
 

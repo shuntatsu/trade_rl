@@ -391,3 +391,60 @@ def test_legacy_alignment_rejects_corrupted_raw_timestamp_storage(bad):
             np.ones(len(clock), dtype=bool),
             timeframe="1h",
         )
+
+
+@pytest.mark.parametrize(
+    ("instant", "message"),
+    [
+        (np.datetime64("2500-01-01", "D"), "finite nanosecond range"),
+        (np.datetime64(1, "ps"), "sub-nanosecond"),
+        (np.datetime64("NaT", "ns"), "NaT"),
+    ],
+)
+@pytest.mark.parametrize("scalar", [True, False])
+def test_economic_availability_rejects_invalid_scalar_or_zero_dimensional(
+    instant, message, scalar
+):
+    with pytest.raises(ValueError, match=message):
+        _economics(
+            _timestamps(),
+            InstrumentContract("SYNTH"),
+            available_at=instant if scalar else np.asarray(instant),
+        )
+
+
+@pytest.mark.parametrize("unit", ["ns", "m"])
+def test_byteswapped_clock_preserves_rules_and_economic_publication(unit):
+    clock = _timestamps().astype(f"datetime64[{unit}]")
+    nonnative = clock.astype(clock.dtype.newbyteorder("S"))
+    assert not nonnative.dtype.isnative
+    contract = InstrumentContract(
+        "SYNTH",
+        execution_rules=(
+            InstrumentExecutionRule(datetime(2024, 1, 1, tzinfo=UTC), 1, 0.1, 10),
+            InstrumentExecutionRule(datetime(2024, 1, 1, 2, tzinfo=UTC), 2, 0.2, 20),
+        ),
+    )
+    for actual, expected in zip(
+        contract.execution_rule_arrays(nonnative),
+        ([1, 2, 2], [0.1, 0.2, 0.2], [10, 20, 20]),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(actual, expected)
+    publication = np.array(
+        ["2024-01-01T02:00", "2024-01-01T02:00", "2024-01-01T04:00"],
+        dtype=f"datetime64[{unit}]",
+    )
+    publication = publication.astype(publication.dtype.newbyteorder("S"))
+    for available_at, expected in (
+        (publication[:, None], [False, True, False]),
+        (publication[0:1].reshape(()), [False, True, True]),
+    ):
+        result = _economics(nonnative, contract, available_at=available_at)
+        np.testing.assert_array_equal(result.tick_size[:, 0], [1, 2, 2])
+        np.testing.assert_array_equal(result.information_available[:, 0], expected)
+        assert result.available_at.dtype == np.dtype("datetime64[ns]")
+        np.testing.assert_array_equal(
+            result.available_at,
+            np.broadcast_to(available_at, (3, 1)),
+        )

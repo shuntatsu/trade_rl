@@ -127,3 +127,60 @@ def test_snapshot_preinspection_io_failure_has_file_boundary(
         verified_file.read_regular_file_snapshot(target, field="snapshot")
     assert caught.value.__cause__ is fault
     assert observed == [target]
+
+
+@pytest.mark.parametrize(
+    "relative, check, label",
+    [
+        ("manifest.json", "is_symlink", "EvidenceSet manifest"),
+        (".", "is_symlink", "EvidenceSet root"),
+        (".", "is_dir", "EvidenceSet root"),
+        (".", "iterdir", "EvidenceSet root"),
+        ("runs", "is_symlink", "EvidenceSet runs"),
+        ("runs", "is_dir", "EvidenceSet runs"),
+        ("runs", "iterdir", "EvidenceSet runs"),
+        ("runs/seed-2", "is_symlink", "EvidenceSet seed-2 Run"),
+    ],
+)
+def test_evidence_public_loader_maps_outer_path_io_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative, check, label
+) -> None:
+    store, plan, _ = _published_evidence(tmp_path, monkeypatch)
+    root = store.root / "evidence" / "baseline"
+    target = root / relative
+    original = getattr(Path, check)
+    fault = PermissionError(errno.EACCES, "synthetic path inspection failure")
+    observed = []
+    manifest = (root / "manifest.json").read_bytes()
+
+    def fail_check(path):
+        if path == target:
+            observed.append(path)
+            raise fault
+        return original(path)
+
+    monkeypatch.setattr(Path, check, fail_check)
+    with pytest.raises(ArtifactIntegrityError, match=label) as caught:
+        load_evidence_set(root, expected_plan=plan)
+    assert caught.value.__cause__ is fault
+    assert observed == [target]
+    assert (root / "manifest.json").read_bytes() == manifest
+
+
+def test_evidence_public_loader_retains_manifest_symlink_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, plan, published = _published_evidence(tmp_path, monkeypatch)
+    root = store.root / "evidence" / "baseline"
+    assert load_evidence_set(root, expected_plan=plan).evidence == published
+    manifest = root / "manifest.json"
+    outside = tmp_path / "outside.json"
+    original = manifest.read_bytes()
+    manifest.rename(outside)
+    try:
+        manifest.symlink_to(outside)
+    except OSError:
+        pytest.skip("requires filesystem symlink creation")
+    with pytest.raises(ArtifactIntegrityError, match="manifest must not be a symlink"):
+        load_evidence_set(root, expected_plan=plan)
+    assert outside.read_bytes() == original

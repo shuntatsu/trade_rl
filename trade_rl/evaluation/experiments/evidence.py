@@ -778,7 +778,13 @@ def execute_evidence_set(
 
 def _read_manifest(root: Path) -> dict[str, object]:
     manifest_path = root / "manifest.json"
-    if manifest_path.is_symlink():
+    try:
+        is_symlink = manifest_path.is_symlink()
+    except OSError as error:
+        raise ArtifactIntegrityError(
+            "EvidenceSet manifest could not be inspected"
+        ) from error
+    if is_symlink:
         raise ArtifactIntegrityError("EvidenceSet manifest must not be a symlink")
     try:
         payload = read_regular_file_snapshot(
@@ -872,6 +878,16 @@ def _parse_evidence(
     return evidence, cast(dict[str, object], semantic_config)
 
 
+def _evidence_directory_names(path: Path, *, label: str) -> set[str]:
+    """Preserve the integrity error boundary around filesystem inspection."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            raise ArtifactIntegrityError(f"{label} must be a regular directory")
+        return {entry.name for entry in path.iterdir()}
+    except OSError as error:
+        raise ArtifactIntegrityError(f"{label} could not be inspected") from error
+
+
 def load_evidence_set(
     root: str | Path,
     *,
@@ -880,9 +896,7 @@ def load_evidence_set(
     """Load and re-verify one complete Study-owned EvidenceSet."""
 
     evidence_root = Path(root)
-    if evidence_root.is_symlink() or not evidence_root.is_dir():
-        raise ArtifactIntegrityError("EvidenceSet root must be a regular directory")
-    names = {entry.name for entry in evidence_root.iterdir()}
+    names = _evidence_directory_names(evidence_root, label="EvidenceSet root")
     if names != {"manifest.json", "runs"}:
         raise ArtifactIntegrityError(
             "EvidenceSet root must contain exactly manifest.json and runs"
@@ -895,10 +909,8 @@ def load_evidence_set(
             "EvidenceSet seed roster differs from frozen Study plan"
         )
     runs_root = evidence_root / "runs"
-    if runs_root.is_symlink() or not runs_root.is_dir():
-        raise ArtifactIntegrityError("EvidenceSet runs must be a regular directory")
     expected_dirs = {f"seed-{seed}" for seed in evidence.ppo_seeds}
-    actual_dirs = {entry.name for entry in runs_root.iterdir()}
+    actual_dirs = _evidence_directory_names(runs_root, label="EvidenceSet runs")
     if actual_dirs != expected_dirs:
         raise ArtifactIntegrityError("EvidenceSet seed Run roster mismatch")
 
@@ -909,6 +921,10 @@ def load_evidence_set(
         run_root = runs_root / f"seed-{seed}"
         try:
             loaded = load_candidate_run_artifact(run_root)
+        except OSError as error:
+            raise ArtifactIntegrityError(
+                f"EvidenceSet seed-{seed} Run could not be read"
+            ) from error
         except ValueError as error:
             raise ArtifactIntegrityError(str(error)) from error
         if loaded.artifact_digest != expected_digests[seed]:

@@ -82,6 +82,23 @@ def _normalized_ranks(values: np.ndarray) -> np.ndarray:
     order = np.argsort(values, kind="stable")
     ranks = np.empty(count, dtype=np.float64)
     ranks[order] = np.arange(count, dtype=np.float64)
+    # A stable sort already places equal finite binary64 values next to one
+    # another and retains input order within a tie. Only visit actual ties.
+    if (
+        type(values) is np.ndarray
+        and values.ndim == 1
+        and values.dtype == np.dtype(np.float64)
+        and np.isfinite(values).all()
+    ):
+        sorted_values = values[order]
+        same = sorted_values[1:] == sorted_values[:-1]
+        if np.any(same):
+            edges = np.flatnonzero(np.diff(np.concatenate(([False], same, [False]))))
+            for start, stop in zip(edges[::2], edges[1::2], strict=True):
+                members = order[start : stop + 1]
+                ranks[members] = float(portable_mean(ranks[members]))
+        return 2.0 * ranks / float(count - 1) - 1.0
+
     # Average ranks for exact ties to avoid encoding symbol order.
     unique, inverse = np.unique(values, return_inverse=True)
     for group in range(unique.size):

@@ -293,7 +293,7 @@ def test_bootstrap_descriptor_byte_count_precedes_json_decode(
     source.write_bytes(original)
     expected = reader(source)
     initial = source.stat()
-    real_open = _json_reader.open_regular_binary
+    real_open = verified_file.open_regular_binary
     observed: list[tuple[int, int]] = []
 
     class FaultRead:
@@ -318,7 +318,7 @@ def test_bootstrap_descriptor_byte_count_precedes_json_decode(
         with real_open(path, field=field) as handle:
             yield FaultRead(handle)
 
-    monkeypatch.setattr(_json_reader, "open_regular_binary", faulty_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", faulty_open)
     if fault == "complete":
         assert reader(source) == expected
     else:
@@ -366,7 +366,7 @@ def test_bootstrap_read_rejects_late_growth_or_early_truncation(
     source = tmp_path / "published.json"
     original = json.dumps(_valid_payload()).encode("utf-8") + b"  "
     source.write_bytes(original)
-    real_open = _json_reader.open_regular_binary
+    real_open = verified_file.open_regular_binary
     observed: list[int] = []
 
     class MutatingRead:
@@ -395,7 +395,7 @@ def test_bootstrap_read_rejects_late_growth_or_early_truncation(
     def reject_decode(_text: str) -> object:
         pytest.fail("JSON decoder reached after observed source mutation")
 
-    monkeypatch.setattr(_json_reader, "open_regular_binary", mutating_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", mutating_open)
     monkeypatch.setattr(_json_reader, "strict_json_loads", reject_decode)
     with pytest.raises(ValueError, match=f"^{label} changed during read$"):
         reader(source)

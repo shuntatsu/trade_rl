@@ -253,7 +253,9 @@ def _study_final_timestamp(value: datetime | None) -> str | None:
     if value is None:
         return None
     normalized = value.astimezone(UTC).replace(tzinfo=None)
-    return np.datetime_as_string(np.datetime64(normalized, "ns"), unit="ns")
+    # NumPy formats a scalar as np.str_; the public StudyPlan accepts only
+    # native str. Normalize our own trusted formatter result, not caller input.
+    return str(np.datetime_as_string(np.datetime64(normalized, "ns"), unit="ns"))
 
 
 def _validate_study_against_config(

@@ -199,6 +199,8 @@ class ResolvedRunConfig:
         if type(self.ppo_global_feature_names) is not tuple:
             raise ContractViolationError("ppo_global_feature_names must be a tuple")
         ppo_training_layout = self.ppo_training_layout
+        if type(ppo_training_layout) is not str:
+            raise ContractViolationError("ppo_training_layout must be a string")
         ppo_rollout_steps_per_env = self.ppo_rollout_steps_per_env
         ppo_minimum_hold_bars = 0
         ppo_settle_terminal_position = False

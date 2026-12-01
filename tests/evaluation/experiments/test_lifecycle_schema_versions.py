@@ -421,3 +421,47 @@ def test_verification_native_invalid_record_roundtrip():
     assert type(restored.changed_paths) is tuple
     assert type(restored.violations) is tuple
     assert type(restored.violations[0]) is str
+
+
+class _LifecycleSchemaTrap(str):
+    def __bool__(self) -> bool:
+        raise AssertionError("schema truthiness before native type validation")
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("schema comparison before native type validation")
+
+    def __ne__(self, other: object) -> bool:
+        raise AssertionError("schema comparison before native type validation")
+
+    def __hash__(self) -> int:
+        raise AssertionError("schema hashing before native type validation")
+
+    def __str__(self) -> str:
+        raise AssertionError("schema coercion before native type validation")
+
+
+@pytest.mark.parametrize(
+    "record,reader,error",
+    _records(),
+    ids=("definition", "verification", "decision", "failure", "freeze"),
+)
+@pytest.mark.parametrize(
+    "schema_type", [type("SchemaAlias", (str,), {}), _LifecycleSchemaTrap]
+)
+def test_lifecycle_reader_rejects_foreign_schema_before_operations(
+    record, reader, error, schema_type
+):
+    schema = schema_type(record.schema_version)
+    with pytest.raises(error, match="schema"):
+        replace(record, schema_version=schema)
+    payload = json.loads(canonical_json_bytes(record.to_payload()))
+    payload["schema_version"] = schema
+    with pytest.raises(ArtifactIntegrityError) as raised:
+        reader(payload)
+    primitive = (
+        raised.value
+        if isinstance(record, ExperimentFailure)
+        else raised.value.__cause__
+    )
+    assert type(primitive) is ArtifactIntegrityError
+    assert str(primitive) == "schema_version must be a non-empty string"

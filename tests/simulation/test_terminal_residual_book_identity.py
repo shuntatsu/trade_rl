@@ -20,7 +20,11 @@ from trade_rl.simulation.orders.model import (
 from trade_rl.simulation.terminal_residual import terminal_residual_exit_cost
 
 
-def _executor(*, symbol_prices: tuple[float, float] = (100.0, 100.0)) -> MarketExecutor:
+def _executor(
+    *,
+    symbol_prices: tuple[float, float] = (100.0, 100.0),
+    multipliers: tuple[float, float] = (2.0, 3.0),
+) -> MarketExecutor:
     shape = (4, 2)
     prices = np.tile(symbol_prices, (shape[0], 1))
     dataset = MarketDataset(
@@ -41,7 +45,7 @@ def _executor(*, symbol_prices: tuple[float, float] = (100.0, 100.0)) -> MarketE
         feature_names=("ret",),
         global_feature_names=("regime",),
         periods_per_year=8760,
-        contract_multipliers=np.array([2.0, 3.0]),
+        contract_multipliers=np.array(multipliers),
     ).with_content_identity({"fixture": "terminal-residual-book-identity"})
     return MarketExecutor(dataset, replace(ExecutionCostConfig.zero(), fee_rate=0.01))
 
@@ -193,10 +197,14 @@ def _assert_book_unchanged(book: BookState, before: BookState) -> None:
 
 
 def _assert_market_book_rejected(
-    book: BookState, boundary: str, diagnostic: str
+    book: BookState,
+    boundary: str,
+    diagnostic: str,
+    *,
+    market_multipliers: tuple[float, float] = (2.0, 3.0),
 ) -> None:
     before = deepcopy(book)
-    executor = _executor()
+    executor = _executor(multipliers=market_multipliers)
     orders = OrderBookState.empty()
     with pytest.raises(ValueError, match=diagnostic):
         if boundary == "orders":
@@ -303,9 +311,24 @@ def test_asymmetric_liquidation_checks_per_symbol_cost_and_cash() -> None:
 
 
 @pytest.mark.parametrize("boundary", ["orders", "target", "liquidation", "residual"])
-def test_missing_multiplier_after_book_construction_fails_closed(boundary: str) -> None:
-    book = _book((1.0, -1.0), (2.0, 3.0))
+@pytest.mark.parametrize("multipliers", [(1.0, 1.0), (2.0, 3.0)])
+def test_missing_multiplier_after_book_construction_fails_closed(
+    boundary: str, multipliers: tuple[float, float]
+) -> None:
+    book = _book((1.0, -1.0), multipliers)
     # None at initialization means unit multipliers; after initialization, it
     # represents poisoned public state and must not silently default again.
     book.contract_multipliers = None
-    _assert_market_book_rejected(book, boundary, "contract multipliers")
+    _assert_market_book_rejected(
+        book, boundary, "contract multipliers", market_multipliers=multipliers
+    )
+
+
+def test_explicit_unit_multiplier_is_valid():
+    executor = _executor(multipliers=(1.0, 1.0))
+    book = _book((1.0, -1.0), (1.0, 1.0))
+    before = deepcopy(book)
+    report = terminal_residual_exit_cost(executor, book, row_index=3)
+    assert [symbol.notional for symbol in report.symbols] == [100.0, 100.0]
+    assert report.total_exit_cost == pytest.approx(2.0)
+    _assert_book_unchanged(book, before)

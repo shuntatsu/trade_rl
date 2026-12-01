@@ -304,7 +304,7 @@ class ResolvedRunConfig:
                     self.ppo_minimum_hold_bars,
                     field="ppo_minimum_hold_bars",
                 )
-                if not isinstance(self.ppo_settle_terminal_position, bool):
+                if type(self.ppo_settle_terminal_position) is not bool:
                     raise ContractViolationError(
                         "ppo_settle_terminal_position must be boolean"
                     )

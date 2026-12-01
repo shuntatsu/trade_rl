@@ -268,7 +268,7 @@ def _resolved_from_payload(payload: object, *, field: str) -> ResolvedRunConfig:
             raise ArtifactIntegrityError("unsupported resolved-run config schema")
     _expect_keys(raw, expected, label=field)
     terminal_settlement: object = raw.get("ppo_settle_terminal_position", False)
-    if not isinstance(terminal_settlement, bool):
+    if type(terminal_settlement) is not bool:
         raise ArtifactIntegrityError(
             f"{field}.ppo_settle_terminal_position must be boolean"
         )

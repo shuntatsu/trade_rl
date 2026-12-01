@@ -68,7 +68,12 @@ class ExperimentDefinition:
                 "canonical Study Experiment requires the 24-hour "
                 "supervised forecast horizon"
             )
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "controlled_experiment_definition_v1"
+        ):
+            raise ContractViolationError("unsupported ExperimentDefinition schema")
 
         object.__setattr__(self, "study_digest", study_digest)
         object.__setattr__(self, "sequence", sequence)
@@ -125,7 +130,12 @@ class ExperimentFailure:
             self.recorded_at,
             field="recorded_at",
         )
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "controlled_experiment_failure_v1"
+        ):
+            raise ContractViolationError("unsupported ExperimentFailure schema")
 
         object.__setattr__(self, "study_digest", study_digest)
         object.__setattr__(self, "experiment_digest", experiment_digest)

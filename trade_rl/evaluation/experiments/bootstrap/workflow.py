@@ -114,7 +114,7 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
 
 
 def _require_digest(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise ValueError(f"{field} must be a SHA-256 digest")
     return require_sha256(value, field=field)
 

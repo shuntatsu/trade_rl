@@ -234,12 +234,14 @@ candidate EvidenceSet完成前の実行失敗は `record_experiment_failure` で
 
 後続Experimentのbaselineは初期baselineまたは過去の`ACCEPT_CANDIDATE`で到達可能なEvidenceSetだけである。KEEP/INCONCLUSIVE/INVALID/FAILED candidateを復活させない。
 
+Experiment definition・verification・decision・failure・Study freezeの`schema_version`は、それぞれ実装済みのv1のみを構築・読込時に受理する。未知のversionを同一field集合や自己整合digestだけでv1として解釈しない。既存v1のfield・canonical bytes・digestは変更しない。 これら5種類のcodecはschema文字列の真偽値評価・比較・変換より前にネイティブ`str`型を検証する。 `ControlledVerification`の4つの参照digestはネイティブ`str`の小文字SHA-256のみを受理し、比較・ハッシュ動作を上書きできる派生型を保持しない。 `changed_paths`はネイティブ文字列のtupleを要素とするネイティブtuple、`violations`はネイティブ文字列のtupleとして、集合化・比較より前に検証する。
+
 ## Freeze
 
 `freeze_study` は全Experimentがterminalである場合だけ一度だけ`freeze.json`をpublishする。
 
 - `NO_WINNER`: selected evidence/strategyを持たない。
-- `WINNER`: 過去の`ACCEPT_CANDIDATE`でlineageへ入ったEvidenceSetと、5 candidate strategyの1つだけを選べる。controlsはwinnerにできない。
+- `WINNER`: 過去の`ACCEPT_CANDIDATE`でlineageへ入ったEvidenceSetと、5 candidate strategyの1つだけを選べる。controlsはwinnerにできない。 `selected_strategy`は候補名と一致するネイティブ`str`に限定し、比較動作を上書きする派生型を公開前に拒否する。
 
 freeze artifactはStudy digestと全decision digestをbindする。再構築時にもdecision lineage、terminal状態、WINNERのaccepted lineageを再検証する。freeze後はbaseline/definition/run/verification/comparison/decision/failure/freezeを含む全mutationを`StudyFrozenError`で拒否する。
 

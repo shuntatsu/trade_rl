@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 
 import numpy as np
 
@@ -740,6 +741,50 @@ def calculate_feature_events(
             logged_start = start
             return logged_close
 
+        # Only ordinary finite positive price extrema are interchangeable
+        # with the legacy NumPy reductions. The stable-input contract allows
+        # native scalar iteration; custom input paths retain their old reads.
+        linear_legacy = (
+            kind
+            in {
+                FeatureKind.ICHIMOKU_TENKAN_DISTANCE,
+                FeatureKind.ICHIMOKU_KIJUN_DISTANCE,
+                FeatureKind.ICHIMOKU_CLOUD_POSITION,
+                FeatureKind.ICHIMOKU_CLOUD_THICKNESS,
+                FeatureKind.ICHIMOKU_CLOUD_EDGE_DISTANCE,
+                FeatureKind.ICHIMOKU_CLOUD_TWIST,
+            }
+            and type(spec) is FeatureSpec
+            and type(close) is np.ndarray
+            and close.dtype == np.dtype(np.float64)
+            and type(high) is np.ndarray
+            and type(low) is np.ndarray
+            and high.dtype == np.dtype(np.float64)
+            and low.dtype == np.dtype(np.float64)
+            and np.isfinite(high).all()
+            and np.isfinite(low).all()
+            and np.all(high > 0.0)
+            and np.all(low > 0.0)
+        )
+        legacy_extrema: dict[int, tuple[int, Iterator[tuple[int, float, float]]]] = {}
+
+        def legacy_line(period: int, index: int) -> float:
+            start = index - period + 1
+            if not linear_legacy:
+                return _ichimoku_line(high, low, start, index + 1)
+            prior = legacy_extrema.get(period)
+            if prior is None or prior[0] != index - 1:
+                # The iterator is lazy: read only up to the admitted row.
+                # A gap restarts exactly at the first required dependency.
+                iterator = _rolling_extrema(high[start:], low[start:], period)
+            else:
+                iterator = prior[1]
+            _, highest, lowest = next(iterator)
+            legacy_extrema[period] = (index, iterator)
+            # Keep the legacy sum-before-half, not the explicit profile's
+            # overflow-safe midpoint. These are distinct numeric contracts.
+            return 0.5 * (highest + lowest)
+
         usable_start = 0
         for index in range(n_bars):
             if not usable[index]:
@@ -1178,22 +1223,16 @@ def calculate_feature_events(
                     usable, start, index + 1, usable_start=usable_start
                 ):
                     continue
-                tenkan = _ichimoku_line(
-                    high, low, index - _ICHIMOKU_TENKAN + 1, index + 1
-                )
+                tenkan = legacy_line(_ICHIMOKU_TENKAN, index)
                 if kind is FeatureKind.ICHIMOKU_TENKAN_DISTANCE:
                     values[index] = (close[index] - tenkan) / close[index]
                 else:
-                    kijun = _ichimoku_line(
-                        high, low, index - _ICHIMOKU_KIJUN + 1, index + 1
-                    )
+                    kijun = legacy_line(_ICHIMOKU_KIJUN, index)
                     if kind is FeatureKind.ICHIMOKU_KIJUN_DISTANCE:
                         values[index] = (close[index] - kijun) / close[index]
                     else:
                         span_a = 0.5 * (tenkan + kijun)
-                        span_b = _ichimoku_line(
-                            high, low, index - _ICHIMOKU_SENKOU_B + 1, index + 1
-                        )
+                        span_b = legacy_line(_ICHIMOKU_SENKOU_B, index)
                         if kind is FeatureKind.ICHIMOKU_CLOUD_POSITION:
                             values[index] = (
                                 close[index] - 0.5 * (span_a + span_b)

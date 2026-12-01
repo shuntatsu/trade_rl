@@ -550,7 +550,12 @@ def calculate_feature_events(
     row_present: np.ndarray,
     active: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return feature events, validity and earliest source index for each event."""
+    """Return feature events, validity and earliest source index for each event.
+
+    Callers must keep input arrays and their aliases stable for the duration of
+    this synchronous calculation. This function neither synchronizes external
+    writers nor snapshots mutable input storage.
+    """
 
     arrays = (
         open_price,
@@ -653,6 +658,41 @@ def calculate_feature_events(
         # Build it after the first usable log window, not during warm-up, and
         # retain at most one geometry for this invocation.
         trend_geometry: tuple[np.ndarray, float] | None = None
+        # Only ordinary stable native inputs use the rolling log window.
+        # No custom slicing/conversion or lookback arithmetic is bypassed.
+        reuse_close_log = (
+            type(spec) is FeatureSpec
+            and type(spec.lookback) is int
+            and type(close) is np.ndarray
+            and close.dtype == np.dtype(np.float64)
+        )
+        logged_start = -1
+        logged_close: np.ndarray | None = None
+
+        def close_log(start: int, stop: int) -> np.ndarray:
+            """Borrow one log window for read-only use in this iteration."""
+            nonlocal logged_start, logged_close
+            if not reuse_close_log:
+                return portable_log(close[start:stop])
+            if (
+                logged_close is not None
+                and start == logged_start + 1
+                and logged_close.size == stop - start
+            ):
+                newest = float(close[stop - 1])
+                if math.isfinite(newest) and newest > 0.0:
+                    # Shift only this invocation's already validated window.
+                    # The same scalar libm evaluates the newly entering row.
+                    logged_close[:-1] = logged_close[1:]
+                    logged_close[-1] = math.log(newest)
+                    logged_start = start
+                    return logged_close
+            # First window, a gap, or invalid newest value: retain the original
+            # full-window validation, order and exception semantics.
+            logged_close = portable_log(close[start:stop])
+            logged_start = start
+            return logged_close
+
         usable_start = 0
         for index in range(n_bars):
             if not usable[index]:
@@ -740,7 +780,7 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    returns = np.diff(portable_log(close[start : index + 1]))
+                    returns = np.diff(close_log(start, index + 1))
                     if kind is FeatureKind.DOWNSIDE_VOLATILITY:
                         sample = returns[returns < 0.0]
                         values[index] = (
@@ -778,7 +818,7 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    sample = portable_log(close[start : index + 1])
+                    sample = close_log(start, index + 1)
                     if trend_geometry is None or trend_geometry[0].size != sample.size:
                         x = np.arange(sample.size, dtype=np.float64)
                         x_centered = x - float(portable_mean(x))
@@ -959,7 +999,7 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    returns = np.diff(portable_log(close[start : index + 1]))
+                    returns = np.diff(close_log(start, index + 1))
                     values[index] = float(math.sqrt(portable_mean(np.square(returns))))
                     valid[index] = True
                     source_start[index] = start

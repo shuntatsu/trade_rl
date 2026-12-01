@@ -14,8 +14,19 @@ from trade_rl.evaluation.experiments.contracts._common import (
     contract_sha256,
     contract_text,
 )
+from trade_rl.evaluation.experiments.contracts.experiment import ControlledFactor
+from trade_rl.evaluation.experiments.contracts.research import StudyResearchContext
+from trade_rl.evaluation.experiments.contracts.study import (
+    PPO_HOLDING_DURATION_RISK_CONFIG,
+    PPO_HOLDING_DURATION_SELECTION_RULE,
+    PPO_SHARED_CASH_HOLDING_DURATION_SELECTION_RULE,
+    StudyProtocol,
+)
 from trade_rl.evaluation.experiments.errors import ContractViolationError
-from trade_rl.strategies.rl.intent import PPO_OBSERVATION_SCHEMA
+from trade_rl.strategies.rl.intent import (
+    PPO_OBSERVATION_SCHEMA,
+    PPO_OBSERVATION_SCHEMA_V3,
+)
 
 
 class _TrueEmpty(str):
@@ -225,19 +236,103 @@ def test_run_training_layout_rejects_non_native_before_comparison(version, layou
         replace(resolved_config(), ppo_training_layout=layout, **fields)
 
 
+_FINAL_START = "2026-03-01T00:00:00.000000000"
+_FINAL_STOP = "2026-04-01T00:00:00.000000000"
+
+
+def _versioned_study(version):
+    # Construct only synthetic metadata, never a Dataset or candidate.
+    fields = {"schema_version": f"controlled_study_plan_v{version}"}
+    if version in (2, 3, 5, 6):
+        fields.update(
+            final_evaluation_start=_FINAL_START,
+            final_evaluation_stop_exclusive=_FINAL_STOP,
+        )
+    if version in (3, 5, 6):
+        fields["research_context"] = StudyResearchContext(
+            parent_context_digests=(), consumed_evidence=()
+        )
+    if version in (4, 5, 6):
+        fields.update(
+            baseline_config=replace(
+                resolved_config(),
+                schema_version="resolved_run_config_v7",
+                ppo_observation_schema=PPO_OBSERVATION_SCHEMA_V3,
+                ppo_settle_terminal_position=True,
+                pretrade_risk_config=PPO_HOLDING_DURATION_RISK_CONFIG,
+            ),
+            ppo_seeds=(2, 5, 9, 13, 17),
+            allowed_factors=(ControlledFactor.PPO_MINIMUM_HOLD,),
+            max_experiments=4,
+            protocol=(
+                StudyProtocol.PPO_SHARED_CASH_HOLDING_DURATION
+                if version == 6
+                else StudyProtocol.PPO_HOLDING_DURATION
+            ),
+            research_question=(
+                PPO_SHARED_CASH_HOLDING_DURATION_SELECTION_RULE
+                if version == 6
+                else PPO_HOLDING_DURATION_SELECTION_RULE
+            ),
+        )
+    return study_plan(**fields)
+
+
+@pytest.mark.parametrize("version", [2, 3, 5, 6])
 @pytest.mark.parametrize(
     "field", ["final_evaluation_start", "final_evaluation_stop_exclusive"]
 )
-@pytest.mark.parametrize("alias", [_TruthTrap, _InequalityTrap, _PlainAlias])
-def test_final_timestamp_text_rejects_non_native_before_hooks(field, alias):
-    fields = {
-        "schema_version": "controlled_study_plan_v2",
-        "final_evaluation_start": "2026-03-01T00:00:00.000000000",
-        "final_evaluation_stop_exclusive": "2026-04-01T00:00:00.000000000",
-    }
-    value = alias(fields[field])
+@pytest.mark.parametrize(
+    "alias", [_TruthTrap, _InequalityTrap, _PlainAlias, _ComparisonTrap]
+)
+def test_final_timestamp_text_rejects_non_native_before_hooks(version, field, alias):
+    plan = _versioned_study(version)
+    value = alias(getattr(plan, field))
     with pytest.raises(ContractViolationError, match=field):
-        study_plan(**{**fields, field: value})
+        replace(plan, **{field: value})
+
+
+@pytest.mark.parametrize("version", [1, 4])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("final_evaluation_start", _FINAL_START),
+        ("final_evaluation_stop_exclusive", _FINAL_STOP),
+    ],
+)
+@pytest.mark.parametrize("alias", [_TruthTrap, _ComparisonTrap, _InequalityTrap])
+def test_forbidden_final_window_rejected_without_text_hooks(
+    version, field, value, alias
+):
+    plan = _versioned_study(version)
+    with pytest.raises(ContractViolationError, match="forbids final evaluation"):
+        replace(plan, **{field: alias(value)})
+
+
+@pytest.mark.parametrize("version", range(1, 7))
+def test_native_final_window_schema_control(version):
+    plan = _versioned_study(version)
+    payload = plan.to_payload()
+    if version in (2, 3, 5, 6):
+        assert type(plan.final_evaluation_start) is str
+        assert type(plan.final_evaluation_stop_exclusive) is str
+        assert payload["final_evaluation_start"] == _FINAL_START
+        assert payload["final_evaluation_stop_exclusive"] == _FINAL_STOP
+    else:
+        assert plan.final_evaluation_start is None
+        assert plan.final_evaluation_stop_exclusive is None
+    assert (
+        plan.digest
+        == sha256(
+            json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+    )
 
 
 @pytest.mark.parametrize("version", range(1, 8))

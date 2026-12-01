@@ -42,6 +42,8 @@ class ReturnSeries:
 
     def __post_init__(self) -> None:
         periods_per_year: object = self.periods_per_year
+        if type(periods_per_year) is Fraction and type(self.values) is not tuple:
+            raise ValueError("native fixed returns must be a native tuple")
         normalized = (
             _normalize_duration_returns(self.values, label="native fixed")
             if type(periods_per_year) is Fraction

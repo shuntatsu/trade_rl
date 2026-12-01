@@ -548,3 +548,203 @@ def test_resolved_reader_rejects_huge_integer_as_integrity_error(
         ArtifactIntegrityError, match=rf"candidate_config\.{field} must be finite"
     ):
         _resolved_from_payload(payload, field="candidate_config")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"ppo_minimum_hold_bars": 1}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": -1}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": True}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": None}, "must not define duration semantics"),
+        ({"pretrade_risk_config": {}}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": False}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": 0}, "must not define pre-trade risk"),
+        ({"pretrade_risk_config": ""}, "must not define pre-trade risk"),
+        ({"ppo_settle_terminal_position": True}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": False}, "must not define duration semantics"),
+        ({"ppo_minimum_hold_bars": 0.0}, "must not define duration semantics"),
+        ({"ppo_settle_terminal_position": 0}, "must not define duration semantics"),
+        ({"ppo_settle_terminal_position": ""}, "must not define duration semantics"),
+        ({"ppo_settle_terminal_position": None}, "must not define duration semantics"),
+        (
+            {
+                "pretrade_risk_config": PreTradeRiskConfig(
+                    max_gross=0.5,
+                    max_abs_weight=0.1,
+                    max_turnover=1.0,
+                    drawdown_start=0.1,
+                    drawdown_stop=0.2,
+                )
+            },
+            "must not define pre-trade risk",
+        ),
+    ],
+)
+def test_resolved_run_v1_refuses_unencoded_semantics(
+    overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ContractViolationError, match=message):
+        replace(resolved_config(), **overrides)
+
+
+def test_resolved_run_v1_default_semantics_round_trip() -> None:
+    config = resolved_config()
+    payload = config.to_payload()
+    assert type(config.ppo_minimum_hold_bars) is int
+    assert config.ppo_minimum_hold_bars == 0
+    assert config.ppo_settle_terminal_position is False
+    assert config.pretrade_risk_config is None
+    assert not {
+        "ppo_minimum_hold_bars",
+        "ppo_settle_terminal_position",
+        "pretrade_risk_config",
+    }.intersection(payload)
+    restored = _resolved_from_payload(payload, field="legacy")
+    assert restored == config
+    assert type(restored.ppo_minimum_hold_bars) is int
+    assert restored.ppo_minimum_hold_bars == 0
+    assert restored.ppo_settle_terminal_position is False
+    assert restored.pretrade_risk_config is None
+    assert restored.to_payload() == payload
+    assert restored.digest == config.digest == content_digest(payload)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ("resolved_run_config_v1", "resolved_run_config_v2", "resolved_run_config_v3"),
+)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ppo_minimum_hold_bars", 0),
+        ("ppo_minimum_hold_bars", False),
+        ("ppo_minimum_hold_bars", 1),
+        ("ppo_settle_terminal_position", False),
+        ("ppo_settle_terminal_position", True),
+        ("pretrade_risk_config", None),
+        ("pretrade_risk_config", {}),
+    ],
+)
+def test_resolved_reader_legacy_refuses_unencoded_fields(
+    schema: str, field: str, value: object
+) -> None:
+    config = resolved_config()
+    if schema != "resolved_run_config_v1":
+        config = replace(
+            config,
+            schema_version=schema,
+            ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+            ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+        )
+    payload = config.to_payload()
+    payload[field] = value
+    with pytest.raises(
+        ArtifactIntegrityError, match=rf"keys differ from contract: .*extra=\[.*{field}"
+    ):
+        _resolved_from_payload(payload, field="legacy")
+
+
+@pytest.mark.parametrize("schema", ("resolved_run_config_v2", "resolved_run_config_v3"))
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ppo_minimum_hold_bars": False},
+        {"ppo_minimum_hold_bars": 0.0},
+        {"ppo_settle_terminal_position": 0},
+        {"ppo_settle_terminal_position": ""},
+        {"ppo_settle_terminal_position": None},
+    ],
+)
+def test_resolved_legacy_observation_config_rejects_duration_aliases(
+    schema: str, overrides: dict[str, object]
+) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    with pytest.raises(
+        ContractViolationError, match="cannot define duration semantics"
+    ):
+        replace(config, **overrides)
+
+
+@pytest.mark.parametrize("schema", ("resolved_run_config_v2", "resolved_run_config_v3"))
+def test_resolved_legacy_observation_default_duration_round_trip(schema: str) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    payload = config.to_payload()
+    assert "ppo_minimum_hold_bars" not in payload
+    assert "ppo_settle_terminal_position" not in payload
+    assert "pretrade_risk_config" not in payload
+    restored = _resolved_from_payload(payload, field="legacy")
+    assert restored == config
+    assert restored.pretrade_risk_config is None
+    assert type(restored.ppo_minimum_hold_bars) is int
+    assert restored.ppo_minimum_hold_bars == 0
+    assert restored.ppo_settle_terminal_position is False
+    assert restored.to_payload() == payload
+    assert restored.digest == config.digest == content_digest(payload)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ("resolved_run_config_v2", "resolved_run_config_v3", "resolved_run_config_v4"),
+)
+@pytest.mark.parametrize(
+    "risk",
+    [
+        {},
+        False,
+        0,
+        "",
+        PreTradeRiskConfig(
+            max_gross=0.5,
+            max_abs_weight=0.1,
+            max_turnover=1.0,
+            drawdown_start=0.1,
+            drawdown_stop=0.2,
+        ),
+    ],
+)
+def test_resolved_legacy_observation_config_rejects_unencoded_risk(
+    schema: str, risk: object
+) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version=schema,
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    with pytest.raises(ContractViolationError, match="cannot define pre-trade risk"):
+        replace(config, **{"pretrade_risk_config": risk})
+
+
+@pytest.mark.parametrize("risk", [None, {}])
+def test_resolved_reader_v4_refuses_unencoded_risk(risk: object) -> None:
+    config = replace(
+        resolved_config(),
+        schema_version="resolved_run_config_v4",
+        ppo_observation_schema=PPO_OBSERVATION_SCHEMA,
+        ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES,
+    )
+    payload = config.to_payload()
+    assert "pretrade_risk_config" not in payload
+    assert payload["ppo_minimum_hold_bars"] == 0
+    assert payload["ppo_settle_terminal_position"] is False
+    restored = _resolved_from_payload(payload, field="legacy")
+    assert restored == config
+    assert restored.pretrade_risk_config is None
+    assert restored.digest == config.digest == content_digest(payload)
+    payload["pretrade_risk_config"] = risk
+    with pytest.raises(
+        ArtifactIntegrityError,
+        match=r"keys differ from contract: .*extra=\[.*pretrade_risk_config",
+    ):
+        _resolved_from_payload(payload, field="legacy")

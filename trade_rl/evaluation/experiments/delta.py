@@ -193,6 +193,11 @@ class ControlledVerification:
     schema_version: str = "controlled_verification_v1"
 
     def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not str
+            or self.schema_version != "controlled_verification_v1"
+        ):
+            raise ArtifactIntegrityError("unsupported ControlledVerification schema")
         for value, field in (
             (self.study_digest, "study_digest"),
             (self.experiment_digest, "experiment_digest"),

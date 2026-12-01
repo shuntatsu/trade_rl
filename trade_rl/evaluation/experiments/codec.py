@@ -180,9 +180,11 @@ def _as_datetime(value: object, *, field: str) -> datetime:
 
 def _resolved_from_payload(payload: object, *, field: str) -> ResolvedRunConfig:
     raw = _as_dict(payload, field=field)
-    schema_version = _as_string(
-        raw.get("schema_version"), field=f"{field}.schema_version"
-    )
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not str or not schema_version:
+        raise ArtifactIntegrityError(
+            f"{field}.schema_version must be a non-empty string"
+        )
     expected = {
         "schema_version",
         "signal_name",

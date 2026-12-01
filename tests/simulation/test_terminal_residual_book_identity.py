@@ -237,6 +237,13 @@ def test_invalid_market_book_leaves_all_state_unchanged(
     _assert_market_book_rejected(book, boundary, diagnostic)
 
 
+def _assert_float64_vector(actual: np.ndarray, expected: list[float]) -> None:
+    assert isinstance(actual, np.ndarray)
+    assert actual.dtype == np.float64
+    assert actual.shape == (len(expected),)
+    np.testing.assert_allclose(actual, np.array(expected, dtype=np.float64))
+
+
 def test_second_symbol_short_close_uses_its_own_multiplier() -> None:
     executor = _executor(symbol_prices=(100.0, 80.0))
     book = _book((2.0, -3.0), (2.0, 3.0), symbol_prices=(100.0, 80.0))
@@ -262,12 +269,16 @@ def test_second_symbol_short_close_uses_its_own_multiplier() -> None:
     )
     # Independent: close 3 short contracts at 80 * 3, fee 7.2;
     # initial cash 1320 minus 720 and 7.2 leaves 592.8 plus 400 long.
-    np.testing.assert_allclose(result.filled_notional_by_symbol, [0.0, 720.0])
-    np.testing.assert_allclose(result.cost_by_symbol, [0.0, 7.2])
+    _assert_float64_vector(result.filled_notional_by_symbol, [0.0, 720.0])
+    _assert_float64_vector(result.cost_by_symbol, [0.0, 7.2])
     assert result.interval_cost == pytest.approx(7.2)
     assert result.book.cash == pytest.approx(592.8)
     assert result.book.portfolio_value == pytest.approx(992.8)
     assert tuple(result.book.quantities) == (2.0, 0.0)
+    _assert_float64_vector(result.book.quantities, [2.0, 0.0])
+    _assert_float64_vector(result.book.mark_prices, [100.0, 80.0])
+    assert result.book.contract_multipliers is not None
+    _assert_float64_vector(result.book.contract_multipliers, [2.0, 3.0])
     _assert_book_unchanged(book, before)
 
 
@@ -278,12 +289,16 @@ def test_asymmetric_liquidation_checks_per_symbol_cost_and_cash() -> None:
     result = executor.liquidate_at_close(book, index=1)
     # Independent gross notionals are 2*100*2=400 and 3*80*3=720.
     # 1320 + 400 - 720 - 4 - 7.2 = 988.8, all positions closed.
-    np.testing.assert_allclose(result.filled_notional_by_symbol, [400.0, 720.0])
-    np.testing.assert_allclose(result.cost_by_symbol, [4.0, 7.2])
+    _assert_float64_vector(result.filled_notional_by_symbol, [400.0, 720.0])
+    _assert_float64_vector(result.cost_by_symbol, [4.0, 7.2])
     assert result.interval_cost == pytest.approx(11.2)
     assert result.book.cash == pytest.approx(988.8)
     assert result.book.portfolio_value == pytest.approx(988.8)
     assert tuple(result.book.quantities) == (0.0, 0.0)
+    _assert_float64_vector(result.book.quantities, [0.0, 0.0])
+    _assert_float64_vector(result.book.mark_prices, [100.0, 80.0])
+    assert result.book.contract_multipliers is not None
+    _assert_float64_vector(result.book.contract_multipliers, [2.0, 3.0])
     _assert_book_unchanged(book, before)
 
 

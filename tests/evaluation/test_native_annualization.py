@@ -283,3 +283,37 @@ def test_legacy_integer_return_series_keeps_existing_coercion(value):
     actual = ReturnSeries((value, 0.125), ReturnKind.BASE_BAR, 365)
     assert actual.values == (float(value), 0.125)
     assert math.copysign(1.0, actual.values[0]) == math.copysign(1.0, float(value))
+
+
+class _MisleadingReturnTuple(tuple):
+    def __iter__(self):
+        return iter((0.125,))
+
+
+@pytest.mark.parametrize("mode", ["weekly_metric", "month_metric", "session_metric"])
+def test_native_annualization_rejects_overridden_return_tuple_iteration(mode):
+    values = _MisleadingReturnTuple((0.125, -0.25))
+    assert len(values) == 2
+    with pytest.raises(ValueError, match="one return per native interval"):
+        _native_return_entrypoint(mode, values)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        _MisleadingReturnTuple((0.125, -0.25)),
+        {0.125: "first", -0.25: "second"},
+        {0.125, -0.25},
+    ],
+)
+def test_native_fixed_series_requires_exact_tuple(values):
+    with pytest.raises(ValueError, match="native fixed returns must be a native tuple"):
+        ReturnSeries(values, ReturnKind.BASE_BAR, Fraction(365, 7))
+
+
+def test_native_fixed_series_preserves_order_and_legacy_subclass_coercion():
+    values = (0.125, -0.25)
+    assert ReturnSeries(values, ReturnKind.BASE_BAR, Fraction(365, 7)).values == values
+    assert ReturnSeries(
+        _MisleadingReturnTuple(values), ReturnKind.BASE_BAR, 365
+    ).values == (0.125,)

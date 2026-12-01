@@ -25,6 +25,8 @@ from trade_rl.data.source import MarketDataSource, NativeRawMarketSeries, RawMar
 from trade_rl.data.timestamps import utc_timestamp_ns
 from trade_rl.data.features.clocked_overlay import ClockedNativeFeatureGroup, ClockedNativeSource, append_clocked_native_feature_groups
 from trade_rl.data.native_clock import NativeBarClock
+from trade_rl.data.session_calendar import PinnedSessionCalendar, load_pinned_session_calendar
+from trade_rl.data.native_resampling import NativeResampledBars, resample_complete_session_bars
 from trade_rl.data.build.native_spot import build_native_calendar_month_spot_dataset, build_native_variable_session_spot_dataset, variable_session_spot_source_digest
 from trade_rl.evaluation.series import CalendarMonthReturnSeries, SessionElapsedReturnSeries
 from trade_rl.evaluation.session_returns import run_session_elapsed_portfolio_replay, session_elapsed_return_payload, load_session_elapsed_return_payload
@@ -116,6 +118,13 @@ def month(market: MarketDataset, native: ClockedNativeSource, clock: NativeBarCl
         assert_type(result.returns.exact_elapsed_years, Fraction)
         payload = native_calendar_month_return_payload(market, result.returns, start_index=0)
         assert_type(load_native_calendar_month_return_payload(market, payload), CalendarMonthReturnSeries)
+def session_calendar_file(path: Path, raw: NativeRawMarketSeries, contract: InstrumentContract, clock: NativeBarClock, fine: np.ndarray[Any, Any], ohlcv: np.ndarray[Any, Any]) -> None:
+    calendar = assert_type(load_pinned_session_calendar(path, expected_sha256="a"*64, expected_size_bytes=100), PinnedSessionCalendar)
+    assert_type(calendar.opens_ns, tuple[int, ...])
+    opens, closes = calendar.interval_bounds()
+    assert_type(resample_complete_session_bars(calendar=calendar, source_clock=clock, source_closes=fine, source_available_at=fine, source_ohlcv=ohlcv, as_of=np.datetime64("2024-01-01")), NativeResampledBars)
+    source = ClockedNativeSource(contract, raw, variable_session_spot_source_digest(raw, contract=contract, session_open_at=opens))
+    assert_type(build_native_variable_session_spot_dataset(session_open_at=opens, closes=closes, sources=(source,), feature_specs=(FeatureSpec("ret", FeatureKind.LOG_RETURN),), as_of=np.datetime64("2024-01-01"), session_calendar=calendar), MarketDataset)
 def session_spot_build(raw: NativeRawMarketSeries, contract: InstrumentContract, opens: np.ndarray[Any, Any], closes: np.ndarray[Any, Any]) -> None:
     pin = assert_type(variable_session_spot_source_digest(raw, contract=contract, session_open_at=opens), str)
     source = ClockedNativeSource(contract, raw, pin)
@@ -234,6 +243,9 @@ def bad_cloud(raw: RawMarketSeries, native: NativeRawMarketSeries, clock: Native
 def bad_external(pin: PackageSourcePin, path: Path, source: ExternalPackageInput) -> None:
     ExternalPackageInput(pin, "bad", path)  # expect: arg-type
     verify_external_source_provenance(source, source, runtime_config={}, expected_core_pin_digest="a"*64, expected_research_pin_digest="b"*64)  # expect: call-arg
+def bad_calendar_file(path: Path, clock: NativeBarClock, fine: np.ndarray[Any, Any]) -> None:
+    load_pinned_session_calendar(path, expected_sha256="a"*64, expected_size_bytes="100")  # expect: arg-type
+    resample_complete_session_bars(calendar={}, source_clock=clock, source_closes=fine, source_available_at=fine, source_ohlcv=fine, as_of=np.datetime64("2024-01-01"))  # expect: arg-type
 def bad_session_build(raw: NativeRawMarketSeries, contract: InstrumentContract, opens: np.ndarray[Any, Any], closes: np.ndarray[Any, Any]) -> None:
     variable_session_spot_source_digest(raw, contract=contract, session_open_at=[])  # expect: arg-type
     build_native_variable_session_spot_dataset(session_open_at=opens, closes=closes, sources=[], feature_specs=(FeatureSpec("ret", FeatureKind.LOG_RETURN),), as_of=np.datetime64("2024-01-01"))  # expect: arg-type

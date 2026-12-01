@@ -54,6 +54,7 @@ from trade_rl.data.native_resampling import (
     NativeResampledBars,
     resample_complete_native_bars,
 )
+from trade_rl.data.session_calendar import PinnedSessionCalendar
 from trade_rl.data.source import NEVER_PUBLISHED_AT, NativeRawMarketSeries
 
 _SCHEMA = "native_fixed_spot_build_v1"
@@ -579,6 +580,7 @@ def build_native_variable_session_spot_dataset(
     sources: tuple[ClockedNativeSource, ...],
     feature_specs: tuple[FeatureSpec, ...],
     as_of: np.datetime64,
+    session_calendar: PinnedSessionCalendar | None = None,
 ) -> MarketDataset:
     """Build v10 from independently pinned complete explicit session bars.
 
@@ -589,6 +591,17 @@ def build_native_variable_session_spot_dataset(
     """
     starts, grid = _session_grid(session_open_at, closes)
     cutoff = _cutoff(as_of)
+    calendar_provenance: dict[str, object] = {}
+    if session_calendar is not None:
+        if type(session_calendar) is not PinnedSessionCalendar:
+            raise ValueError("expected a pinned session calendar")
+        session_calendar._require_available(int(cutoff.astype(np.int64)))
+        declared_starts, declared_ends = session_calendar.interval_bounds()
+        if not np.array_equal(starts, declared_starts) or not np.array_equal(
+            grid, declared_ends
+        ):
+            raise ValueError("session calendar differs from requested grid")
+        calendar_provenance["session_calendar"] = session_calendar.source_identity()
     if grid[-1] > cutoff:
         raise ValueError("session grid exceeds as_of")
     if (
@@ -682,6 +695,7 @@ def build_native_variable_session_spot_dataset(
                 tuple(s.expected_source_digest for s in sources),
             ),
             "as_of_ns": int(cutoff.astype(np.int64)),
+            **calendar_provenance,
         },
         session_open_at=starts,
     )

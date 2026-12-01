@@ -8,7 +8,9 @@ from fractions import Fraction
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.data.market import MarketDataset
 from trade_rl.data.native_execution_clock import (
+    calendar_month_clock_from_payload,
     calendar_month_clock_payload,
+    frequency_from_payload,
     frequency_payload,
 )
 from trade_rl.evaluation.series import CalendarMonthReturnSeries
@@ -63,18 +65,46 @@ def native_calendar_month_return_payload(
 def load_native_calendar_month_return_payload(
     dataset: MarketDataset, payload: Mapping[str, object]
 ) -> CalendarMonthReturnSeries:
+    """Decode a native dict of exact JSON wire members bound to the Dataset."""
+    # Validate exact wire members before canonical JSON can normalize them.
     if (
         type(payload) is not dict
-        or payload.get("schema_version") != NATIVE_CALENDAR_MONTH_RETURN_SCHEMA
+        or len(payload) != 10
+        or any(type(key) is not str for key in payload)
+        or set(payload)
+        != {
+            "schema_version",
+            "dataset_id",
+            "start_index",
+            "stop_index",
+            "kind",
+            "clock",
+            "closes_ns",
+            "periods_per_year",
+            "elapsed_years",
+            "values",
+        }
+        or type(payload["schema_version"]) is not str
+        or payload["schema_version"] != NATIVE_CALENDAR_MONTH_RETURN_SCHEMA
     ):
         raise ValueError("expected a calendar month return payload")
-    values, start = payload.get("values"), payload.get("start_index")
+    values, start = payload["values"], payload["start_index"]
+    closes = payload["closes_ns"]
     if (
         type(values) is not list
-        or any(type(x) is not float for x in values)
         or type(start) is not int
+        or type(payload["stop_index"]) is not int
+        or type(payload["dataset_id"]) is not str
+        or type(payload["kind"]) is not str
+        or type(closes) is not list
+        or len(closes) != len(values)
+        or any(type(x) is not float for x in values)
+        or any(type(x) is not int for x in closes)
     ):
         raise ValueError("invalid calendar month return payload")
+    calendar_month_clock_from_payload(payload["clock"])
+    frequency_from_payload(payload["periods_per_year"])
+    frequency_from_payload(payload["elapsed_years"])
     returns = calendar_month_returns_for_replay(
         dataset, tuple(values), start_index=start
     )

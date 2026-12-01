@@ -511,6 +511,32 @@ def _ichimoku_line(high: np.ndarray, low: np.ndarray, start: int, stop: int) -> 
     return 0.5 * (float(np.max(high[start:stop])) + float(np.min(low[start:stop])))
 
 
+def _obv_flow_required(
+    kind: FeatureKind, close: np.ndarray, volume: np.ndarray
+) -> bool:
+    """Retain the legacy pass unless unused and arithmetically safe.
+
+    Two finite nonnegative binary64 closes have a representable difference
+    (including exact tiny differences). The subsequent sign is -1, 0 or 1,
+    so multiplication by a finite binary64 volume cannot overflow or erase
+    a nonzero product. Other input types and values keep the original pass
+    and its warning/error behavior. Eligibility changes no feature formula.
+    """
+    return kind in {
+        FeatureKind.OBV_SLOPE,
+        FeatureKind.OBV_CHANGE,
+        FeatureKind.OBV_ACCELERATION,
+    } or not (
+        type(close) is np.ndarray
+        and type(volume) is np.ndarray
+        and close.dtype == np.dtype(np.float64)
+        and volume.dtype == np.dtype(np.float64)
+        and np.isfinite(close).all()
+        and not np.any(close < 0.0)
+        and np.isfinite(volume).all()
+    )
+
+
 def calculate_feature_events(
     spec: FeatureSpec,
     *,
@@ -616,11 +642,13 @@ def calculate_feature_events(
         # sum these flows over their declared window only, so the value at t
         # never depends on rows before ``source_start[t]`` (not even at ulp
         # level, as a segment-wide running total would).
-        obv_flow = np.zeros(n_bars, dtype=np.float64)
-        for segment_start, segment_stop in _contiguous_segments(usable):
-            for index in range(segment_start + 1, segment_stop):
-                direction = float(np.sign(close[index] - close[index - 1]))
-                obv_flow[index] = direction * volume[index]
+        needs_obv = _obv_flow_required(kind, close, volume)
+        obv_flow = np.zeros(n_bars if needs_obv else 0, dtype=np.float64)
+        if needs_obv:
+            for segment_start, segment_stop in _contiguous_segments(usable):
+                for index in range(segment_start + 1, segment_stop):
+                    direction = float(np.sign(close[index] - close[index - 1]))
+                    obv_flow[index] = direction * volume[index]
         # Only the fixed regression axis depends on the window length alone.
         # Build it after the first usable log window, not during warm-up, and
         # retain at most one geometry for this invocation.

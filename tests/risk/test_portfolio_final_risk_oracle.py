@@ -326,3 +326,53 @@ def test_exact_cancellation_and_normal_signed_linear_projection(mode):
         )
         assert result.portfolio_beta == -0.5
         assert result.stress_loss == 0.5
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize("weight, coefficient", [(1.0, _TINY), (0.5, 2 * _TINY)])
+def test_exact_signed_subnormal_linear_projection(mode, sign, weight, coefficient):
+    exact = Fraction(sign * weight) * Fraction(coefficient)
+    assert exact != 0 and abs(exact) < Fraction(_NORMAL_MIN)
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel().constrain(
+            np.array([sign * weight]),
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            beta=np.array([coefficient]),
+            stress_losses=np.array([coefficient]),
+        )
+    assert Fraction(result.portfolio_beta) == exact
+    assert Fraction(result.stress_loss) == abs(exact)
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize("field", ["beta", "stress_losses"])
+def test_inexact_nonzero_subnormal_linear_projection_rejected(mode, sign, field):
+    exact = Fraction(sign * 0.75) * Fraction(2 * _TINY)
+    rounded = float(exact)
+    assert rounded != 0 and Fraction(rounded) != exact
+    with np.errstate(all=mode), pytest.raises(ValueError, match="projection underflow"):
+        PortfolioRiskModel().constrain(
+            np.array([sign * 0.75]),
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            **{field: np.array([2 * _TINY])},
+        )
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_inexact_nonzero_subnormal_variance_rejected(mode):
+    exact = Fraction(0.75) ** 2 * Fraction(2 * _TINY)
+    assert float(exact) != 0 and Fraction(float(exact)) != exact
+    with (
+        np.errstate(all=mode),
+        pytest.raises(ValueError, match="covariance projection underflow"),
+    ):
+        PortfolioRiskModel().constrain(
+            np.array([0.75]),
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            covariance=np.array([[2 * _TINY]]),
+        )

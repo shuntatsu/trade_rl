@@ -11,13 +11,13 @@ from trade_rl.evaluation.experiments.errors import ContractViolationError
 
 
 def contract_text(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise ContractViolationError(f"{field} must be non-empty")
     return value
 
 
 def contract_sha256(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise ContractViolationError(f"{field} must be a lowercase SHA-256 digest")
     try:
         return require_sha256(value, field=field)

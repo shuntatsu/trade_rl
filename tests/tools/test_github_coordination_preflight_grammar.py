@@ -277,6 +277,7 @@ def test_registry_path_must_match_exact_tree_entry_before_blob_or_cas(
         ):
             transaction_tests.run(graphql, rest, objects, registry_path=requested)
         assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
         assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
         assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
         assert not objects.calls
@@ -306,7 +307,7 @@ def test_registry_path_must_match_exact_tree_entry_before_blob_or_cas(
 def test_registry_tree_entry_must_be_unique_ordinary_blob_before_read_or_cas(
     endpoint, kind, mode, duplicate, message
 ):
-    path = audit_tests.PATH
+    path = audit_tests.PATH if endpoint == "audit" else transaction_tests.PATH
     entry = {"path": path, "type": kind, "mode": mode, "sha": "e" * 40, "size": 1}
     entries = [entry, dict(entry)] if duplicate else [entry]
     if endpoint == "audit":
@@ -326,6 +327,51 @@ def test_registry_tree_entry_must_be_unique_ordinary_blob_before_read_or_cas(
         with pytest.raises(ValueError, match=f"^{message}$"):
             transaction_tests.run(graphql, rest, objects, registry_path=path)
         assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ("distinct-blob", "blob-tree", "tree-blob", "truncated-true", "truncated-null"),
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_ambiguous_or_incomplete_tree_stops_before_blob_read_or_cas(endpoint, fault):
+    """Same path is ambiguous regardless of entry identity, type, or ordering."""
+    path = audit_tests.PATH if endpoint == "audit" else transaction_tests.PATH
+    blob = {"path": path, "type": "blob", "mode": "100644", "sha": "e" * 40, "size": 1}
+    tree = {"path": path, "type": "tree", "mode": "040000", "sha": "f" * 40}
+    if fault.startswith("truncated"):
+        patch = {
+            "tree": [blob],
+            "truncated": True if fault == "truncated-true" else None,
+        }
+        message = "tree truncated state is missing or true"
+    else:
+        entries = {
+            "distinct-blob": [blob, {**blob, "sha": "f" * 40}],
+            "blob-tree": [blob, tree],
+            "tree-blob": [tree, blob],
+        }[fault]
+        patch = {"tree": entries}
+        message = "duplicate tree entry path prevents registry path uniqueness"
+    if endpoint == "audit":
+        api = audit_tests.FakeGitHub()
+        api.drifts[f"git/trees/{audit_tests.TREE}"] = (1, patch)
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            audit_tests.audit(api, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        graphql, rest, objects = transaction_tests.fixture()
+        rest.drift[f"git/trees/{transaction_tests.BEFORE_TREE}"] = (1, patch)
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            transaction_tests.run(graphql, rest, objects, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
         assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
         assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
         assert not objects.calls

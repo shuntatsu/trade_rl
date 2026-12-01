@@ -6,12 +6,16 @@ import pytest
 
 from tests.tools.test_github_work_inventory import FakeWorkApi
 from tools import github_work_inventory
+from tools.branch_hygiene import GitHubApi
 from tools.github_work_inventory import GitHubWorkApi, _pull_identity, build_inventory
 
 _REPOSITORY = "shuntatsu/trade_rl"
 
 
 class _RepositoryAlias(str):
+    def partition(self, *args, **kwargs):
+        raise AssertionError("foreign repository inspected")
+
     def casefold(self):
         raise AssertionError("foreign repository compared")
 
@@ -140,11 +144,15 @@ def test_native_ascii_repository_names_keep_local_and_fork_contract(
 @pytest.mark.parametrize(
     "name", ["./.", "../..", "owner/.", "../fork", _RepositoryAlias(_REPOSITORY)]
 )
-@pytest.mark.parametrize("endpoint", ("adapter", "inventory"))
+@pytest.mark.parametrize("endpoint", ("adapter", "inventory", "retirement-client"))
 def test_inventory_rejects_invalid_target_before_transport(name, endpoint, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("transport reached for invalid target")
 
+    if endpoint == "retirement-client":
+        with pytest.raises(ValueError, match="repository must"):
+            GitHubApi(repository=name, token="fake", api_url="https://api.github.test")
+        return
     if endpoint == "adapter":
         monkeypatch.setattr(github_work_inventory, "GitHubApi", forbidden)
         with pytest.raises(ValueError, match="repository must"):
@@ -159,10 +167,11 @@ def test_inventory_rejects_invalid_target_before_transport(name, endpoint, monke
         "open_issues",
         "issue_comments",
         "compare_head_to_main",
+        "unfinished_workflow_branch_names",
     ):
-        monkeypatch.setattr(api, method, forbidden)
+        monkeypatch.setattr(api, method, forbidden, raising=False)
     with pytest.raises(ValueError, match="repository must"):
-        build_inventory(api)
+        build_inventory(api, include_workflow_refs=True)
 
 
 @pytest.mark.parametrize("compare_prs", (False, True))
@@ -178,8 +187,12 @@ def test_inventory_rejects_malformed_fork_before_projection(
 
     monkeypatch.setattr(api, "compare_head_to_main", forbidden)
     monkeypatch.setattr(api, "open_issues", forbidden)
+    monkeypatch.setattr(api, "issue_comments", forbidden)
+    monkeypatch.setattr(
+        api, "unfinished_workflow_branch_names", forbidden, raising=False
+    )
     with pytest.raises(ValueError, match="PR head repository"):
-        build_inventory(api, compare_prs=compare_prs)
+        build_inventory(api, compare_prs=compare_prs, include_workflow_refs=True)
 
 
 def test_pull_identity_rejects_non_native_target_before_comparison():

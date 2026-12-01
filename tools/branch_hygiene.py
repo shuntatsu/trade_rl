@@ -73,9 +73,11 @@ class _WorkflowRosterChanged(RuntimeError):
 
 class GitHubApi:
     def __init__(self, *, repository: str, token: str, api_url: str) -> None:
-        owner, separator, name = repository.partition("/")
-        if not separator or not owner or not name or "/" in name:
-            raise ValueError("repository must use owner/name form")
+        if not valid_repository_full_name(repository):
+            raise ValueError(
+                "repository must use owner/name form with native ASCII names and no dot segments"
+            )
+        owner, _, name = repository.partition("/")
         self._repository = repository
         self._owner = owner
         self._name = name

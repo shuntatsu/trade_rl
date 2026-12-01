@@ -10,6 +10,8 @@ import numpy as np
 from trade_rl.data.contracts import FeatureKind, FeatureSpec
 from trade_rl.data.features.numerics import (
     _correlation_from_variances,
+    _covariance_with_reference_mean,
+    _mean_and_variance,
     portable_covariance,
     portable_mean,
     portable_std,
@@ -232,22 +234,42 @@ def calculate_cross_asset_feature_events(
                     sample = np.asarray(pair_history, dtype=np.float64)
                 asset_sample = sample[:, 0]
                 btc_sample = sample[:, 1]
-                btc_variance = float(portable_variance(btc_sample))
+                if native_history:
+                    btc_mean, btc_variance = _mean_and_variance(
+                        btc_sample, mean_first=False
+                    )
+                else:
+                    btc_mean = 0.0
+                    btc_variance = float(portable_variance(btc_sample))
                 if spec.kind is FeatureKind.ROLLING_BETA_TO_BTC:
                     if btc_variance <= _EPSILON:
                         continue
-                    value = (
-                        float(portable_covariance(asset_sample, btc_sample))
-                        / btc_variance
+                    covariance = (
+                        _covariance_with_reference_mean(
+                            asset_sample, btc_sample, btc_mean
+                        )
+                        if native_history
+                        else portable_covariance(asset_sample, btc_sample)
                     )
+                    value = covariance / btc_variance
                 else:
-                    asset_variance = portable_variance(asset_sample)
+                    if native_history:
+                        asset_mean, asset_variance = _mean_and_variance(
+                            asset_sample, mean_first=False
+                        )
+                    else:
+                        asset_mean = 0.0
+                        asset_variance = portable_variance(asset_sample)
                     asset_std = math.sqrt(asset_variance)
                     btc_std = math.sqrt(btc_variance)
                     if asset_std <= _EPSILON or btc_std <= _EPSILON:
                         continue
                     value = _correlation_from_variances(
-                        asset_sample, btc_sample, asset_variance, btc_variance
+                        asset_sample,
+                        btc_sample,
+                        asset_variance,
+                        btc_variance,
+                        means=(asset_mean, btc_mean) if native_history else None,
                     )
                     value = float(np.clip(value, -1.0, 1.0))
                 values[index, symbol_index] = value

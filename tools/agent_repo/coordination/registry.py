@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from tools.agent_repo.coordination.enrollment import (
@@ -13,10 +14,13 @@ from tools.agent_repo.coordination.enrollment import (
     validate_enrollment_transition,
 )
 from tools.agent_repo.coordination.github_state import TaskStatusRecord
+from tools.agent_repo.coordination.leases import LeaseTiming
 
-_SCHEMA = "coordinator_registry_v1"
+REGISTRY_V1 = "coordinator_registry_v1"
+REGISTRY_V2 = "coordinator_registry_v2"
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-_PROJECTION_SCHEMA = "coordinator_enrollment_projection_v1"
+_PROJECTION_V1 = "coordinator_enrollment_projection_v1"
+_PROJECTION_V2 = "coordinator_enrollment_projection_v2"
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _REGISTRY_FIELDS = frozenset({"schema", "repository", "entries"})
 _PROJECTION_FIELDS = frozenset(
@@ -51,11 +55,20 @@ def _exact_fields(value: dict[str, Any], expected: frozenset[str], name: str) ->
         raise ValueError(f"missing field in {name}: {sorted(missing)[0]}")
 
 
-def _projection_from_payload(value: Any) -> EnrollmentProjection:
+def _projection_from_payload(value: Any, schema: str) -> EnrollmentProjection:
     payload = _mapping(value, "registry entry")
-    _exact_fields(payload, _PROJECTION_FIELDS, "registry entry")
-    if payload["schema"] != _PROJECTION_SCHEMA:
+    bound = schema == REGISTRY_V2
+    if payload.get("schema") != (_PROJECTION_V2 if bound else _PROJECTION_V1):
         raise ValueError("registry entry schema is unsupported")
+    fields = _PROJECTION_FIELDS | {"lease_timing"} if bound else _PROJECTION_FIELDS
+    _exact_fields(payload, fields, "registry entry")
+    timing = None
+    if bound:
+        timing_payload = _mapping(payload["lease_timing"], "lease timing")
+        _exact_fields(
+            timing_payload, frozenset({"heartbeat_us", "expires_us"}), "lease timing"
+        )
+        timing = LeaseTiming(**timing_payload)
 
     status_payload = _mapping(payload["status"], "registry entry status")
     _exact_fields(status_payload, _STATUS_FIELDS, "registry entry status")
@@ -66,6 +79,7 @@ def _projection_from_payload(value: Any) -> EnrollmentProjection:
             issue_number=payload["issue_number"],
             issue_node_id=payload["issue_node_id"],
             status=status,
+            lease_timing=timing,
         )
     except (TypeError, ValueError) as error:
         raise ValueError(f"registry entry is invalid: {error}") from error
@@ -82,6 +96,7 @@ class CoordinatorRegistry:
 
     repository: str
     entries: tuple[EnrollmentProjection, ...] = ()
+    schema_version: str = REGISTRY_V1
 
     def __post_init__(self) -> None:
         if type(self.repository) is not str or not _REPOSITORY_RE.fullmatch(
@@ -89,6 +104,11 @@ class CoordinatorRegistry:
         ):
             raise ValueError("registry repository must use owner/name form")
 
+        if type(self.schema_version) is not str or self.schema_version not in (
+            REGISTRY_V1,
+            REGISTRY_V2,
+        ):
+            raise ValueError("registry schema is unsupported")
         # Type equality can execute a foreign metaclass; require identity.
         entry_type: type[object] = type(self.entries)
         if entry_type is not list and entry_type is not tuple:
@@ -98,6 +118,11 @@ class CoordinatorRegistry:
             raise ValueError("registry entries must be EnrollmentProjection values")
         if any(entry.repository != self.repository for entry in entries):
             raise ValueError("registry entry repository differs from registry")
+        if any(
+            (entry.lease_timing is not None) != (self.schema_version == REGISTRY_V2)
+            for entry in entries
+        ):
+            raise ValueError("registry schema and lease timing differ")
         task_ids = [entry.status.task_id for entry in entries]
         if len(set(task_ids)) != len(task_ids):
             raise ValueError("registry contains duplicate Task IDs")
@@ -106,7 +131,7 @@ class CoordinatorRegistry:
 
     def canonical_payload(self) -> dict[str, object]:
         return {
-            "schema": _SCHEMA,
+            "schema": self.schema_version,
             "repository": self.repository,
             "entries": [entry.canonical_payload() for entry in self.entries],
         }
@@ -142,8 +167,13 @@ def plan_registry_transition(
     candidate: EnrollmentProjection,
     *,
     expected_before_digest: str,
+    observed_at: datetime | None = None,
 ) -> RegistryTransitionPlan:
-    """Plan one canonical registry create/update; never persist or authorize it."""
+    """Plan one canonical registry transition; never persist or authorize it.
+
+    Immutable history can be reconstructed without a clock. Live v2 audit
+    and payload-bound CAS must supply the observation time to check expiry.
+    """
 
     if type(registry) is not CoordinatorRegistry:
         raise ValueError("registry must be a CoordinatorRegistry")
@@ -159,12 +189,22 @@ def plan_registry_transition(
     if candidate.repository != registry.repository:
         raise ValueError("candidate repository differs from registry")
 
+    if (candidate.lease_timing is not None) != (registry.schema_version == REGISTRY_V2):
+        raise ValueError("candidate lease timing differs from registry schema")
     task_id = candidate.status.task_id
     task_ids = tuple(entry.status.task_id for entry in registry.entries)
     previous = next(
         (entry for entry in registry.entries if entry.status.task_id == task_id),
         None,
     )
+    if registry.schema_version == REGISTRY_V2 and observed_at is not None:
+        if previous is not None:
+            assert previous.lease_timing is not None
+            if not previous.lease_timing.is_current(observed_at):
+                raise ValueError("stored lease is expired or not yet current")
+        assert candidate.lease_timing is not None
+        if not candidate.lease_timing.is_current(observed_at):
+            raise ValueError("candidate lease is expired or not yet current")
     validate_enrollment_transition(
         previous,
         candidate,
@@ -182,7 +222,9 @@ def plan_registry_transition(
             candidate if entry.status.task_id == task_id else entry
             for entry in registry.entries
         )
-    after_registry = CoordinatorRegistry(registry.repository, entries)
+    after_registry = CoordinatorRegistry(
+        registry.repository, entries, registry.schema_version
+    )
     after_digest = after_registry.digest()
     if after_digest == before_digest:
         raise ValueError("registry transition is a no-op")
@@ -214,7 +256,8 @@ def parse_registry_bytes(data: bytes) -> CoordinatorRegistry:
 
     payload = _mapping(decoded, "registry")
     _exact_fields(payload, _REGISTRY_FIELDS, "registry")
-    if payload["schema"] != _SCHEMA:
+    schema = payload["schema"]
+    if type(schema) is not str or schema not in (REGISTRY_V1, REGISTRY_V2):
         raise ValueError("registry schema is unsupported")
     entries = payload["entries"]
     if not isinstance(entries, list):
@@ -222,7 +265,8 @@ def parse_registry_bytes(data: bytes) -> CoordinatorRegistry:
 
     registry = CoordinatorRegistry(
         repository=payload["repository"],
-        entries=tuple(_projection_from_payload(entry) for entry in entries),
+        entries=tuple(_projection_from_payload(entry, schema) for entry in entries),
+        schema_version=schema,
     )
     if registry.canonical_bytes() != data:
         raise ValueError("registry payload bytes are not canonical")
@@ -231,6 +275,8 @@ def parse_registry_bytes(data: bytes) -> CoordinatorRegistry:
 
 __all__ = [
     "CoordinatorRegistry",
+    "REGISTRY_V1",
+    "REGISTRY_V2",
     "RegistryTransitionPlan",
     "parse_registry_bytes",
     "plan_registry_transition",

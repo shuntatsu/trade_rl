@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from tools.agent_repo.coordination.github_state import TaskStatusRecord
-from tools.agent_repo.coordination.leases import LeaseRecord, lease_is_current
+from tools.agent_repo.coordination.leases import (
+    LeaseRecord,
+    LeaseTiming,
+    lease_is_current,
+)
 from tools.agent_repo.coordination.model import ExecutionMode, TaskPacket, TaskPhase
 from tools.agent_repo.coordination.state import validate_transition
 
@@ -34,6 +38,7 @@ class EnrollmentProjection:
     issue_number: int
     issue_node_id: str
     status: TaskStatusRecord
+    lease_timing: LeaseTiming | None = None
 
     def __post_init__(self) -> None:
         if type(self.repository) is not str or not _REPOSITORY_RE.fullmatch(
@@ -65,14 +70,21 @@ class EnrollmentProjection:
         ):
             raise ValueError("write enrollment requires a complete fenced lease")
 
+        if self.lease_timing is not None and type(self.lease_timing) is not LeaseTiming:
+            raise ValueError("lease timing must be a LeaseTiming")
+
     def canonical_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "coordinator_enrollment_projection_v1",
             "repository": self.repository,
             "issue_number": self.issue_number,
             "issue_node_id": self.issue_node_id,
             "status": self.status.canonical_payload(),
         }
+        if self.lease_timing is not None:
+            payload["schema"] = "coordinator_enrollment_projection_v2"
+            payload["lease_timing"] = self.lease_timing.canonical_payload()
+        return payload
 
 
 def prepare_enrollment_projection(
@@ -87,6 +99,7 @@ def prepare_enrollment_projection(
     observed_branch_sha: str,
     issue_is_open: bool,
     now: datetime,
+    bind_lease_timing: bool = False,
 ) -> EnrollmentProjection:
     """Reject inconsistent snapshots; never grant authority to persist them."""
 
@@ -109,6 +122,11 @@ def prepare_enrollment_projection(
         raise ValueError("read_only tasks must not acquire write enrollment")
     if current_main_sha != packet.base_sha:
         raise ValueError("current main has changed since Task base SHA")
+    if type(bind_lease_timing) is not bool:
+        raise ValueError("bind_lease_timing must be a boolean")
+    timing = LeaseTiming.from_lease(lease) if bind_lease_timing else None
+    if timing is not None and not timing.is_current(now):
+        raise ValueError("durable lease timing is not current")
     if not lease_is_current(lease, packet, now=now):
         raise ValueError("lease is expired or does not match Task contract")
     if lease.head_sha is None or observed_branch_sha != lease.head_sha:
@@ -126,7 +144,7 @@ def prepare_enrollment_projection(
         or status.head_sha != lease.head_sha
     ):
         raise ValueError("Task status, packet and lease do not bind the same snapshot")
-    return EnrollmentProjection(repository, issue_number, issue_node_id, status)
+    return EnrollmentProjection(repository, issue_number, issue_node_id, status, timing)
 
 
 def validate_enrollment_transition(
@@ -156,6 +174,8 @@ def validate_enrollment_transition(
             raise ValueError("completed Task cannot be newly enrolled")
         if task_id in task_ids:
             raise ValueError("duplicate Task ID in registry")
+        if candidate.lease_timing is not None and candidate.status.lease_epoch != 1:
+            raise ValueError("new durable lease requires initial epoch 1")
         return
     if previous.status.task_id != task_id or task_id not in task_ids:
         raise ValueError("registry entry is missing or belongs to another Task")
@@ -165,6 +185,11 @@ def validate_enrollment_transition(
         or previous.issue_node_id != candidate.issue_node_id
     ):
         raise ValueError("immutable Task issue reference changed")
+    if (previous.lease_timing is None) != (candidate.lease_timing is None):
+        raise ValueError("lease timing cannot be added or removed by a Task transition")
+    if previous.lease_timing is not None:
+        assert candidate.lease_timing is not None
+        previous.lease_timing.require_renewal(candidate.lease_timing)
     old, new = previous.status, candidate.status
     if new.task_revision < old.task_revision:
         raise ValueError("Task revision regressed")

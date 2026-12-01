@@ -219,13 +219,64 @@ def test_valid_registry_path_survives_fake_object_readback(endpoint, path, monke
     if endpoint == "audit":
         monkeypatch.setattr(audit_tests, "PATH", path)
         api = audit_tests.FakeGitHub()
-        result = audit_tests.audit(api)
+        result = audit_tests.audit(api, registry_path=path)
         assert result.registry_digest == api.registry.digest()
-        assert result.cleanup_authorized is False
+        assert result.registry_oid == audit_tests.COMMIT
+        assert result.stable_readback_verified is True
+        assert ("GET", "git/blobs/" + api.blob) in api.calls
+        assert all(method == "GET" for method, _ in api.calls)
+        for key in (
+            "enrollment_persisted",
+            "authoritative_registry_established",
+            "task_registry_complete",
+            "lease_reassignment_authorized",
+            "cleanup_authorized",
+        ):
+            assert getattr(result, key) is False
     else:
         monkeypatch.setattr(transaction_tests, "PATH", path)
         graphql, rest, objects = transaction_tests.fixture()
-        result = transaction_tests.run(graphql, rest, objects)
+        result = transaction_tests.run(graphql, rest, objects, registry_path=path)
         assert result["registry_snapshot_verified"] is True
-        assert graphql.mutations == 1
+        assert result["source_readback_verified"] is True
+        assert result["payload_readback_verified"] is True
+        assert graphql.mutations == 1 and graphql.oid == transaction_tests.AFTER
+        assert result["enrollment_persisted"] is False
+        assert result["lease_reassignment_authorized"] is False
         _assert_no_authority(result)
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested"),
+    [
+        ("coordination/registry.json", "coordination/registry.json.bak"),
+        ("coordination/registry.json", "Coordination/registry.json"),
+        ("coordination/registry.json", "prefix/coordination/registry.json"),
+        ("coordination/é.json", "coordination/é.json"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_registry_path_must_match_exact_tree_entry_before_blob_or_cas(
+    endpoint, stored, requested, monkeypatch
+):
+    if endpoint == "audit":
+        monkeypatch.setattr(audit_tests, "PATH", stored)
+        api = audit_tests.FakeGitHub()
+        with pytest.raises(
+            ValueError, match="registry path must exist exactly once in Git tree"
+        ):
+            audit_tests.audit(api, registry_path=requested)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        monkeypatch.setattr(transaction_tests, "PATH", stored)
+        graphql, rest, objects = transaction_tests.fixture()
+        with pytest.raises(
+            ValueError, match="registry path must exist exactly once in Git tree"
+        ):
+            transaction_tests.run(graphql, rest, objects, registry_path=requested)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls

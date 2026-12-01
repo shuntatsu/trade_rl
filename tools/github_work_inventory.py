@@ -9,7 +9,7 @@ import re
 from typing import Any, TypeGuard
 
 from tools.agent_repo.coordination.github_state import parse_status_comment
-from tools.branch_hygiene import BranchInfo, GitHubApi
+from tools.branch_hygiene import BranchInfo, GitHubApi, _valid_open_pr_repository_name
 from tools.github_workflow_ref_guard import (
     _valid_branch_name,
     _validated_branch_names,
@@ -17,7 +17,6 @@ from tools.github_workflow_ref_guard import (
 )
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-_REPOSITORY_FULL_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _TASK_MARKER = "<!-- agent-coordination:"
 _MAX_TASK_ISSUE_COMMENTS = 1000
 
@@ -145,8 +144,7 @@ def _pull_identity(
     base_repo = _mapping(base.get("repo"), "PR base repository")
     base_full_name = base_repo.get("full_name")
     if (
-        type(base_full_name) is not str
-        or _REPOSITORY_FULL_NAME.fullmatch(base_full_name) is None
+        not _valid_open_pr_repository_name(base_full_name)
         or base_full_name.casefold() != repository.casefold()
     ):
         raise ValueError("PR base points at a different repository")
@@ -162,10 +160,7 @@ def _pull_identity(
     if head_repo is not None:
         head_repo = _mapping(head_repo, "PR head repository")
         head_full_name = head_repo.get("full_name")
-        if (
-            type(head_full_name) is not str
-            or _REPOSITORY_FULL_NAME.fullmatch(head_full_name) is None
-        ):
+        if not _valid_open_pr_repository_name(head_full_name):
             raise ValueError("PR head repository requires a native nonblank name")
         head_repository = head_full_name.casefold()
     head_ref = head.get("ref")
@@ -178,8 +173,10 @@ class GitHubWorkApi:
     """Read-only public adapter; the underlying shared client is not a security boundary."""
 
     def __init__(self, *, repository: str, token: str) -> None:
-        if type(repository) is not str:
-            raise ValueError("repository must be a native string")
+        if not _valid_open_pr_repository_name(repository):
+            raise ValueError(
+                "repository must be a native ASCII owner/name without dot segments"
+            )
         self._reader = GitHubApi(
             repository=repository, token=token, api_url="https://api.github.com"
         )
@@ -262,8 +259,10 @@ def build_inventory(
 ) -> dict[str, Any]:
     """Make a deterministic, non-authoritative snapshot. Never return delete eligibility."""
     repository = api.repository
-    if type(repository) is not str:
-        raise ValueError("repository must be a native string")
+    if not _valid_open_pr_repository_name(repository):
+        raise ValueError(
+            "repository must be a native ASCII owner/name without dot segments"
+        )
     default = api.repository_default_branch()
     if type(default) is not str or not default:
         raise ValueError("default branch must be a native nonempty string")

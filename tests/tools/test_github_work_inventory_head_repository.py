@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from tools.github_work_inventory import _pull_identity
+from tests.tools.test_github_work_inventory import FakeWorkApi
+from tools.github_work_inventory import GitHubWorkApi, _pull_identity, build_inventory
 
 _REPOSITORY = "shuntatsu/trade_rl"
 
@@ -76,6 +77,10 @@ def test_complete_head_repository_identity_is_preserved(
         "\u017fhuntatsu/trade_rl",
         "shuntatsu/trade_RL\t",
         "shuntatsu/../trade_rl",
+        "./.",
+        "../..",
+        "owner/.",
+        "../fork",
         "shuntatsu/\ud800",
     ),
 )
@@ -121,3 +126,28 @@ def test_native_ascii_repository_names_keep_local_and_fork_contract(
         expected_repository,
         "feature/current",
     )
+
+
+@pytest.mark.parametrize("name", ["./.", "../..", "owner/.", "../fork"])
+@pytest.mark.parametrize("endpoint", ("adapter", "inventory"))
+def test_inventory_rejects_invalid_target_before_transport(name, endpoint, monkeypatch):
+    if endpoint == "adapter":
+        with pytest.raises(ValueError, match="repository must"):
+            GitHubWorkApi(repository=name, token="fake")
+        return
+    api = FakeWorkApi()
+    api.repository = name
+
+    def forbidden():
+        pytest.fail("transport reached for invalid target")
+
+    monkeypatch.setattr(api, "repository_default_branch", forbidden)
+    with pytest.raises(ValueError, match="repository must"):
+        build_inventory(api)
+
+
+def test_inventory_rejects_malformed_fork_before_projection():
+    api = FakeWorkApi()
+    api.pull_rows = [_pr({"repo": {"full_name": "../.."}})]
+    with pytest.raises(ValueError, match="PR head repository"):
+        build_inventory(api, compare_prs=True)

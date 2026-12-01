@@ -79,18 +79,42 @@ def moving_block_mean_test(
     rng = np.random.default_rng(seed)
     means = np.empty(n_bootstrap, dtype=np.float64)
 
-    # Preserve the historical resample stream and arithmetic for valid inputs,
-    # but never publish an interval or p-value derived from overflow.
+    # Long multi-row blocks benefit from a per-call index scratch buffer;
+    # retain the cheap scalar path for short samples and singleton blocks.
+    # The representability guard also keeps start + offset within np.intp.
+    indices: np.ndarray | None = None
+    offsets: np.ndarray | None = None
+    n_blocks = (n_values + effective_block_size - 1) // effective_block_size
+    if (
+        n_values >= 128
+        and effective_block_size > 1
+        and n_values <= np.iinfo(np.intp).max // 2
+    ):
+        offsets = np.arange(effective_block_size, dtype=np.intp)
+        indices = np.empty((n_blocks, effective_block_size), dtype=np.intp)
+
+    # Preserve the historical scalar RNG call stream, exact sampled order,
+    # and float64 gather/mean reduction. Never publish overflowed statistics.
     with np.errstate(over="ignore", invalid="ignore"):
         for draw in range(n_bootstrap):
-            sampled: list[int] = []
-            while len(sampled) < n_values:
-                start = int(rng.integers(0, n_values))
-                sampled.extend(
-                    (start + offset) % n_values
-                    for offset in range(effective_block_size)
+            if indices is not None and offsets is not None:
+                starts = np.fromiter(
+                    (int(rng.integers(0, n_values)) for _ in range(n_blocks)),
+                    dtype=np.intp,
+                    count=n_blocks,
                 )
-            means[draw] = float(values[np.asarray(sampled[:n_values])].mean())
+                np.add(starts[:, None], offsets, out=indices)
+                np.remainder(indices, n_values, out=indices)
+                means[draw] = float(values[indices.ravel()[:n_values]].mean())
+            else:
+                sampled: list[int] = []
+                while len(sampled) < n_values:
+                    start = int(rng.integers(0, n_values))
+                    sampled.extend(
+                        (start + offset) % n_values
+                        for offset in range(effective_block_size)
+                    )
+                means[draw] = float(values[np.asarray(sampled[:n_values])].mean())
 
         if not np.isfinite(means).all():
             raise ValueError("bootstrap resampled means must be finite")

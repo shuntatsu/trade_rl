@@ -222,8 +222,9 @@ def test_new_invalid_row_retains_original_exception(
             assert a == b
 
 
+@pytest.mark.parametrize("kind", _KINDS)
 def test_log_reuse_reads_each_used_close_once_and_resets_after_gaps(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kind: FeatureKind
 ) -> None:
     close = np.arange(1.0, 13.0)
     present = np.ones(len(close), dtype=bool)
@@ -238,20 +239,42 @@ def test_log_reuse_reads_each_used_close_once_and_resets_after_gaps(
         return original(x)
 
     monkeypatch.setattr(math, "log", counted)
-    out = _events(FeatureKind.LINEAR_REGRESSION_SLOPE, close, 3, present, active)
+    # Independent window roster: trend windows span lookback rows,
+    # volatility windows span lookback + 1 rows. The baseline must log
+    # every element of every admitted window, including overlaps.
+    window = 3 if kind in _TREND else 4
+    windows = [
+        list(range(start, start + window))
+        for start in range(len(close) - window + 1)
+        if all(present[i] and active[i] for i in range(start, start + window))
+    ]
+    full_calls = [float(close[i]) for indices in windows for i in indices]
+    reused_calls = [
+        float(close[i]) for i in sorted({i for row in windows for i in row})
+    ]
+    assert len(full_calls) > len(reused_calls) == 9
+
+    out = _events(kind, close, 3, present, active)
     assert out[1].any()
-    assert seen == [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 8.0, 9.0, 10.0]
+    assert seen == reused_calls
+
     seen.clear()
-    _events(FeatureKind.LINEAR_REGRESSION_SLOPE, close, 99, present, active)
+    _events(kind, close, 99, present, active)
     assert seen == []
+
     seen.clear()
-    _events(FeatureKind.LINEAR_REGRESSION_SLOPE, close, 3, present, active)
-    assert seen == [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 8.0, 9.0, 10.0]
+    _exact(out, _events(kind, close, 3, present, active))
+    assert seen == reused_calls
+
+    # Prove the subclass control really executes the original path,
+    # rather than silently becoming a self-comparison of two fast paths.
     seen.clear()
-    _events(
-        FeatureKind.LINEAR_REGRESSION_SLOPE, close.astype("float32"), 3, present, active
-    )
-    assert len(seen) == 15  # five complete windows, each independently converted.
+    _exact(out, _events(kind, close, 3, present, active, original=True))
+    assert seen == full_calls
+
+    seen.clear()
+    _exact(out, _events(kind, close.astype("float32"), 3, present, active))
+    assert seen == full_calls
 
 
 @pytest.mark.parametrize("kind", _KINDS)

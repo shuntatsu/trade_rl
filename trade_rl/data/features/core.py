@@ -550,7 +550,12 @@ def calculate_feature_events(
     row_present: np.ndarray,
     active: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return feature events, validity and earliest source index for each event."""
+    """Return feature events, validity and earliest source index for each event.
+
+    Callers must keep input arrays and their aliases stable for the duration of
+    this synchronous calculation. This function neither synchronizes external
+    writers nor snapshots mutable input storage.
+    """
 
     arrays = (
         open_price,
@@ -665,6 +670,7 @@ def calculate_feature_events(
         logged_close: np.ndarray | None = None
 
         def close_log(start: int, stop: int) -> np.ndarray:
+            """Borrow one log window for read-only use in this iteration."""
             nonlocal logged_start, logged_close
             if not reuse_close_log:
                 return portable_log(close[start:stop])

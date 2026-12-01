@@ -12,7 +12,6 @@ from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.contracts._common import (
     contract_sha256,
     contract_sha256_tuple,
-    contract_text,
     contract_unique_enum_tuple,
 )
 from trade_rl.evaluation.experiments.errors import ContractViolationError
@@ -39,7 +38,7 @@ class EvidenceUse(StrEnum):
 
 
 def _canonical_ns_timestamp(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise ContractViolationError(
             f"{field} must use canonical nanosecond timestamp formatting"
         )
@@ -76,8 +75,12 @@ class ConsumedEvidence:
     uses: tuple[EvidenceUse, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.evidence_kind, EvidenceKind):
+        if type(self.evidence_kind) is not EvidenceKind:
             raise ContractViolationError("evidence_kind is unsupported")
+        if type(self.evidence_digest) is not str:
+            raise ContractViolationError(
+                "evidence_digest must be a native SHA-256 string"
+            )
         evidence_digest = contract_sha256(
             self.evidence_digest,
             field="evidence_digest",
@@ -94,6 +97,10 @@ class ConsumedEvidence:
             raise ContractViolationError(
                 "development_stop_exclusive must be strictly later than development_start"
             )
+        if type(self.uses) is not tuple:
+            raise ContractViolationError("uses must be a native tuple")
+        if any(type(item) is not EvidenceUse for item in self.uses):
+            raise ContractViolationError("uses contains an unsupported value")
         uses = cast(
             tuple[EvidenceUse, ...],
             contract_unique_enum_tuple(
@@ -120,9 +127,7 @@ class ConsumedEvidence:
 
     @classmethod
     def from_payload(cls, value: object) -> ConsumedEvidence:
-        if not isinstance(value, dict) or any(
-            not isinstance(key, str) for key in value
-        ):
+        if type(value) is not dict or any(type(key) is not str for key in value):
             raise ContractViolationError("consumed evidence must be a JSON object")
         expected = {
             "evidence_kind",
@@ -133,19 +138,20 @@ class ConsumedEvidence:
         }
         if set(value) != expected:
             raise ContractViolationError("consumed evidence keys differ from contract")
+        raw_kind = value["evidence_kind"]
+        if type(raw_kind) is not str:
+            raise ContractViolationError("evidence_kind must be a native string")
         try:
-            kind = EvidenceKind(
-                _payload_text(value["evidence_kind"], field="evidence_kind")
-            )
+            kind = EvidenceKind(raw_kind)
         except ValueError as error:
             raise ContractViolationError("evidence_kind is unsupported") from error
         raw_uses = value["uses"]
-        if not isinstance(raw_uses, list):
+        if type(raw_uses) is not list:
             raise ContractViolationError("uses must be an array")
+        if any(type(item) is not str for item in raw_uses):
+            raise ContractViolationError("uses must contain native strings")
         try:
-            uses = tuple(
-                EvidenceUse(_payload_text(item, field="uses")) for item in raw_uses
-            )
+            uses = tuple(EvidenceUse(item) for item in raw_uses)
         except ValueError as error:
             raise ContractViolationError(
                 "uses contains an unsupported value"
@@ -177,16 +183,23 @@ class StudyResearchContext:
     schema_version: str = "study_research_context_v1"
 
     def __post_init__(self) -> None:
+        raw_parents = self.parent_context_digests
+        if type(raw_parents) is not tuple:
+            raise ContractViolationError(
+                "parent_context_digests must be a tuple (native)"
+            )
+        if any(type(item) is not str for item in raw_parents):
+            raise ContractViolationError(
+                "parent_context_digests must contain native SHA-256 strings"
+            )
         parents = contract_sha256_tuple(
-            self.parent_context_digests,
+            raw_parents,
             field="parent_context_digests",
         )
         parents = tuple(sorted(parents))
-        if not isinstance(self.consumed_evidence, tuple):
-            raise ContractViolationError("consumed_evidence must be a tuple")
-        if any(
-            not isinstance(item, ConsumedEvidence) for item in self.consumed_evidence
-        ):
+        if type(self.consumed_evidence) is not tuple:
+            raise ContractViolationError("consumed_evidence must be a native tuple")
+        if any(type(item) is not ConsumedEvidence for item in self.consumed_evidence):
             raise ContractViolationError(
                 "consumed_evidence contains an unsupported value"
             )
@@ -198,8 +211,11 @@ class StudyResearchContext:
             raise ContractViolationError(
                 "consumed_evidence must contain unique evidence digests"
             )
-        schema_version = contract_text(self.schema_version, field="schema_version")
-        if schema_version != "study_research_context_v1":
+        schema_version = self.schema_version
+        if (
+            type(schema_version) is not str
+            or schema_version != "study_research_context_v1"
+        ):
             raise ContractViolationError("unsupported research context schema_version")
 
         object.__setattr__(self, "parent_context_digests", parents)
@@ -215,9 +231,7 @@ class StudyResearchContext:
 
     @classmethod
     def from_payload(cls, value: object) -> StudyResearchContext:
-        if not isinstance(value, dict) or any(
-            not isinstance(key, str) for key in value
-        ):
+        if type(value) is not dict or any(type(key) is not str for key in value):
             raise ContractViolationError("research_context must be a JSON object")
         expected = {
             "schema_version",
@@ -228,9 +242,9 @@ class StudyResearchContext:
             raise ContractViolationError("research_context keys differ from contract")
         raw_parents = value["parent_context_digests"]
         raw_consumed = value["consumed_evidence"]
-        if not isinstance(raw_parents, list):
+        if type(raw_parents) is not list:
             raise ContractViolationError("parent_context_digests must be an array")
-        if not isinstance(raw_consumed, list):
+        if type(raw_consumed) is not list:
             raise ContractViolationError("consumed_evidence must be an array")
         return cls(
             parent_context_digests=tuple(

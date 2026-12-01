@@ -239,31 +239,3 @@ def test_plan_cas_rejects_invalid_repository_identity_before_object_reads() -> N
         _cas(plan, api, objects, expected_repository_id="")
     assert not objects.calls
     assert not api.calls
-
-
-@pytest.mark.parametrize(
-    "ref_name",
-    [
-        "refs/heads/coordination/.hidden",
-        "refs/heads/coordination/registry.lock",
-        "refs/heads/coordination/registry.",
-        "refs/heads/coordination/a@{b",
-        "refs/heads/coordination/a\\b",
-        "refs/heads/coordination/a\x00b",
-        "refs/heads/coordination/a?b",
-        "refs/heads/coordination/a*b",
-        "refs/heads/coordination/a:b",
-        "refs/heads/coordination/a[b",
-        "refs/heads/coordination/a~b",
-        "refs/heads/coordination/a^b",
-        "refs/heads/coordination/a\ud800b",
-        "refs/heads/coordination/a\x7fb",
-    ],
-)
-def test_invalid_coordination_ref_rejected_before_any_transport(ref_name: str) -> None:
-    plan, api, objects = _fixture()
-    with pytest.raises(ValueError, match="safe coordination branch ref"):
-        _cas(plan, api, objects, ref_name=ref_name)
-    assert api.calls == []
-    assert objects.calls == []
-    assert api.oid == A

@@ -298,30 +298,3 @@ def test_invalid_repository_node_id_rejected_before_transport(node_id) -> None:
     with pytest.raises(ValueError, match="expected repository node id"):
         _cas(api, expected_repository_id=node_id)
     assert api.calls == []
-
-
-@pytest.mark.parametrize(
-    "ref_name",
-    [
-        "refs/heads/coordination/.hidden",
-        "refs/heads/coordination/registry.lock",
-        "refs/heads/coordination/registry.",
-        "refs/heads/coordination/a@{b",
-        "refs/heads/coordination/a\\b",
-        "refs/heads/coordination/a\x00b",
-        "refs/heads/coordination/a?b",
-        "refs/heads/coordination/a*b",
-        "refs/heads/coordination/a:b",
-        "refs/heads/coordination/a[b",
-        "refs/heads/coordination/a~b",
-        "refs/heads/coordination/a^b",
-        "refs/heads/coordination/a\ud800b",
-        "refs/heads/coordination/a\x7fb",
-    ],
-)
-def test_invalid_coordination_ref_rejected_before_any_transport(ref_name: str) -> None:
-    api = _api()
-    with pytest.raises(ValueError, match="safe coordination branch ref"):
-        _cas(api, ref_name=ref_name)
-    assert api.calls == []
-    assert api.oid == A

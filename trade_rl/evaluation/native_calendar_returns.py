@@ -65,6 +65,7 @@ def native_calendar_month_return_payload(
 def load_native_calendar_month_return_payload(
     dataset: MarketDataset, payload: Mapping[str, object]
 ) -> CalendarMonthReturnSeries:
+    """Decode a native dict of exact JSON wire members bound to the Dataset."""
     # Validate exact wire members before canonical JSON can normalize them.
     if (
         type(payload) is not dict

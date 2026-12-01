@@ -458,7 +458,29 @@ def test_calendar_month_return_decoder_requires_native_wire_members(mutation):
         payload["values"][0] = float("nan")
     else:
         pytest.fail(f"unknown mutation {mutation}")
-    with pytest.raises(ValueError):
+    if mutation in {
+        "root_key",
+        "root_proxy",
+        "root_subclass",
+        "schema_version",
+        "unknown_field",
+    }:
+        expected = "expected a calendar month return payload"
+    elif mutation.startswith("clock_"):
+        expected = "invalid calendar month execution clock payload"
+    elif mutation in {"wrong_close", "wrong_elapsed", "wrong_interval"}:
+        expected = "calendar month return payload does not match the Dataset interval"
+    elif mutation.startswith(("frequency_", "elapsed_")):
+        expected = (
+            "invalid exact annual frequency components"
+            if mutation.endswith(("_numerator", "_denominator"))
+            else "expected exact annual frequency payload"
+        )
+    elif mutation == "nan":
+        expected = "calendar month returns must be finite and greater than -1"
+    else:
+        expected = "invalid calendar month return payload"
+    with pytest.raises(ValueError, match=f"^{expected}$"):
         load_native_calendar_month_return_payload(dataset, payload)
 
 
@@ -525,34 +547,66 @@ def test_calendar_month_return_decoder_refuses_missing_field(_calendar_wire, fie
 
     dataset, payload = _calendar_wire
     del payload[field]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^expected a calendar month return payload$"):
         load_native_calendar_month_return_payload(dataset, payload)
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,expected",
     [
-        ("values", [float("inf"), 0.125]),
-        ("values", [-float("inf"), 0.125]),
-        ("closes_ns", []),
-        ("dataset_id", "0" * 64),
-        ("kind", "unknown"),
-        ("periods_per_year", {"numerator": 12, "denominator": 1}),
-        ("clock", {"kind": "utc_week", "fixed_seconds": None, "fixed_anchor_ns": None}),
-        ("start_index", -1),
-        ("clock", None),
-        ("clock", []),
-        ("clock", 0),
-        ("periods_per_year", None),
-        ("periods_per_year", []),
-        ("periods_per_year", 0),
-        ("elapsed_years", None),
-        ("elapsed_years", []),
-        ("elapsed_years", 0),
+        (
+            "values",
+            [float("inf"), 0.125],
+            "calendar month returns must be finite and greater than -1",
+        ),
+        (
+            "values",
+            [-float("inf"), 0.125],
+            "calendar month returns must be finite and greater than -1",
+        ),
+        ("closes_ns", [], "invalid calendar month return payload"),
+        ("closes_ns", [1], "invalid calendar month return payload"),
+        ("closes_ns", [1, 2, 3], "invalid calendar month return payload"),
+        ("closes_ns", [True, 2], "invalid calendar month return payload"),
+        ("dataset_id", 1, "invalid calendar month return payload"),
+        ("kind", 1, "invalid calendar month return payload"),
+        ("schema_version", 1, "expected a calendar month return payload"),
+        ("start_index", True, "invalid calendar month return payload"),
+        ("stop_index", True, "invalid calendar month return payload"),
+        (
+            "dataset_id",
+            "0" * 64,
+            "calendar month return payload does not match the Dataset interval",
+        ),
+        (
+            "kind",
+            "unknown",
+            "calendar month return payload does not match the Dataset interval",
+        ),
+        (
+            "periods_per_year",
+            {"numerator": 12, "denominator": 1},
+            "calendar month return payload does not match the Dataset interval",
+        ),
+        (
+            "clock",
+            {"kind": "utc_week", "fixed_seconds": None, "fixed_anchor_ns": None},
+            "invalid calendar month execution clock payload",
+        ),
+        ("start_index", -1, "invalid calendar month return start index"),
+        ("clock", None, "invalid calendar month execution clock payload"),
+        ("clock", [], "invalid calendar month execution clock payload"),
+        ("clock", 0, "invalid calendar month execution clock payload"),
+        ("periods_per_year", None, "expected exact annual frequency payload"),
+        ("periods_per_year", [], "expected exact annual frequency payload"),
+        ("periods_per_year", 0, "expected exact annual frequency payload"),
+        ("elapsed_years", None, "expected exact annual frequency payload"),
+        ("elapsed_years", [], "expected exact annual frequency payload"),
+        ("elapsed_years", 0, "expected exact annual frequency payload"),
     ],
 )
 def test_calendar_month_return_decoder_refuses_malformed_native_values(
-    _calendar_wire, field, value
+    _calendar_wire, field, value, expected
 ):
     from trade_rl.evaluation.native_calendar_returns import (
         load_native_calendar_month_return_payload,
@@ -560,22 +614,28 @@ def test_calendar_month_return_decoder_refuses_malformed_native_values(
 
     dataset, payload = _calendar_wire
     payload[field] = value
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=f"^{expected}$"):
         load_native_calendar_month_return_payload(dataset, payload)
 
 
-@pytest.mark.parametrize("empty", [False, True])
-def test_calendar_month_return_decoder_refuses_invalid_window(_calendar_wire, empty):
+@pytest.mark.parametrize("window", ["invalid_start", "empty", "partial_overrun"])
+def test_calendar_month_return_decoder_refuses_invalid_window(_calendar_wire, window):
     from trade_rl.evaluation.native_calendar_returns import (
         load_native_calendar_month_return_payload,
     )
 
     dataset, payload = _calendar_wire
-    if empty:
+    if window == "empty":
         payload["values"] = []
         payload["closes_ns"] = []
         payload["stop_index"] = payload["start_index"]
+        expected = "calendar month returns exceed the Dataset interval"
+    elif window == "partial_overrun":
+        payload["start_index"] = dataset.n_bars - 1
+        payload["stop_index"] = dataset.n_bars + 1
+        expected = "calendar month returns exceed the Dataset interval"
     else:
         payload["start_index"] = dataset.n_bars
-    with pytest.raises(ValueError):
+        expected = "invalid calendar month return start index"
+    with pytest.raises(ValueError, match=f"^{expected}$"):
         load_native_calendar_month_return_payload(dataset, payload)

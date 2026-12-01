@@ -105,6 +105,11 @@ def test_stateful_allows_known_order_with_later_eligibility_and_resume() -> None
         first.book, first.order_book, (), start_index=1, bars=1
     )
     assert second.fill_count == 1
+    assert [
+        event.processing_index
+        for event in second.order_events
+        if event.event_type in {"filled", "partially_filled"}
+    ] == [2]
     assert second.book.exact_quantities == (1,)
     assert second.book.portfolio_value == pytest.approx(1000.0)
 
@@ -128,8 +133,9 @@ def test_pending_fill_accepts_inclusive_time_bounds() -> None:
     assert final.remaining_quantity == 0.0
 
 
-def test_standalone_admission_refuses_negative_symbol_alias() -> None:
-    intent = replace(_domain_intent(), symbol_index=-1)
+@pytest.mark.parametrize("symbol", [-1, 1, 100])
+def test_standalone_admission_refuses_out_of_roster_symbol(symbol: int) -> None:
+    intent = replace(_domain_intent(), symbol_index=symbol)
     with pytest.raises(OrderAdmissionError, match="symbol is outside"):
         _evaluate(intent)
 
@@ -651,3 +657,108 @@ def test_admission_rejects_mismatched_multiplier_roster(multipliers) -> None:
     )
     with pytest.raises(OrderAdmissionError, match="contract_multipliers"):
         _evaluate(book=view)
+
+
+@pytest.mark.parametrize("field", ["trigger_index", "last_processed_index"])
+@pytest.mark.parametrize("source", ["previous", "updated"])
+def test_reconciliation_cancellation_uses_decision_not_execution_end(
+    field, source
+) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    previous = PendingOrder.from_intent(_intent(executor, 1.0))
+    if source == "previous":
+        previous = replace(previous, **{field: 2})
+        updated = previous.cancel(processing_index=2, reason="superseded")
+    elif field == "last_processed_index":
+        updated = previous.cancel(processing_index=2, reason="superseded")
+    else:
+        updated = replace(
+            previous.cancel(processing_index=0, reason="superseded"), trigger_index=2
+        )
+    state = OrderBookState.empty().add(previous).replace(updated)
+    with pytest.raises(OrderDomainError, match="pending.*start_index"):
+        execute_stateful_orders(
+            executor,
+            book,
+            state,
+            (),
+            start_index=0,
+            bars=4,
+            reconciliation_cancellations=((previous, updated),),
+        )
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+    assert state.active_orders == ()
+    assert state.terminal_orders[-1] is updated
+
+
+@pytest.mark.parametrize("source", ["previous", "updated"])
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("symbol_index", 1, "symbol is outside"),
+        ("symbol_index", _ClockTrap(0), "symbol is outside"),
+        ("submit_index", 2, "submission.*start_index"),
+        ("submit_index", _ClockTrap(0), "submit_index"),
+        ("eligible_index", _ClockTrap(3), "eligible_index"),
+        ("eligible_index", -1, "eligible_index"),
+        ("expiry_index", _ClockTrap(4), "expiry_index"),
+        ("expiry_index", 2, "expiry_index"),
+    ],
+)
+def test_reconciliation_validates_each_intent_before_transition_equality(
+    source, field, value, message
+) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    previous = PendingOrder.from_intent(
+        _intent(executor, 1.0, eligible_index=3, expiry_index=4)
+    )
+    updated = previous.cancel(processing_index=0, reason="superseded")
+    # Archive holds the authentic cancellation. The explicitly supplied pair
+    # is independently forged; validation must fail before equality or lookup.
+    state = OrderBookState.empty().add(previous).replace(updated)
+    if source == "previous":
+        previous = replace(previous, intent=replace(previous.intent, **{field: value}))
+    else:
+        updated = replace(updated, intent=replace(updated.intent, **{field: value}))
+    with pytest.raises(OrderDomainError, match=message):
+        execute_stateful_orders(
+            executor,
+            book,
+            state,
+            (),
+            start_index=0,
+            bars=4,
+            reconciliation_cancellations=((previous, updated),),
+        )
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+    assert state.active_orders == ()
+
+
+@pytest.mark.parametrize("value", [_ClockTrap(0), _LyingClock(2), True])
+def test_reconciliation_rejects_updated_trigger_hooks(value) -> None:
+    data = _market()
+    executor = _executor(data)
+    previous = PendingOrder.from_intent(_intent(executor, 1.0))
+    updated = replace(
+        previous.cancel(processing_index=0, reason="superseded"), trigger_index=value
+    )
+    state = OrderBookState.empty().add(previous).replace(updated)
+    book = _zero_book(data)
+    with pytest.raises(OrderDomainError, match="pending.*start_index"):
+        execute_stateful_orders(
+            executor,
+            book,
+            state,
+            (),
+            start_index=0,
+            bars=4,
+            reconciliation_cancellations=((previous, updated),),
+        )
+    assert book.exact_quantities == (0,)
+    assert state.terminal_orders[-1] is updated

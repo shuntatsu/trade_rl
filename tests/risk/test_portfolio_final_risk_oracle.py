@@ -249,3 +249,80 @@ def test_unlimited_diagnostics_still_describe_downstream_final_weights(downstrea
     assert result.portfolio_volatility == pytest.approx(math.sqrt(2) / 16)
     assert result.portfolio_beta == 0.125
     assert result.stress_loss == (0.125 if downstream == "stress" else 0.0)
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("minor_covariance", [False, True])
+def test_mixed_scale_normal_variance_preserved(mode, minor_covariance):
+    if minor_covariance:
+        target = np.array([0.3, 0.3])
+        covariance = np.array([[0.04, 1e-308], [1e-308, 0.04]])
+        expected = math.sqrt(0.0072)
+        liquidity = np.ones(2)
+    else:
+        target = np.array([0.5, -0.5])
+        covariance = np.eye(2)
+        expected = 0.5
+        liquidity = np.array([1.0, 1e-320])
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel(
+            PortfolioRiskConfig(max_position_to_market_notional=1.0)
+        ).constrain(
+            target,
+            portfolio_value=1.0,
+            market_notional=liquidity,
+            covariance=covariance,
+        )
+    assert result.portfolio_volatility == pytest.approx(expected, rel=1e-15, abs=0)
+    if not minor_covariance:
+        np.testing.assert_array_equal(result.weights, [0.5, -1e-320])
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("field", ["beta", "stress_losses"])
+@pytest.mark.parametrize("late", [False, True])
+def test_lost_linear_projection_fails_closed(mode, field, late):
+    target = np.array([1.0 if late else 1e-200])
+    kwargs = {field: np.array([1e-200])}
+    config = {}
+    if late:
+        if field == "beta":
+            kwargs["stress_losses"] = np.array([1e100])
+            config["max_stress_loss"] = 1e-100
+        else:
+            kwargs["beta"] = np.array([1e100])
+            config["max_abs_beta"] = 1e-100
+    else:
+        config["max_abs_beta" if field == "beta" else "max_stress_loss"] = 0.0
+    with np.errstate(all=mode), pytest.raises(ValueError, match="projection underflow"):
+        PortfolioRiskModel(PortfolioRiskConfig(**config)).constrain(
+            target, portfolio_value=1.0, market_notional=np.ones(1), **kwargs
+        )
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_exact_cancellation_and_normal_signed_linear_projection(mode):
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel().constrain(
+            np.array([1e-200, 1e-200]),
+            portfolio_value=1.0,
+            market_notional=np.ones(2),
+            covariance=np.array([[1.0, -1.0], [-1.0, 1.0]]),
+            beta=np.array([1e-200, -1e-200]),
+            stress_losses=np.array([1e-200, -1e-200]),
+        )
+        assert (
+            result.portfolio_volatility
+            == result.portfolio_beta
+            == result.stress_loss
+            == 0.0
+        )
+        result = PortfolioRiskModel().constrain(
+            np.array([-0.5, 1e-200]),
+            portfolio_value=1.0,
+            market_notional=np.ones(2),
+            beta=np.array([1.0, 1e-200]),
+            stress_losses=np.array([1.0, 1e-200]),
+        )
+        assert result.portfolio_beta == -0.5
+        assert result.stress_loss == 0.5

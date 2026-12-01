@@ -13,22 +13,45 @@ from trade_rl.artifacts.hashing import content_digest
 _TOLERANCE = 1e-12
 
 
+def _quadratic_projection(
+    weights: np.ndarray, covariance: np.ndarray
+) -> tuple[float, float]:
+    variance = float(weights @ covariance @ weights)
+    cancellation_scale = float(
+        np.sum(
+            np.abs(weights[:, None] * covariance * weights[None, :]),
+            dtype=np.float64,
+        )
+    )
+    return variance, cancellation_scale
+
+
 def _projected_variance(weights: np.ndarray, covariance: np.ndarray) -> float:
-    # Reject detected quadratic-form underflow instead of publishing a
-    # spurious zero diagnostic. Caller NumPy error modes are not policy.
+    # A minor underflowing term need not invalidate a normal-scale result.
+    # Recheck tiny results only on the exceptional path, using the exact
+    # binary64 inputs to distinguish genuine cancellation from lost variance.
+    underflow = False
     try:
         with np.errstate(over="ignore", invalid="ignore", under="raise"):
-            variance = float(weights @ covariance @ weights)
-            cancellation_scale = float(
-                np.sum(
-                    np.abs(weights[:, None] * covariance * weights[None, :]),
-                    dtype=np.float64,
-                )
-            )
-    except FloatingPointError as error:
-        raise ValueError("covariance projection underflow") from error
+            variance, cancellation_scale = _quadratic_projection(weights, covariance)
+    except FloatingPointError:
+        underflow = True
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            variance, cancellation_scale = _quadratic_projection(weights, covariance)
     if not math.isfinite(variance) or not math.isfinite(cancellation_scale):
         raise ValueError("covariance projection must be finite")
+    if underflow and abs(variance) <= np.finfo(np.float64).tiny:
+        exact_weights = tuple(Fraction(float(weight)) for weight in weights)
+        exact = sum(
+            (
+                left * Fraction(float(covariance[i, j])) * right
+                for i, left in enumerate(exact_weights)
+                for j, right in enumerate(exact_weights)
+            ),
+            Fraction(),
+        )
+        if Fraction(variance) != exact:
+            raise ValueError("covariance projection underflow")
 
     # The quadratic form uses two floating-point dot products. Bound only
     # cancellation-sized negatives using the sum of its actual term magnitudes.
@@ -43,10 +66,27 @@ def _projected_variance(weights: np.ndarray, covariance: np.ndarray) -> float:
 
 
 def _projected_exposure(weights: np.ndarray, vector: np.ndarray, *, name: str) -> float:
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        value = float(weights @ vector)
+    underflow = False
+    try:
+        with np.errstate(over="ignore", invalid="ignore", under="raise"):
+            value = float(weights @ vector)
+            # Check products on the tiny-result path as a dot-product
+            # implementation need not expose every individual underflow.
+            if abs(value) <= np.finfo(np.float64).tiny:
+                np.multiply(weights, vector)
+    except FloatingPointError:
+        underflow = True
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            value = float(weights @ vector)
     if not math.isfinite(value):
         raise ValueError(f"{name} projection must be finite")
+    if underflow and abs(value) <= np.finfo(np.float64).tiny:
+        exact = sum(
+            (Fraction(float(w)) * Fraction(float(v)) for w, v in zip(weights, vector)),
+            Fraction(),
+        )
+        if Fraction(value) != exact:
+            raise ValueError(f"{name} projection underflow")
     return value
 
 

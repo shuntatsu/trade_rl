@@ -46,7 +46,13 @@ def _contiguous_segments(mask: np.ndarray) -> tuple[tuple[int, int], ...]:
     )
 
 
-def _window_is_valid(mask: np.ndarray, start: int, stop: int) -> bool:
+def _window_is_valid(
+    mask: np.ndarray, start: int, stop: int, *, usable_start: int
+) -> bool:
+    # The caller is on a usable row and tracks the start of its contiguous
+    # usable run. Non-native slice indices retain the original slice semantics.
+    if type(start) is int:
+        return start >= usable_start
     return start >= 0 and bool(np.all(mask[start:stop]))
 
 
@@ -619,8 +625,10 @@ def calculate_feature_events(
         # Build it after the first usable log window, not during warm-up, and
         # retain at most one geometry for this invocation.
         trend_geometry: tuple[np.ndarray, float] | None = None
+        usable_start = 0
         for index in range(n_bars):
             if not usable[index]:
+                usable_start = index + 1
                 continue
             if kind is FeatureKind.BODY_RETURN:
                 values[index] = math.log(close[index] / open_price[index])
@@ -654,7 +662,9 @@ def calculate_feature_events(
                 source_start[index] = index
             elif kind in {FeatureKind.GAP_RETURN, FeatureKind.VOLUME_LOG_CHANGE}:
                 start = index - 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     if kind is FeatureKind.GAP_RETURN:
                         values[index] = math.log(open_price[index] / close[start])
                     else:
@@ -672,7 +682,9 @@ def calculate_feature_events(
                 FeatureKind.GARMAN_KLASS_VOLATILITY,
             }:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     log_range = portable_log(
                         high[start : index + 1] / low[start : index + 1]
                     )
@@ -697,7 +709,9 @@ def calculate_feature_events(
                 FeatureKind.VOLATILITY_OF_VOLATILITY,
             }:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     returns = np.diff(portable_log(close[start : index + 1]))
                     if kind is FeatureKind.DOWNSIDE_VOLATILITY:
                         sample = returns[returns < 0.0]
@@ -719,7 +733,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.RANGE_EXPANSION:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     prior = (high[start:index] - low[start:index]) / close[start:index]
                     current = (high[index] - low[index]) / close[index]
                     mean = float(portable_mean(prior))
@@ -731,7 +747,9 @@ def calculate_feature_events(
                 FeatureKind.TREND_R2,
             }:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     sample = portable_log(close[start : index + 1])
                     if trend_geometry is None or trend_geometry[0].size != sample.size:
                         x = np.arange(sample.size, dtype=np.float64)
@@ -767,7 +785,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.MFI:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     typical = (
                         high[start : index + 1]
                         + low[start : index + 1]
@@ -787,7 +807,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.CMF:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     spread = high[start : index + 1] - low[start : index + 1]
                     multiplier = np.divide(
                         2.0 * close[start : index + 1]
@@ -810,7 +832,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.VWAP_DISTANCE:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     typical = (
                         high[start : index + 1]
                         + low[start : index + 1]
@@ -830,7 +854,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.PRICE_VOLUME_CORRELATION:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     price_returns = np.diff(portable_log(close[start : index + 1]))
                     safe_volume = np.maximum(volume[start : index + 1], _EPSILON)
                     volume_changes = np.diff(portable_log(safe_volume))
@@ -856,7 +882,9 @@ def calculate_feature_events(
                 else:
                     start = index - 2 * spec.lookback
                     middle = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     denominator = float(portable_sum(volume[start + 1 : index + 1]))
                     if denominator <= _EPSILON:
                         values[index] = 0.0
@@ -882,7 +910,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.RELATIVE_VOLUME:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     mean = float(portable_mean(volume[start : index + 1]))
                     relative = 0.0 if mean <= _EPSILON else volume[index] / mean - 1.0
                     values[index] = math.tanh(relative)
@@ -890,13 +920,17 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.LOG_RETURN:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     values[index] = math.log(close[index] / close[start])
                     valid[index] = True
                     source_start[index] = start
             elif kind is FeatureKind.REALIZED_VOLATILITY:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     returns = np.diff(portable_log(close[start : index + 1]))
                     values[index] = float(math.sqrt(portable_mean(np.square(returns))))
                     valid[index] = True
@@ -919,7 +953,9 @@ def calculate_feature_events(
                 FeatureKind.BOLLINGER_BANDWIDTH,
             }:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     sample = close[start : index + 1]
                     mean = float(portable_mean(sample))
                     std = float(portable_std(sample))
@@ -937,7 +973,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind in {FeatureKind.STOCHASTIC_K, FeatureKind.WILLIAMS_R}:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     highest = float(np.max(high[start : index + 1]))
                     lowest = float(np.min(low[start : index + 1]))
                     spread = highest - lowest
@@ -953,7 +991,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.CCI:
                 start = index - spec.lookback + 1
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     typical = (
                         high[start : index + 1]
                         + low[start : index + 1]
@@ -971,7 +1011,9 @@ def calculate_feature_events(
                     source_start[index] = start
             elif kind is FeatureKind.OBV_SLOPE:
                 start = index - spec.lookback
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     denominator = float(portable_sum(volume[start + 1 : index + 1]))
                     values[index] = (
                         0.0
@@ -991,7 +1033,9 @@ def calculate_feature_events(
                 # Causal lagging-span comparison with the close 26 rows ago;
                 # the whole window [t - 26, t] must be usable (no bridging).
                 start = index - ICHIMOKU_LEGACY_CHIKOU_LAG
-                if _window_is_valid(usable, start, index + 1):
+                if _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     values[index] = _chikou_value(
                         float(close[index]), float(close[start])
                     )
@@ -1010,7 +1054,9 @@ def calculate_feature_events(
                     FeatureKind.ICHIMOKU_KIJUN_DISTANCE: _ICHIMOKU_KIJUN,
                 }.get(kind, _ICHIMOKU_SENKOU_B)
                 start = index - required + 1
-                if not _window_is_valid(usable, start, index + 1):
+                if not _window_is_valid(
+                    usable, start, index + 1, usable_start=usable_start
+                ):
                     continue
                 tenkan = _ichimoku_line(
                     high, low, index - _ICHIMOKU_TENKAN + 1, index + 1

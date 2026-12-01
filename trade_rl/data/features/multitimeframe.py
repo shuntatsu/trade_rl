@@ -36,8 +36,23 @@ def _utc_datetime64(value: datetime) -> np.datetime64:
 
 def _validate_regular_native_series(raw: RawMarketSeries, timeframe: str) -> None:
     expected_step = int(round(timeframe_hours(timeframe) * _NS_PER_HOUR))
-    timestamps = raw.timestamps.astype("datetime64[ns]").astype(np.int64)
-    if timestamps.size >= 2 and np.any(np.diff(timestamps) != expected_step):
+    # RawMarketSeries stores exact, immutable native-endian datetime64[ns].
+    # Check the stored invariant instead of casting potentially corrupted data.
+    stored = raw.timestamps
+    if (
+        type(stored) is not np.ndarray
+        or stored.dtype != np.dtype("datetime64[ns]")
+        or stored.ndim != 1
+        or not stored.size
+        or np.any(np.isnat(stored))
+    ):
+        raise ValueError(
+            "native market timestamps must be finite, nonempty datetime64[ns]"
+        )
+    timestamps = stored.view(np.int64)
+    if np.any(timestamps[1:] <= timestamps[:-1]) or np.any(
+        np.diff(timestamps) != expected_step
+    ):
         raise ValueError(
             f"native {timeframe} market series must be complete and exactly regular"
         )

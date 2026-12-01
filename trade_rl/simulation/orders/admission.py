@@ -11,7 +11,13 @@ from typing import Protocol
 import numpy as np
 
 from trade_rl.simulation.accounting import BookState
-from trade_rl.simulation.orders.model import OrderIntent, OrderType
+from trade_rl.simulation.orders.model import (
+    OrderDomainError,
+    OrderIntent,
+    OrderType,
+    _require_order_symbol,
+    _validate_intent_clock,
+)
 from trade_rl.simulation.quantities import (
     accepted_fill_quantity,
     exact_quantity,
@@ -290,12 +296,20 @@ class OrderAdmissionPolicy:
 
         prices = np.asarray(reference_prices, dtype=np.float64).reshape(-1)
         quantities = np.asarray(book.quantities, dtype=np.float64).reshape(-1)
-        multipliers = np.asarray(book.contract_multipliers, dtype=np.float64).reshape(
-            -1
-        )
+        raw_multipliers = book.contract_multipliers
+        if raw_multipliers is None:
+            raise OrderAdmissionError("contract_multipliers must be present")
+        multipliers = np.asarray(raw_multipliers, dtype=np.float64).reshape(-1)
+        if (
+            multipliers.shape != quantities.shape
+            or not np.isfinite(multipliers).all()
+            or np.any(multipliers <= 0.0)
+        ):
+            raise OrderAdmissionError(
+                "contract_multipliers must match book symbols and be finite and positive"
+            )
         if (
             prices.shape != quantities.shape
-            or multipliers.shape != quantities.shape
             or prices.size == 0
             or not np.isfinite(prices).all()
             or np.any(prices <= 0.0)
@@ -303,14 +317,17 @@ class OrderAdmissionPolicy:
             raise OrderAdmissionError(
                 "reference_prices must match book symbols and be finite"
             )
-        if intent.symbol_index >= quantities.size:
-            raise OrderAdmissionError("order symbol is outside the book")
-        if (
-            isinstance(processing_index, bool)
-            or not isinstance(processing_index, int)
-            or processing_index < 0
-        ):
-            raise OrderAdmissionError("processing_index must be a non-negative integer")
+        try:
+            _require_order_symbol(intent.symbol_index, quantities.size)
+            if type(processing_index) is not int or processing_index < 0:
+                raise OrderDomainError(
+                    "processing_index must be a non-negative integer"
+                )
+            _validate_intent_clock(
+                intent.submit_index, intent.eligible_index, intent.expiry_index
+            )
+        except OrderDomainError as error:
+            raise OrderAdmissionError(str(error)) from error
         if intent.dataset_id != self.expected_dataset_id or (
             intent.execution_policy_digest != self.expected_execution_policy_digest
         ):

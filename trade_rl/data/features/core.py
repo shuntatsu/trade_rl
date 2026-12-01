@@ -681,8 +681,40 @@ def calculate_feature_events(
             and type(close) is np.ndarray
             and close.dtype == np.dtype(np.float64)
         )
+        reuse_pv_log = (
+            kind is FeatureKind.PRICE_VOLUME_CORRELATION
+            and reuse_close_log
+            and type(volume) is np.ndarray
+            and volume.dtype == np.dtype(np.float64)
+        )
         logged_start = -1
         logged_close: np.ndarray | None = None
+        volume_log_start = -1
+        logged_volume: np.ndarray | None = None
+
+        def volume_log(start: int, stop: int) -> np.ndarray:
+            """Borrow one floored-volume log window for this iteration."""
+            nonlocal volume_log_start, logged_volume
+            if (
+                reuse_pv_log
+                and logged_volume is not None
+                and start == volume_log_start + 1
+                and logged_volume.size == stop - start
+            ):
+                newest = float(volume[stop - 1])
+                if math.isfinite(newest):
+                    logged_volume[:-1] = logged_volume[1:]
+                    logged_volume[-1] = math.log(max(newest, _EPSILON))
+                    volume_log_start = start
+                    return logged_volume
+            # Keep the original floor, whole-window validation and warning
+            # order for first/gapped windows and any nonfinite entering value.
+            # In particular, negative infinity is floored, not rejected here.
+            sample = portable_log(np.maximum(volume[start:stop], _EPSILON))
+            if reuse_pv_log:
+                logged_volume = sample
+                volume_log_start = start
+            return sample
 
         def close_log(start: int, stop: int) -> np.ndarray:
             """Borrow one log window for read-only use in this iteration."""
@@ -940,9 +972,12 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    price_returns = np.diff(portable_log(close[start : index + 1]))
-                    safe_volume = np.maximum(volume[start : index + 1], _EPSILON)
-                    volume_changes = np.diff(portable_log(safe_volume))
+                    price_returns = np.diff(
+                        close_log(start, index + 1)
+                        if reuse_pv_log
+                        else portable_log(close[start : index + 1])
+                    )
+                    volume_changes = np.diff(volume_log(start, index + 1))
                     price_variance = portable_variance(price_returns)
                     if math.sqrt(price_variance) <= _EPSILON:
                         values[index] = 0.0

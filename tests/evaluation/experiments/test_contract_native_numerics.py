@@ -12,6 +12,7 @@ from trade_rl.evaluation.experiments.errors import (
     ArtifactIntegrityError,
     ContractViolationError,
 )
+from trade_rl.risk import PreTradeRiskConfig
 
 
 class _FloatAlias(float):
@@ -100,3 +101,45 @@ def test_native_number_rejection_preserved(value, reader):
     else:
         with pytest.raises(ContractViolationError, match="gross_budget"):
             replace(config, gross_budget=value)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_gross",
+        "max_abs_weight",
+        "max_turnover",
+        "drawdown_start",
+        "drawdown_stop",
+        "fail_closed_tolerance",
+    ],
+)
+@pytest.mark.parametrize("value", [_FloatAlias(-1.0), _IntTrap(-1)])
+def test_nested_pretrade_risk_reader_rejects_numeric_hooks(field, value):
+    # Exercise the full Run codec, not just its primitive float helper.
+    config = replace(_config(7), pretrade_risk_config=PreTradeRiskConfig())
+    payload = config.to_payload()
+    payload["pretrade_risk_config"][field] = value
+    with pytest.raises(
+        ArtifactIntegrityError, match="config.pretrade_risk_config is invalid"
+    ) as caught:
+        _resolved_from_payload(payload, field="config")
+    assert isinstance(caught.value.__cause__, ArtifactIntegrityError)
+    assert str(caught.value.__cause__) == (
+        f"config.pretrade_risk_config.{field} must be numeric"
+    )
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+@pytest.mark.parametrize("max_turnover", [None, 1.0])
+def test_native_pretrade_risk_reader_preserves_payload(version, max_turnover):
+    config = replace(
+        _config(version),
+        pretrade_risk_config=PreTradeRiskConfig(max_turnover=max_turnover),
+    )
+    payload = config.to_payload()
+    restored = _resolved_from_payload(
+        json.loads(json.dumps(payload, allow_nan=False)), field="config"
+    )
+    assert restored.to_payload() == payload
+    assert restored.digest == config.digest

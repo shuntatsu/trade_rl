@@ -224,3 +224,50 @@ def test_bootstrap_read_refuses_source_changed_after_bytes_read(
         assert not source.exists()
     else:
         assert source.read_bytes() == replacement
+
+
+@pytest.mark.parametrize(("label", "reader"), _READERS)
+def test_bootstrap_read_bounds_concurrent_file_growth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    reader: Callable[[Path], object],
+) -> None:
+    """Detect concurrent growth without buffering the entire appended suffix."""
+    source = tmp_path / "published.json"
+    original = json.dumps(_valid_payload()).encode()
+    source.write_bytes(original)
+    appended = b" " * (128 * 1024)
+    real_fdopen = verified_file.os.fdopen
+    initial = source.stat()
+    observed: list[int] = []
+
+    class GrowingRead:
+        def __init__(self, handle: BinaryIO) -> None:
+            self.handle = handle
+
+        def fileno(self) -> int:
+            return self.handle.fileno()
+
+        def read(self, size: int = -1) -> bytes:
+            with source.open("ab") as writer:
+                writer.write(appended)
+            raw = self.handle.read(size)
+            observed.append(len(raw))
+            return raw
+
+    @contextmanager
+    def growing_fdopen(fd: int, *args: object, **kwargs: object) -> Iterator[object]:
+        with real_fdopen(fd, *args, **kwargs) as handle:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) == (initial.st_dev, initial.st_ino):
+                yield GrowingRead(handle)
+            else:
+                yield handle
+
+    monkeypatch.setattr(verified_file.os, "fdopen", growing_fdopen)
+    with pytest.raises(ValueError, match=f"{label} changed during read"):
+        reader(source)
+
+    assert source.stat().st_size == len(original) + len(appended)
+    assert observed == [len(original) + 1]

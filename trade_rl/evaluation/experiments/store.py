@@ -823,6 +823,8 @@ class StudyStore:
                 ) != inspected_identity:
                     raise ArtifactIntegrityError("Study artifact changed during read")
                 encoded = handle.read()
+                if len(encoded) != inspected.st_size:
+                    raise ArtifactIntegrityError("Study artifact changed during read")
                 finished = os.fstat(handle.fileno())
                 try:
                     visible = os.stat(target, follow_symlinks=False)

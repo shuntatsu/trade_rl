@@ -245,7 +245,7 @@ class StudyPlan:
                     "controlled_study_plan_v2 requires both final evaluation fields"
                 )
         elif schema_version == "controlled_study_plan_v3":
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v3 requires research_context"
                 )
@@ -271,7 +271,7 @@ class StudyPlan:
                 raise ContractViolationError(
                     "controlled_study_plan_v5 requires both final evaluation fields"
                 )
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v5 requires research_context"
                 )
@@ -284,7 +284,7 @@ class StudyPlan:
                 raise ContractViolationError(
                     "controlled_study_plan_v6 requires both final evaluation fields"
                 )
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v6 requires research_context"
                 )

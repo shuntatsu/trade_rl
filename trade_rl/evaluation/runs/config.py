@@ -205,10 +205,11 @@ class CandidateRunConfig:
             and self.ppo_observation_schema != PPO_OBSERVATION_SCHEMA_V3
         ):
             raise ValueError("PPO minimum hold requires the age-aware observation")
-        if not isinstance(self.ppo_settle_terminal_position, bool):
+        if type(self.ppo_settle_terminal_position) is not bool:
             raise ValueError("ppo_settle_terminal_position must be boolean")
-        if self.pretrade_risk_config is not None and not isinstance(
-            self.pretrade_risk_config, PreTradeRiskConfig
+        if (
+            self.pretrade_risk_config is not None
+            and type(self.pretrade_risk_config) is not PreTradeRiskConfig
         ):
             raise ValueError(
                 "pretrade_risk_config must be a PreTradeRiskConfig or null"
@@ -504,7 +505,7 @@ def parse_candidate_run_config(raw: Mapping[str, object]) -> CandidateRunConfig:
     if not isinstance(observation_schema, str):
         raise ValueError("unsupported PPO observation schema")
     settle_terminal_position = raw.get("ppo_settle_terminal_position", False)
-    if not isinstance(settle_terminal_position, bool):
+    if type(settle_terminal_position) is not bool:
         raise ValueError("ppo_settle_terminal_position must be boolean")
     supervised_forecast_horizon_hours = raw.get("supervised_forecast_horizon_hours", 24)
     risk_payload = raw.get("pretrade_risk_config")
@@ -542,7 +543,7 @@ def parse_candidate_run_config(raw: Mapping[str, object]) -> CandidateRunConfig:
             raise ValueError(
                 "pretrade_risk_config.max_turnover must be numeric or null"
             )
-        if not isinstance(risk_payload["emergency_turnover_override"], bool):
+        if type(risk_payload["emergency_turnover_override"]) is not bool:
             raise ValueError(
                 "pretrade_risk_config.emergency_turnover_override must be boolean"
             )

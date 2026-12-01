@@ -377,7 +377,7 @@ class CanonicalM2BootstrapConfig:
                 or self.final_evaluation_stop_exclusive is None
             ):
                 raise ValueError("v4 bootstrap config requires final evaluation window")
-            if not isinstance(self.research_context, StudyResearchContext):
+            if type(self.research_context) is not StudyResearchContext:
                 raise ValueError("v4 bootstrap config requires research_context")
         elif self.schema_version in {_SCHEMA_VERSION_V5, _SCHEMA_VERSION_V6}:
             if self.execution_economics is None:
@@ -387,7 +387,7 @@ class CanonicalM2BootstrapConfig:
                 or self.final_evaluation_stop_exclusive is None
             ):
                 raise ValueError("v5 bootstrap config requires final evaluation window")
-            if not isinstance(self.research_context, StudyResearchContext):
+            if type(self.research_context) is not StudyResearchContext:
                 raise ValueError("v5 bootstrap config requires research_context")
             required_protocol = (
                 StudyProtocol.PPO_SHARED_CASH_HOLDING_DURATION
@@ -403,13 +403,14 @@ class CanonicalM2BootstrapConfig:
             and self.study_protocol is not None
         ):
             raise ValueError("study_protocol requires v5 or v6 bootstrap config")
-        if self.execution_economics is not None and not isinstance(
-            self.execution_economics, ExecutionEconomicsProfile
+        if (
+            self.execution_economics is not None
+            and type(self.execution_economics) is not ExecutionEconomicsProfile
         ):
             raise ValueError("execution_economics must be an ExecutionEconomicsProfile")
         if self.market is not BinanceMarket.USDS_M:
             raise ValueError("canonical M2 bootstrap supports only usds-m")
-        if not isinstance(self.baseline, CandidateRunConfig):
+        if type(self.baseline) is not CandidateRunConfig:
             raise ValueError("baseline must be a CandidateRunConfig")
         if (
             self.baseline.ppo_training_layout != PPO_TRAINING_LAYOUT_SEQUENTIAL

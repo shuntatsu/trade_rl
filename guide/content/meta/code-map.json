@@ -73,7 +73,7 @@
       "id": "ppo-holding-study-plan",
       "symbol": "trade_rl.evaluation.experiments.contracts.study.StudyPlan",
       "kind": "class",
-      "source_sha256": "7f4ba435c976c43b89f108b8adc6bba8c0e398f7a7f5ebffa428dcea9fa4b6c3",
+      "source_sha256": "7e592527dee6bca8a36a1e6c12e6ab9a98b216fc5b068070d8f72b5658adc567",
       "label_ja": "比較protocolとrisk条件を固定するStudyPlan",
       "description_ja": "PPO保有期間protocol identity、horizon/seed/selection条件、完全一致のrisk profileを結果を見る前に不変Studyへbindし、canonical Studyのsupervised予測期間は24時間に固定します。",
       "variables": [],

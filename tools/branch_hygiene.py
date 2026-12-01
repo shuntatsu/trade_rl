@@ -184,9 +184,7 @@ class GitHubApi:
                 raise RuntimeError("pull request base repository is missing")
             base_repository = base_repo.get("full_name")
             if (
-                type(base_repository) is not str
-                or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", base_repository)
-                is None
+                not _valid_open_pr_repository_name(base_repository)
                 or base_repository.casefold() != self._repository.casefold()
             ):
                 raise RuntimeError("pull request base repository does not match target")
@@ -210,11 +208,7 @@ class GitHubApi:
                 if not isinstance(head_repo, dict):
                     raise RuntimeError("pull request head repository is malformed")
                 full_name = head_repo.get("full_name")
-                if (
-                    type(full_name) is not str
-                    or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name)
-                    is None
-                ):
+                if not _valid_open_pr_repository_name(full_name):
                     raise RuntimeError("pull request head repository name is malformed")
                 head_repository = full_name.casefold()
             if head_repository == self._repository.casefold():
@@ -512,6 +506,15 @@ def reachable_commits(shas: Iterable[str]) -> frozenset[str]:
     if process.returncode != 0:
         raise RuntimeError(f"git rev-list failed: {process.stderr.strip()}")
     return frozenset(line for line in process.stdout.splitlines() if line)
+
+
+def _valid_open_pr_repository_name(value: object) -> TypeGuard[str]:
+    """Accept a native ASCII owner/name, not URL dot segments."""
+    return (
+        type(value) is str
+        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is not None
+        and all(part not in {".", ".."} for part in value.split("/"))
+    )
 
 
 def _is_nonzero_oid(value: object) -> TypeGuard[str]:

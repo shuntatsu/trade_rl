@@ -67,6 +67,10 @@ def _api(
         {"repo": {"full_name": " \t"}},
         {"repo": {"full_name": "shuntatsu/trade_rl "}},
         {"repo": {"full_name": "shuntatsu//trade_rl"}},
+        {"repo": {"full_name": "./."}},
+        {"repo": {"full_name": "../.."}},
+        {"repo": {"full_name": "other/."}},
+        {"repo": {"full_name": "../fork"}},
         {"repo": {"full_name": "\u017fhuntatsu/trade_rl"}},
     ],
 )
@@ -303,6 +307,7 @@ def test_invalid_base_repository_aborts(monkeypatch, name):
         "mixed-case-base",
         "foreign-head",
         "malformed-page",
+        "dot-head",
     ],
 )
 def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
@@ -339,6 +344,8 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
         last["head"]["repo"] = {"full_name": "SHUNTATSU/Trade_RL"}
     elif case == "malformed-head":
         del last["head"]["repo"]
+    elif case == "dot-head":
+        last["head"]["repo"] = {"full_name": "../.."}
     elif case == "mixed-case-base":
         last = row(101, base_repo="SHUNTATSU/Trade_RL", base_ref=_BRANCH)
     closed = row(102, head_repo=_REPO)
@@ -409,6 +416,7 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
             "mixed-case-base": "PR/workflow/protection changed before retirement",
             "malformed-head": "pull request head repository is missing",
             "malformed-page": "GitHub API pulls did not return a list",
+            "dot-head": "pull request head repository name is malformed",
         }[case]
         with pytest.raises(RuntimeError, match=f"^{expected}$"):
             apply()

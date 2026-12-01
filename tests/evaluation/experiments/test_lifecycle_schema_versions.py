@@ -9,10 +9,19 @@ from pathlib import Path
 
 import pytest
 
+from tests.evaluation.experiments.test_failure import _defined_experiment
 from tests.evaluation.experiments.test_workflow import _with_baseline
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.evaluation.experiments import freeze_study, inspect_study
+from trade_rl.evaluation.experiments import (
+    compare_experiment,
+    decide_experiment,
+    freeze_study,
+    inspect_study,
+    record_experiment_failure,
+    run_experiment,
+    verify_experiment,
+)
 from trade_rl.evaluation.experiments.codec import (
     _candidate_config_payload,
     _decision_from_payload,
@@ -41,6 +50,31 @@ from trade_rl.evaluation.experiments.errors import (
 )
 
 from .test_contracts import resolved_config
+
+# Literal compatibility vectors captured from the pre-fix baseline
+# 082a1c9bf8595f8ad0c8f863bf43ac194f0b66a5, not the current serializer.
+_V1_DIGESTS = {
+    "ExperimentDefinition": (
+        "controlled_experiment_definition_v1",
+        "8924008b292e60d8adc14f4ae58237ea12b71d8011bcb7cc635f03f7428e6bf2",
+    ),
+    "ControlledVerification": (
+        "controlled_verification_v1",
+        "8bdcec80d16ac131a9899434f5d5d4bd0517f347a54672d89c1f55d363a3b217",
+    ),
+    "ExperimentDecision": (
+        "controlled_experiment_decision_v1",
+        "7c65bbf315151f6430adf8f673ca20220f781fa4dbe9c2087965018392f06aa6",
+    ),
+    "ExperimentFailure": (
+        "controlled_experiment_failure_v1",
+        "17a11777cda8c8819d73989b9708945442ddf336466b072b0137fe58eb6dc872",
+    ),
+    "StudyFreeze": (
+        "controlled_study_freeze_v1",
+        "43f79454ce97cb3888c9c5beb31765d6faf6f4243fd148041b84c897d6b391db",
+    ),
+}
 
 
 def _records():
@@ -125,8 +159,12 @@ def test_lifecycle_schema_unknown_rejected_by_constructor(record, reader, error)
 def test_lifecycle_schema_unknown_rejected_by_reader(record, reader, error):
     payload = json.loads(canonical_json_bytes(record.to_payload()))
     payload["schema_version"] = record.schema_version.removesuffix("v1") + "v999"
-    with pytest.raises(ArtifactIntegrityError, match="schema|violates"):
+    # No record contains its own digest; all upstream references are unchanged.
+    # Check the cause so an unrelated lineage/digest rejection cannot pass.
+    with pytest.raises(ArtifactIntegrityError) as raised:
         reader(payload)
+    assert type(raised.value.__cause__) is error
+    assert str(raised.value.__cause__) == f"unsupported {type(record).__name__} schema"
 
 
 @pytest.mark.parametrize(
@@ -138,7 +176,10 @@ def test_lifecycle_schema_v1_preserves_canonical_identity(record, reader, error)
     payload = canonical_json_bytes(record.to_payload())
     decoded = reader(json.loads(payload))
     assert canonical_json_bytes(decoded.to_payload()) == payload
-    assert decoded.digest == record.digest
+    schema, digest = _V1_DIGESTS[type(record).__name__]
+    assert record.schema_version == schema
+    assert decoded.schema_version == schema
+    assert record.digest == decoded.digest == digest
 
 
 @pytest.mark.parametrize(
@@ -172,5 +213,99 @@ def test_public_inspection_rejects_unknown_freeze_schema(
     path.write_bytes(canonical_json_bytes(payload))
     with pytest.raises(
         ArtifactIntegrityError, match="freeze.json violates StudyFreeze contract"
-    ):
+    ) as raised:
         inspect_study(root)
+    assert type(raised.value.__cause__) is ContractViolationError
+    assert str(raised.value.__cause__) == "unsupported StudyFreeze schema"
+
+
+@pytest.mark.parametrize(
+    "record,reader,error",
+    _records(),
+    ids=("definition", "verification", "decision", "failure", "freeze"),
+)
+@pytest.mark.parametrize(
+    "invalid",
+    [None, 1, True, [], {}, "", " v1"],
+    ids=["null", "int", "bool", "array", "object", "empty", "foreign"],
+)
+def test_lifecycle_schema_invalid_json_types(record, reader, error, invalid):
+    payload = json.loads(canonical_json_bytes(record.to_payload()))
+    payload["schema_version"] = invalid
+    with pytest.raises(ArtifactIntegrityError) as raised:
+        reader(payload)
+    expected = (
+        f"unsupported {type(record).__name__} schema"
+        if invalid == " v1"
+        else "schema_version must be a non-empty string"
+    )
+    # The failure decoder only wraps ContractViolationError; its primitive
+    # JSON string validation raises ArtifactIntegrityError directly. Other
+    # decoders wrap that error in a record-specific integrity error.
+    if isinstance(record, ExperimentFailure) and invalid != " v1":
+        assert raised.value.__cause__ is None
+        assert str(raised.value) == expected
+    else:
+        assert str(raised.value.__cause__) == expected
+
+
+@pytest.mark.parametrize(
+    "record,reader,error",
+    _records(),
+    ids=("definition", "verification", "decision", "failure", "freeze"),
+)
+def test_lifecycle_schema_missing_field(record, reader, error):
+    payload = json.loads(canonical_json_bytes(record.to_payload()))
+    del payload["schema_version"]
+    with pytest.raises(
+        ArtifactIntegrityError,
+        match="keys differ from contract: missing=.*schema_version",
+    ):
+        reader(payload)
+
+
+@pytest.mark.parametrize(
+    ("filename", "contract"),
+    [
+        ("definition.json", "ExperimentDefinition"),
+        ("verification.json", "ControlledVerification"),
+        ("decision.json", "ExperimentDecision"),
+        ("failure.json", "ExperimentFailure"),
+    ],
+)
+def test_public_inspection_rejects_unknown_experiment_record_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, contract: str
+) -> None:
+    root, dataset_root, _, _ = _defined_experiment(tmp_path, monkeypatch)
+    now = datetime(2026, 9, 9, tzinfo=UTC)
+    # Build only as far as the record under test. No later record depends on its
+    # digest; all other identity references therefore remain valid on corruption.
+    if filename == "failure.json":
+        record_experiment_failure(
+            root, 1, reason="synthetic failure", recorded_by="tester", recorded_at=now
+        )
+    elif filename in {"verification.json", "decision.json"}:
+        run_experiment(root, 1, dataset_root=dataset_root)
+        verify_experiment(root, 1)
+        if filename == "decision.json":
+            compare_experiment(root, 1)
+            decide_experiment(
+                root,
+                1,
+                decision=ExperimentDecisionKind.KEEP_BASELINE,
+                rationale="synthetic decision",
+                decided_by="tester",
+                decided_at=now,
+            )
+    assert inspect_study(root).experiment_sequences == (1,)
+    path = root / "experiments" / "0001" / filename
+    original = path.read_bytes()
+    payload = json.loads(original)
+    payload["schema_version"] = _V1_DIGESTS[contract][0].removesuffix("v1") + "v999"
+    path.write_bytes(canonical_json_bytes(payload))
+    with pytest.raises(ArtifactIntegrityError) as raised:
+        inspect_study(root)
+    assert str(raised.value.__cause__) == f"unsupported {contract} schema"
+    assert path.read_bytes() == canonical_json_bytes(payload)
+    path.write_bytes(original)
+    assert inspect_study(root).experiment_sequences == (1,)

@@ -155,4 +155,17 @@ def test_manifest_reader_preserves_native_digest_identity(
     (tmp_path / "bootstrap-manifest.json").write_text(
         json.dumps(payload), encoding="utf-8"
     )
-    assert _inspect_manifest(tmp_path) == payload
+    actual = _inspect_manifest(tmp_path)
+    assert actual == payload
+    for field in (
+        *_MANIFEST_DIGEST_FIELDS,
+        "schema_version",
+        "dataset_artifact_schema",
+    ):
+        assert type(actual[field]) is str
+    if version == 2:
+        assert type(actual["vision_resolution_digest"]) is str
+    assert type(actual["raw_source_roster"]) is list
+    for row in actual["raw_source_roster"]:
+        assert type(row) is dict
+        assert type(row["sha256"]) is str

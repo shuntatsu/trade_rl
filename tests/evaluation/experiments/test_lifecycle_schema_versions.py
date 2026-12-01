@@ -309,3 +309,34 @@ def test_public_inspection_rejects_unknown_experiment_record_schema(
     assert path.read_bytes() == canonical_json_bytes(payload)
     path.write_bytes(original)
     assert inspect_study(root).experiment_sequences == (1,)
+
+
+class _VerificationDigestTrap(str):
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("digest compared before native type validation")
+
+    def __ne__(self, other: object) -> bool:
+        raise AssertionError("digest compared before native type validation")
+
+    def __hash__(self) -> int:
+        raise AssertionError("digest hashed before native type validation")
+
+
+@pytest.mark.parametrize(
+    "field",
+    (
+        "study_digest",
+        "experiment_digest",
+        "baseline_evidence_digest",
+        "candidate_evidence_digest",
+    ),
+)
+@pytest.mark.parametrize(
+    "alias_type", (type("VerificationDigestAlias", (str,), {}), _VerificationDigestTrap)
+)
+def test_verification_rejects_non_native_digest(field, alias_type):
+    verification = _records()[1][0]
+    with pytest.raises(
+        ArtifactIntegrityError, match=f"^{field} must be a native string$"
+    ):
+        replace(verification, **{field: alias_type(getattr(verification, field))})

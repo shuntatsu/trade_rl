@@ -204,6 +204,8 @@ class ControlledVerification:
             (self.baseline_evidence_digest, "baseline_evidence_digest"),
             (self.candidate_evidence_digest, "candidate_evidence_digest"),
         ):
+            if type(value) is not str:
+                raise ArtifactIntegrityError(f"{field} must be a native string")
             try:
                 require_sha256(value, field=field)
             except ValueError as error:

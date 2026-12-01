@@ -88,7 +88,7 @@ cross-asset特徴量（BTCに対する相対return、相関、beta、横断的mo
 
 ## 4. 同じ入力から同じDataset identityを作る
 
-標準特徴量は`portable_feature_numerics_v1`の固定したscalar/reduction semanticsで計算します。確認済みのAMD / Intel hosted runner間で微小なCPU差がDataset identityへ混ざらないようにしています。
+標準特徴量は`portable_feature_numerics_v1`の固定したscalar/reduction semanticsで計算します。確認済みのAMD / Intel hosted runner間で微小なCPU差がDataset identityへ混ざらないようにしています。 短い配列ではPython floatへの変換をまとめて行い、長い配列は順序を維持するiteratorを使います。積・対数・和の数値定義とidentityは変更せず、新しいnative依存も追加しません。
 
 これはroundingやtoleranceで差を隠す方式ではありません。内容そのものが一致することを目標にします。
 

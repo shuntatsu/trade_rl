@@ -264,7 +264,7 @@ def create_study(
             StudyProtocol.PPO_SHARED_CASH_HOLDING_DURATION,
         }:
             if (
-                not isinstance(resolved_research_question, str)
+                type(resolved_research_question) is not str
                 or not resolved_research_question.strip()
             ):
                 raise ContractViolationError("research_question is required")

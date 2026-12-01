@@ -58,9 +58,11 @@ def _canonical_ns_timestamp(value: object, *, field: str) -> str:
     return value
 
 
-def _payload_text(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
-        raise ContractViolationError(f"{field} must be a string")
+def _payload_text(
+    value: object, *, field: str, error_message: str | None = None
+) -> str:
+    if type(value) is not str:
+        raise ContractViolationError(error_message or f"{field} must be a string")
     return value
 
 
@@ -257,6 +259,7 @@ class StudyResearchContext:
             schema_version=_payload_text(
                 value["schema_version"],
                 field="schema_version",
+                error_message="unsupported research context schema_version",
             ),
         )
 

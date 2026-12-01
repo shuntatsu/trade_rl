@@ -45,6 +45,8 @@ from trade_rl.data.source import (
 )
 
 _NS_PER_HOUR = 3_600_000_000_000
+# Bound the extra vector workspace per derived feature column.
+_CARRY_VECTOR_LIMIT = 65_536
 
 
 def _utc_datetime64(value: datetime) -> np.datetime64:
@@ -104,6 +106,56 @@ def _carry_aged_feature(
     age = np.full_like(event_values, max_staleness_hours, dtype=np.float64)
     staleness = np.ones_like(event_values, dtype=np.float64)
     timestamp_ns = timestamps.astype("datetime64[ns]").astype(np.int64)
+    if (
+        type(event_values) is np.ndarray
+        and type(event_valid) is np.ndarray
+        and type(event_age_hours) is np.ndarray
+        and type(active) is np.ndarray
+        and type(timestamps) is np.ndarray
+        and event_values.ndim == 1
+        and event_values.shape
+        == event_valid.shape
+        == event_age_hours.shape
+        == active.shape
+        == timestamps.shape
+        and event_values.dtype == event_age_hours.dtype == np.dtype(np.float64)
+        and event_valid.dtype == active.dtype == np.dtype(np.bool_)
+        and timestamps.dtype == np.dtype("datetime64[ns]")
+        and type(max_staleness_hours) is float
+        # Dispatch only when all floating operations stay in the normal
+        # binary64 range, including under np.errstate(all='raise').
+        and 1e-100 <= max_staleness_hours <= 1e100
+        and 0 < len(timestamp_ns) <= _CARRY_VECTOR_LIMIT
+        and timestamp_ns[0] != np.iinfo(np.int64).min
+        and np.all(timestamp_ns[1:] >= timestamp_ns[:-1])
+        and int(timestamp_ns[-1]) - int(timestamp_ns[0]) <= np.iinfo(np.int64).max
+        and np.isfinite(event_values).all()
+        and np.isfinite(event_age_hours).all()
+        and np.all(
+            (event_age_hours == 0.0)
+            | ((event_age_hours >= 1e-100) & (event_age_hours <= 1e100))
+        )
+    ):
+        # The most recent reset/event can only come from the current prefix.
+        # Inactive rows erase the previous owner, even when marked valid.
+        rows = np.arange(len(event_values), dtype=np.intp)
+        events = event_valid & active
+        last = np.maximum.accumulate(np.where(events | ~active, rows, -1))
+        selected = (last >= 0) & active & events[np.maximum(last, 0)]
+        idx = rows[selected]
+        owners = last[selected]
+        # Subtract exact integer clocks before rounding to binary64.
+        elapsed = (timestamp_ns[idx] - timestamp_ns[owners]).astype(
+            np.float64
+        ) / _NS_PER_HOUR
+        carried_age = event_age_hours[owners] + elapsed
+        age[idx] = carried_age
+        staleness[idx] = np.minimum(carried_age / max_staleness_hours, 1.0)
+        fresh = carried_age <= max_staleness_hours + 1e-12
+        available[idx[fresh]] = True
+        values[idx[fresh]] = event_values[owners[fresh]]
+        return values, available, age, staleness
+
     last_index: int | None = None
     last_value = 0.0
     initial_age = 0.0

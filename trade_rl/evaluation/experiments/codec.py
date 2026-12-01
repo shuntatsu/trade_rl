@@ -137,7 +137,7 @@ def _pretrade_risk_from_payload(
         label=field,
     )
     override = raw["emergency_turnover_override"]
-    if not isinstance(override, bool):
+    if type(override) is not bool:
         raise ArtifactIntegrityError(
             f"{field}.emergency_turnover_override must be boolean"
         )

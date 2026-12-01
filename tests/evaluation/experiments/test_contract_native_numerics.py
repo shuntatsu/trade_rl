@@ -245,3 +245,49 @@ def test_native_pretrade_risk_reader_preserves_payload(version, max_turnover):
     )
     assert restored.to_payload() == payload
     assert restored.digest == config.digest
+
+
+class _BoolClassAlias:
+    @property
+    def __class__(self):
+        return bool
+
+    def __bool__(self):
+        raise AssertionError("truth hook before native boolean admission")
+
+
+class _BoolClassTrap:
+    @property
+    def __class__(self):
+        raise AssertionError("class hook before native boolean admission")
+
+
+@pytest.mark.parametrize("kind", ["alias", "trap", "int", "none"])
+@pytest.mark.parametrize("reader", [False, True])
+def test_emergency_turnover_override_requires_native_boolean(kind, reader):
+    value = {
+        "alias": _BoolClassAlias,
+        "trap": _BoolClassTrap,
+        "int": lambda: 1,
+        "none": lambda: None,
+    }[kind]()
+    if reader:
+        config = replace(_config(7), pretrade_risk_config=PreTradeRiskConfig())
+        payload = config.to_payload()
+        payload["pretrade_risk_config"]["emergency_turnover_override"] = value
+        with pytest.raises(ArtifactIntegrityError, match="emergency_turnover_override"):
+            _resolved_from_payload(payload, field="config")
+    else:
+        with pytest.raises(ValueError, match="emergency_turnover_override"):
+            replace(PreTradeRiskConfig(), emergency_turnover_override=value)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_native_emergency_turnover_override_roundtrip(value):
+    config = replace(
+        _config(7),
+        pretrade_risk_config=PreTradeRiskConfig(emergency_turnover_override=value),
+    )
+    restored = _resolved_from_payload(config.to_payload(), field="config")
+    assert restored.pretrade_risk_config.emergency_turnover_override is value
+    assert restored.digest == config.digest

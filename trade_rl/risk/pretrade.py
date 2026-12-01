@@ -81,7 +81,7 @@ class PreTradeRiskConfig:
             raise ValueError("drawdown_stop must be at least drawdown_start")
         if self.fail_closed_tolerance < 0.0:
             raise ValueError("fail_closed_tolerance must be non-negative")
-        if not isinstance(self.emergency_turnover_override, bool):
+        if type(self.emergency_turnover_override) is not bool:
             raise ValueError("emergency_turnover_override must be a boolean")
 
 

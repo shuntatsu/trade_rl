@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from tools.agent_repo.coordination.leases import LeaseTiming
+from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
 from tools.github_coordination_registry_snapshot import (
     _valid_node_id,
     validate_coordination_ref,
@@ -134,6 +136,12 @@ def inspect_expired_lease_evidence(
         or status.head_sha != lease.head_sha
     ):
         raise ValueError("registry Task and expired lease identities conflict")
+    if (
+        type(snapshot.registry) is CoordinatorRegistry
+        and snapshot.registry.schema_version == REGISTRY_V2
+        and entry.lease_timing != LeaseTiming.from_lease(lease)
+    ):
+        raise ValueError("registry durable lease timing differs from supplied lease")
     if lease.base_sha != expected_main_sha:
         raise ValueError("current main differs from lease base")
 

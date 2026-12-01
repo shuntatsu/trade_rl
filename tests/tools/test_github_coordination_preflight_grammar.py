@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.parse
+import urllib.request
+
 import pytest
 
 from tests.tools import test_github_coordination_enrollment_audit as audit_tests
@@ -10,6 +15,7 @@ from tests.tools import (
 )
 from tests.tools import test_github_coordination_ref_cas as cas_tests
 from tests.tools import test_github_coordination_registry_cas_payload as payload_tests
+from tools.branch_hygiene import GitHubApi
 
 
 class _TextAlias(str):
@@ -219,13 +225,292 @@ def test_valid_registry_path_survives_fake_object_readback(endpoint, path, monke
     if endpoint == "audit":
         monkeypatch.setattr(audit_tests, "PATH", path)
         api = audit_tests.FakeGitHub()
-        result = audit_tests.audit(api)
+        result = audit_tests.audit(api, registry_path=path)
         assert result.registry_digest == api.registry.digest()
-        assert result.cleanup_authorized is False
+        assert result.registry_oid == audit_tests.COMMIT
+        assert result.stable_readback_verified is True
+        assert ("GET", "git/blobs/" + api.blob) in api.calls
+        assert all(method == "GET" for method, _ in api.calls)
+        for key in (
+            "enrollment_persisted",
+            "authoritative_registry_established",
+            "task_registry_complete",
+            "lease_reassignment_authorized",
+            "cleanup_authorized",
+        ):
+            assert getattr(result, key) is False
     else:
         monkeypatch.setattr(transaction_tests, "PATH", path)
         graphql, rest, objects = transaction_tests.fixture()
-        result = transaction_tests.run(graphql, rest, objects)
+        result = transaction_tests.run(graphql, rest, objects, registry_path=path)
         assert result["registry_snapshot_verified"] is True
-        assert graphql.mutations == 1
+        assert result["source_readback_verified"] is True
+        assert result["payload_readback_verified"] is True
+        assert graphql.mutations == 1 and graphql.oid == transaction_tests.AFTER
+        assert result["enrollment_persisted"] is False
+        assert result["lease_reassignment_authorized"] is False
         _assert_no_authority(result)
+
+
+@pytest.mark.parametrize(
+    ("stored", "requested"),
+    [
+        ("coordination/registry.json", "coordination/registry.json.bak"),
+        ("coordination/registry.json", "Coordination/registry.json"),
+        ("coordination/registry.json", "prefix/coordination/registry.json"),
+        ("coordination/é.json", "coordination/é.json"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_registry_path_must_match_exact_tree_entry_before_blob_or_cas(
+    endpoint, stored, requested, monkeypatch
+):
+    if endpoint == "audit":
+        monkeypatch.setattr(audit_tests, "PATH", stored)
+        api = audit_tests.FakeGitHub()
+        with pytest.raises(
+            ValueError, match="registry path must exist exactly once in Git tree"
+        ):
+            audit_tests.audit(api, registry_path=requested)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        monkeypatch.setattr(transaction_tests, "PATH", stored)
+        graphql, rest, objects = transaction_tests.fixture()
+        with pytest.raises(
+            ValueError, match="registry path must exist exactly once in Git tree"
+        ):
+            transaction_tests.run(graphql, rest, objects, registry_path=requested)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "duplicate", "message"),
+    [
+        (
+            "blob",
+            "100644",
+            True,
+            "duplicate tree entry path prevents registry path uniqueness",
+        ),
+        ("tree", "040000", False, r"registry path must be an ordinary blob \(100644\)"),
+        (
+            "commit",
+            "160000",
+            False,
+            r"registry path must be an ordinary blob \(100644\)",
+        ),
+        ("blob", "120000", False, r"registry path must be an ordinary blob \(100644\)"),
+        ("blob", "100755", False, r"registry path must be an ordinary blob \(100644\)"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_registry_tree_entry_must_be_unique_ordinary_blob_before_read_or_cas(
+    endpoint, kind, mode, duplicate, message
+):
+    path = audit_tests.PATH if endpoint == "audit" else transaction_tests.PATH
+    entry = {"path": path, "type": kind, "mode": mode, "sha": "e" * 40, "size": 1}
+    entries = [entry, dict(entry)] if duplicate else [entry]
+    if endpoint == "audit":
+        api = audit_tests.FakeGitHub()
+        api.drifts[f"git/trees/{audit_tests.TREE}"] = (1, {"tree": entries})
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            audit_tests.audit(api, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        graphql, rest, objects = transaction_tests.fixture()
+        rest.drift[f"git/trees/{transaction_tests.BEFORE_TREE}"] = (
+            1,
+            {"tree": entries},
+        )
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            transaction_tests.run(graphql, rest, objects, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ("distinct-blob", "blob-tree", "tree-blob", "truncated-true", "truncated-null"),
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_ambiguous_or_incomplete_tree_stops_before_blob_read_or_cas(endpoint, fault):
+    """Same path is ambiguous regardless of entry identity, type, or ordering."""
+    path = audit_tests.PATH if endpoint == "audit" else transaction_tests.PATH
+    blob = {"path": path, "type": "blob", "mode": "100644", "sha": "e" * 40, "size": 1}
+    tree = {"path": path, "type": "tree", "mode": "040000", "sha": "f" * 40}
+    if fault.startswith("truncated"):
+        patch = {
+            "tree": [blob],
+            "truncated": True if fault == "truncated-true" else None,
+        }
+        message = "tree truncated state is missing or true"
+    else:
+        entries = {
+            "distinct-blob": [blob, {**blob, "sha": "f" * 40}],
+            "blob-tree": [blob, tree],
+            "tree-blob": [tree, blob],
+        }[fault]
+        patch = {"tree": entries}
+        message = "duplicate tree entry path prevents registry path uniqueness"
+    if endpoint == "audit":
+        api = audit_tests.FakeGitHub()
+        api.drifts[f"git/trees/{audit_tests.TREE}"] = (1, patch)
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            audit_tests.audit(api, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        graphql, rest, objects = transaction_tests.fixture()
+        rest.drift[f"git/trees/{transaction_tests.BEFORE_TREE}"] = (1, patch)
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            transaction_tests.run(graphql, rest, objects, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert all(method == "GET" for method, _ in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "fault", "phase"),
+    [
+        ("audit", None, "before"),
+        ("audit", "mixed-duplicate", "before"),
+        ("audit", "truncated", "before"),
+        ("transaction", None, "before"),
+        ("transaction", "mixed-duplicate", "before"),
+        ("transaction", "truncated", "before"),
+        ("transaction", "mixed-duplicate", "after"),
+        ("transaction", "truncated", "after"),
+    ],
+)
+def test_registry_tree_validation_through_rest_json_transport(
+    endpoint, fault, phase, monkeypatch
+):
+    """Run real REST URL/request/JSON code and both public source workflows.
+
+    Only the HTTP response seam and disposable CAS/object services are fakes.
+    No socket is opened; a successful CAS in the fixture is not a live proof.
+    """
+    if endpoint == "audit":
+        source = audit_tests.FakeGitHub()
+        repo, path = audit_tests.REPO, audit_tests.PATH
+        before_commit, before_tree = audit_tests.COMMIT, audit_tests.TREE
+        after_commit = after_tree = None
+        before_blob = source.blob
+        after_blob = None
+        graphql = objects = None
+    else:
+        graphql, source, objects = transaction_tests.fixture()
+        repo, path = transaction_tests.REPOSITORY, transaction_tests.PATH
+        before_commit, before_tree = (
+            transaction_tests.BEFORE,
+            transaction_tests.BEFORE_TREE,
+        )
+        after_commit, after_tree = transaction_tests.AFTER, transaction_tests.AFTER_TREE
+        before_blob = transaction_tests.blob_oid(source.before.canonical_bytes())
+        after_blob = transaction_tests.blob_oid(source.after.canonical_bytes())
+    prefix = f"/repos/{repo}/"
+    api = GitHubApi(
+        repository=repo, token="synthetic", api_url="https://api.github.test"
+    )
+    observed = []
+    fault_tree = after_tree if phase == "after" else before_tree
+
+    def response(request, *, timeout):
+        url = urllib.parse.urlsplit(request.full_url)
+        assert url.scheme == "https" and url.netloc == "api.github.test"
+        assert url.path == prefix[:-1] or url.path.startswith(prefix)
+        assert request.get_method() == "GET" and request.data is None
+        assert request.get_header("Authorization") == "Bearer synthetic"
+        assert request.get_header("Accept") == "application/vnd.github+json"
+        assert timeout == 30
+        suffix = url.path[len(prefix) :]
+        query = dict(urllib.parse.parse_qsl(url.query))
+        assert query == ({"recursive": "1"} if suffix.startswith("git/trees/") else {})
+        observed.append(suffix)
+        payload = source._request_json("GET", suffix, query=query or None)
+        if fault is not None and suffix == f"git/trees/{fault_tree}":
+            if fault == "truncated":
+                payload["truncated"] = True
+            else:
+                # Both rows are valid wire-shaped objects but not a unique path.
+                payload["tree"].append(
+                    {"path": path, "type": "tree", "mode": "040000", "sha": "9" * 40}
+                )
+        return io.BytesIO(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", response)
+
+    def run():
+        if endpoint == "audit":
+            return audit_tests.audit(api, registry_path=path)
+        return transaction_tests.run(graphql, api, objects, registry_path=path)
+
+    before_reads = [
+        f"git/commits/{before_commit}",
+        f"git/trees/{before_tree}",
+        f"git/blobs/{before_blob}",
+    ]
+    after_reads = [
+        f"git/commits/{after_commit}",
+        f"git/trees/{after_tree}",
+        f"git/blobs/{after_blob}",
+    ]
+    if fault is None:
+        result = run()
+        if endpoint == "audit":
+            assert result.stable_readback_verified is True
+            assert result.registry_digest == source.registry.digest()
+            for flag in (
+                "enrollment_persisted",
+                "authoritative_registry_established",
+                "task_registry_complete",
+                "lease_reassignment_authorized",
+                "cleanup_authorized",
+            ):
+                assert getattr(result, flag) is False
+        else:
+            assert result["source_readback_verified"] is True
+            assert result["registry_snapshot_verified"] is True
+            assert result["payload_readback_verified"] is True
+            assert graphql.mutations == 1 and graphql.oid == after_commit
+            assert result["enrollment_persisted"] is False
+            assert result["lease_reassignment_authorized"] is False
+            _assert_no_authority(result)
+        expected = before_reads + (after_reads if endpoint == "transaction" else [])
+    else:
+        message = (
+            "tree truncated state is missing or true"
+            if fault == "truncated"
+            else "duplicate tree entry path prevents registry path uniqueness"
+        )
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            run()
+        if endpoint == "transaction":
+            if phase == "before":
+                assert graphql.mutations == 0 and graphql.oid == before_commit
+                assert not objects.calls
+            else:
+                # A failed independent readback must not imply rollback/retry.
+                assert graphql.mutations == 1 and graphql.oid == after_commit
+        expected = (
+            before_reads[:-1] if phase == "before" else before_reads + after_reads[:-1]
+        )
+    assert [
+        suffix
+        for suffix in observed
+        if suffix.startswith(("git/commits/", "git/trees/", "git/blobs/"))
+    ] == expected

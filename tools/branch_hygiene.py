@@ -15,7 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeGuard
 
-from tools.github_workflow_ref_guard import _valid_branch_name
+from tools.github_workflow_ref_guard import (
+    _valid_branch_name,
+    valid_repository_full_name,
+)
 
 API_VERSION = "2022-11-28"
 _RETIREMENT_ORIGIN_URLS = frozenset(
@@ -70,9 +73,11 @@ class _WorkflowRosterChanged(RuntimeError):
 
 class GitHubApi:
     def __init__(self, *, repository: str, token: str, api_url: str) -> None:
-        owner, separator, name = repository.partition("/")
-        if not separator or not owner or not name or "/" in name:
-            raise ValueError("repository must use owner/name form")
+        if not valid_repository_full_name(repository):
+            raise ValueError(
+                "repository must use owner/name form with native ASCII names and no dot segments"
+            )
+        owner, _, name = repository.partition("/")
         self._repository = repository
         self._owner = owner
         self._name = name
@@ -184,7 +189,7 @@ class GitHubApi:
                 raise RuntimeError("pull request base repository is missing")
             base_repository = base_repo.get("full_name")
             if (
-                not _valid_open_pr_repository_name(base_repository)
+                not valid_repository_full_name(base_repository)
                 or base_repository.casefold() != self._repository.casefold()
             ):
                 raise RuntimeError("pull request base repository does not match target")
@@ -208,7 +213,7 @@ class GitHubApi:
                 if not isinstance(head_repo, dict):
                     raise RuntimeError("pull request head repository is malformed")
                 full_name = head_repo.get("full_name")
-                if not _valid_open_pr_repository_name(full_name):
+                if not valid_repository_full_name(full_name):
                     raise RuntimeError("pull request head repository name is malformed")
                 head_repository = full_name.casefold()
             if head_repository == self._repository.casefold():
@@ -506,15 +511,6 @@ def reachable_commits(shas: Iterable[str]) -> frozenset[str]:
     if process.returncode != 0:
         raise RuntimeError(f"git rev-list failed: {process.stderr.strip()}")
     return frozenset(line for line in process.stdout.splitlines() if line)
-
-
-def _valid_open_pr_repository_name(value: object) -> TypeGuard[str]:
-    """Accept a native ASCII owner/name, not URL dot segments."""
-    return (
-        type(value) is str
-        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is not None
-        and all(part not in {".", ".."} for part in value.split("/"))
-    )
 
 
 def _is_nonzero_oid(value: object) -> TypeGuard[str]:

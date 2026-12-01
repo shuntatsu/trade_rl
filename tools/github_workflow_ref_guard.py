@@ -7,11 +7,24 @@ only a drift check, not an atomic snapshot or a complete Task/artifact roster.
 
 from __future__ import annotations
 
-from typing import Protocol, cast
+import re
+from typing import Protocol, TypeGuard, cast
 
 
 class WorkflowBranchReader(Protocol):
     def unfinished_workflow_branch_names(self) -> frozenset[str]: ...
+
+
+def valid_repository_full_name(value: object) -> TypeGuard[str]:
+    """Require native ASCII owner/name without URL dot segments.
+
+    This syntax check neither authenticates a repository nor grants authority.
+    """
+    return (
+        type(value) is str
+        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is not None
+        and all(part not in {".", ".."} for part in value.split("/"))
+    )
 
 
 def _valid_branch_name(value: object) -> bool:
@@ -77,4 +90,4 @@ def stable_workflow_branch_refs(
     return tuple(sorted(first))
 
 
-__all__ = ["stable_workflow_branch_refs"]
+__all__ = ["stable_workflow_branch_refs", "valid_repository_full_name"]

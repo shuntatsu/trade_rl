@@ -225,7 +225,12 @@ def _reconstruct(store: StudyStore) -> _StudyState:
         for entry in experiments_root.iterdir():
             if entry.is_symlink() or not entry.is_dir():
                 raise ArtifactIntegrityError("experiments may contain only directories")
-            if len(entry.name) != 4 or not entry.name.isdigit() or entry.name == "0000":
+            if (
+                len(entry.name) != 4
+                or not entry.name.isascii()
+                or not entry.name.isdigit()
+                or entry.name == "0000"
+            ):
                 raise ArtifactIntegrityError(
                     "experiment directory sequence is malformed"
                 )

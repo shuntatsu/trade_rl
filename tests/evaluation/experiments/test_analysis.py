@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pytest
@@ -497,13 +500,55 @@ def test_analysis_rejects_invalid_seed_before_sort(invalid_seed, entrypoint) -> 
             )
 
 
+def _encode_frozen_mapping(value: object) -> dict:
+    if isinstance(value, MappingProxyType):
+        return dict(value)
+    raise TypeError(f"unexpected JSON object: {type(value)}")
+
+
+def _assert_same_canonical_seed_payload(actual, expected) -> None:
+    assert actual["seeds"] == expected["seeds"] == [0, 1]
+    assert actual == expected
+    for payload in (actual, expected):
+        body = {
+            key: value for key, value in payload.items() if key != "analysis_digest"
+        }
+        encoded = json.dumps(
+            body,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=_encode_frozen_mapping,
+        ).encode("utf-8")
+        assert payload["analysis_digest"] == sha256(encoded).hexdigest()
+    assert actual["analysis_digest"] == expected["analysis_digest"]
+
+
 def test_analysis_native_seed_order_preserves_payload() -> None:
     runs = {0: _run(0), 1: _run(1)}
     reversed_runs = dict(reversed(tuple(runs.items())))
     kwargs = {"n_bootstrap": 8, "bootstrap_seed": 7}
-    assert analyze_evidence_set(reversed_runs, **kwargs) == analyze_evidence_set(
-        runs, **kwargs
+    _assert_same_canonical_seed_payload(
+        analyze_evidence_set(reversed_runs, **kwargs),
+        analyze_evidence_set(runs, **kwargs),
     )
-    assert compare_evidence_sets(
-        reversed_runs, runs, **kwargs
-    ) == compare_evidence_sets(runs, runs, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "reverse_baseline,reverse_candidate", [(True, False), (False, True), (True, True)]
+)
+def test_comparison_native_seed_order_preserves_distinct_payload(
+    reverse_baseline, reverse_candidate
+) -> None:
+    baseline = {0: _run(0), 1: _run(1)}
+    candidate = {0: _run(0, candidate_shift=0.002), 1: _run(1, candidate_shift=-0.001)}
+    kwargs = {"n_bootstrap": 8, "bootstrap_seed": 7}
+    expected = compare_evidence_sets(baseline, candidate, **kwargs)
+    assert expected != compare_evidence_sets(baseline, baseline, **kwargs)
+    actual = compare_evidence_sets(
+        dict(reversed(tuple(baseline.items()))) if reverse_baseline else baseline,
+        dict(reversed(tuple(candidate.items()))) if reverse_candidate else candidate,
+        **kwargs,
+    )
+    _assert_same_canonical_seed_payload(actual, expected)

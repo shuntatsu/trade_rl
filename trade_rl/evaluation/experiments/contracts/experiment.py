@@ -55,7 +55,7 @@ class ExperimentDefinition:
             self.baseline_evidence_digest,
             field="baseline_evidence_digest",
         )
-        if not isinstance(self.factor, ControlledFactor):
+        if type(self.factor) is not ControlledFactor:
             raise ContractViolationError("factor is unsupported")
         candidate_requested_config_digest = contract_sha256(
             self.candidate_requested_config_digest,

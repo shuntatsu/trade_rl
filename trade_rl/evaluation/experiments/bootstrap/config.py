@@ -544,11 +544,9 @@ class CanonicalM2BootstrapConfig:
         if projected_bytes != baseline_bytes:
             raise ValueError("baseline differs from canonical bootstrap projection")
 
-        if not isinstance(self.allowed_factors, tuple) or not self.allowed_factors:
+        if type(self.allowed_factors) is not tuple or not self.allowed_factors:
             raise ValueError("allowed_factors must be a non-empty tuple")
-        if any(
-            not isinstance(factor, ControlledFactor) for factor in self.allowed_factors
-        ):
+        if any(type(factor) is not ControlledFactor for factor in self.allowed_factors):
             raise ValueError("allowed_factors must contain ControlledFactor values")
         allowed_factors = tuple(self.allowed_factors)
         if len(set(allowed_factors)) != len(allowed_factors):

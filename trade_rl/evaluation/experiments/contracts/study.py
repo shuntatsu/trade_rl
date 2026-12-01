@@ -482,7 +482,7 @@ class StudyFreeze:
             self.experiment_decision_digests,
             field="experiment_decision_digests",
         )
-        if not isinstance(self.outcome, StudyOutcome):
+        if type(self.outcome) is not StudyOutcome:
             raise ContractViolationError("outcome is unsupported")
         rationale = contract_text(self.rationale, field="rationale")
         frozen_by = contract_text(self.frozen_by, field="frozen_by")

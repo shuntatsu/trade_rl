@@ -14,7 +14,7 @@ from trade_rl._validation import require_sha256
 from trade_rl.artifacts.atomic_write import atomic_write_bytes
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.artifacts.verified_file import open_regular_binary
+from trade_rl.artifacts.verified_file import read_regular_file_snapshot
 from trade_rl.data import (
     MarketDataset,
     PublishedDatasetArtifact,
@@ -781,9 +781,12 @@ def _read_manifest(root: Path) -> dict[str, object]:
     if manifest_path.is_symlink():
         raise ArtifactIntegrityError("EvidenceSet manifest must not be a symlink")
     try:
-        with open_regular_binary(manifest_path, field="EvidenceSet manifest") as handle:
-            payload = handle.read()
-    except (OSError, ValueError) as error:
+        payload = read_regular_file_snapshot(
+            manifest_path, field="EvidenceSet manifest"
+        )
+    except ValueError as error:
+        raise ArtifactIntegrityError(str(error)) from error
+    except OSError as error:
         raise ArtifactIntegrityError("EvidenceSet manifest is malformed") from error
     try:
         raw = strict_json_loads(payload.decode("utf-8"))

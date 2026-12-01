@@ -1418,3 +1418,190 @@ def test_nonlocal_pr_roster_preserves_observed_identity(
         assert report["cleanup_authorized"] is False
         assert report["task_registry_complete"] is False
         assert pull_reads == 3
+
+
+class FakeAllIssueApi(FakeWorkApi):
+    def all_issues(self) -> list[dict[str, object]]:
+        return self.open_issues()
+
+
+def _closed_projection() -> TaskStatusRecord:
+    return TaskStatusRecord(
+        task_id="T811-01",
+        task_revision=1,
+        task_contract_digest="1" * 64,
+        phase=TaskPhase.EXECUTING,
+        condition="healthy",
+        base_sha="a" * 40,
+        owner="agent-a",
+        lease_epoch=2,
+        lease_branch=lease_branch_name("T811-01", 2, "agent-a"),
+        head_sha="f" * 40,
+    )
+
+
+def test_all_issue_inventory_reports_closed_projection_without_authority() -> None:
+    api = FakeAllIssueApi()
+    api.issue_rows.append({"number": 811, "state": "closed"})
+    status = _closed_projection()
+    assert status.lease_branch is not None
+    api.branch_rows += (BranchInfo(status.lease_branch, "f" * 40, False),)
+    api.issue_comments_by_id[811] = [{"body": render_status_comment(status)}]
+    report = build_inventory(api, include_closed_issues=True)  # type: ignore[arg-type]
+    assert report["open_issue_count"] == 1
+    assert report["closed_issue_count"] == 1
+    assert report["task_scope"] == "all_visible_issue_comments"
+    assert report["task_projection_count"] == 1
+    assert report["task_projections"] == [
+        {
+            "issue_number": 811,
+            "issue_node_id": "I_TEST_811",
+            "issue_state": "closed",
+            "comment_id": 811000001,
+            "publisher_user_id": 148511409,
+            "status": status.canonical_payload(),
+        }
+    ]
+    reasons = {row["name"]: row["reason"] for row in report["branches"]}
+    assert reasons[status.lease_branch] == "unverified_task_comment"
+    for flag in (
+        "task_projection_trusted",
+        "task_registry_complete",
+        "cleanup_authorized",
+    ):
+        assert report[flag] is False
+
+
+def test_all_issue_inventory_rejects_duplicate_task_across_states() -> None:
+    api = FakeAllIssueApi()
+    api.issue_rows.append({"number": 811, "state": "closed"})
+    body = render_status_comment(_closed_projection())
+    api.issue_comments_by_id = {810: [{"body": body}], 811: [{"body": body}]}
+    with pytest.raises(RuntimeError, match="duplicate Coordinator"):
+        build_inventory(api, include_closed_issues=True)  # type: ignore[arg-type]
+
+
+def test_all_issue_inventory_rejects_reopened_issue_during_scan() -> None:
+    class ReopeningApi(FakeAllIssueApi):
+        reads = 0
+
+        def all_issues(self) -> list[dict[str, object]]:
+            self.reads += 1
+            return [
+                {
+                    "number": 811,
+                    "state": "closed" if self.reads == 1 else "open",
+                    "id": 101,
+                    "node_id": "I_TEST_811",
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                    "comments": 0,
+                    "updated_at": "2026-11-04T00:00:00Z",
+                }
+            ]
+
+    with pytest.raises(RuntimeError, match="roster or metadata changed"):
+        build_inventory(ReopeningApi(), include_closed_issues=True)  # type: ignore[arg-type]
+
+
+def test_all_issue_inventory_rejects_incomplete_closed_comment_roster() -> None:
+    api = FakeAllIssueApi()
+    api.issue_rows.append({"number": 811, "state": "closed", "comments": 1})
+    with pytest.raises(RuntimeError, match="comments count differs"):
+        build_inventory(api, include_closed_issues=True)  # type: ignore[arg-type]
+
+
+def test_all_issue_inventory_rejects_invalid_state() -> None:
+    api = FakeAllIssueApi()
+    api.issue_rows.append({"number": 811, "state": "unknown"})
+    with pytest.raises(ValueError, match="identity or state"):
+        build_inventory(api, include_closed_issues=True)  # type: ignore[arg-type]
+
+
+def test_all_issue_adapter_pages_state_all_and_requires_terminal_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    queries: list[dict[str, str]] = []
+
+    def request(method, suffix, *, query):
+        assert (method, suffix) == ("GET", "issues")
+        queries.append(query)
+        return [{"number": n} for n in range(100)] if len(queries) == 1 else []
+
+    monkeypatch.setattr(api._reader, "_request_json", request)
+    assert len(api.all_issues()) == 100
+    assert queries == [
+        {
+            "state": "all",
+            "sort": "created",
+            "direction": "asc",
+            "per_page": "100",
+            "page": str(page),
+        }
+        for page in (1, 2)
+    ]
+
+
+def test_all_issue_adapter_rejects_oversized_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    monkeypatch.setattr(api._reader, "_request_json", lambda *a, **kw: [{}] * 101)
+    with pytest.raises(RuntimeError, match="invalid size or shape"):
+        api.all_issues()
+
+
+def test_all_issue_adapter_cap_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    pages: list[int] = []
+
+    def request(method, suffix, *, query):
+        assert (method, suffix) == ("GET", "issues")
+        pages.append(int(query["page"]))
+        return [{}] * 100
+
+    monkeypatch.setattr(api._reader, "_request_json", request)
+    with pytest.raises(RuntimeError, match="enumeration exceeds limit"):
+        api.all_issues()
+    assert pages == list(range(1, 102))
+
+
+def test_all_issue_mode_does_not_read_pr_comments_or_use_open_only_api() -> None:
+    class AllOnlyApi(FakeAllIssueApi):
+        def open_issues(self):
+            pytest.fail("all issue mode must not fall back to open-only listing")
+
+        def all_issues(self):
+            return [
+                {"pull_request": {}, "number": 999},
+                {
+                    "number": 811,
+                    "id": 101,
+                    "node_id": "I_TEST_811",
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                    "state": "closed",
+                    "comments": 0,
+                    "updated_at": "2026-11-04T00:00:00Z",
+                },
+            ]
+
+        def issue_comments(self, issue_number):
+            assert issue_number == 811
+            return []
+
+    report = build_inventory(AllOnlyApi(), include_closed_issues=True)  # type: ignore[arg-type]
+    assert report["open_issue_count"] == 0
+    assert report["closed_issue_count"] == 1
+    assert report["task_projections"] == []
+    assert report["task_registry_complete"] is False
+
+
+def test_default_scope_does_not_call_all_issue_api() -> None:
+    class OpenOnlyApi(FakeWorkApi):
+        def all_issues(self):
+            pytest.fail("default must not scan closed Issues")
+
+    report = build_inventory(OpenOnlyApi())  # type: ignore[arg-type]
+    assert report["task_scope"] == "open_issue_comments_only"
+    assert "closed_issue_count" not in report
+    assert "task_projections" not in report

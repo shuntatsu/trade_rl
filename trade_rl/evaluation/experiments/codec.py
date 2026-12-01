@@ -93,16 +93,21 @@ def _as_optional_string(value: object, *, field: str) -> str | None:
 
 
 def _as_int(value: object, *, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         raise ArtifactIntegrityError(f"{field} must be an integer")
     return value
 
 
-def _as_float(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _as_number(value: object, *, field: str) -> int | float:
+    if type(value) is not int and type(value) is not float:
         raise ArtifactIntegrityError(f"{field} must be numeric")
+    return value
+
+
+def _as_float(value: object, *, field: str) -> float:
+    number = _as_number(value, field=field)
     try:
-        resolved = float(value)
+        resolved = float(number)
     except OverflowError as error:
         raise ArtifactIntegrityError(f"{field} must be finite") from error
     if not np.isfinite(resolved):
@@ -132,29 +137,30 @@ def _pretrade_risk_from_payload(
         label=field,
     )
     override = raw["emergency_turnover_override"]
-    if not isinstance(override, bool):
+    if type(override) is not bool:
         raise ArtifactIntegrityError(
             f"{field}.emergency_turnover_override must be boolean"
         )
+    # Preserve native JSON number kinds: this nested config is hashed as written.
     try:
         return PreTradeRiskConfig(
-            max_gross=_as_float(raw["max_gross"], field=f"{field}.max_gross"),
-            max_abs_weight=_as_float(
+            max_gross=_as_number(raw["max_gross"], field=f"{field}.max_gross"),
+            max_abs_weight=_as_number(
                 raw["max_abs_weight"], field=f"{field}.max_abs_weight"
             ),
             max_turnover=(
                 None
                 if raw["max_turnover"] is None
-                else _as_float(raw["max_turnover"], field=f"{field}.max_turnover")
+                else _as_number(raw["max_turnover"], field=f"{field}.max_turnover")
             ),
-            drawdown_start=_as_float(
+            drawdown_start=_as_number(
                 raw["drawdown_start"], field=f"{field}.drawdown_start"
             ),
-            drawdown_stop=_as_float(
+            drawdown_stop=_as_number(
                 raw["drawdown_stop"], field=f"{field}.drawdown_stop"
             ),
             emergency_turnover_override=override,
-            fail_closed_tolerance=_as_float(
+            fail_closed_tolerance=_as_number(
                 raw["fail_closed_tolerance"],
                 field=f"{field}.fail_closed_tolerance",
             ),

@@ -288,8 +288,7 @@ class ResolvedRunConfig:
                             "sequential PPO layout cannot define rollout steps"
                         )
                 elif (
-                    isinstance(ppo_rollout_steps_per_env, bool)
-                    or not isinstance(ppo_rollout_steps_per_env, int)
+                    type(ppo_rollout_steps_per_env) is not int
                     or ppo_rollout_steps_per_env <= 0
                 ):
                     raise ContractViolationError(

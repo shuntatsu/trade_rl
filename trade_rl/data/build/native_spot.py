@@ -6,24 +6,43 @@ semantics. This builder does not authenticate venue captures or grant access.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import cast
 
 import numpy as np
 
+from trade_rl._validation import _require_session_open_grid
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
 from trade_rl.data.build.builder import _calculate_one_bar_returns
-from trade_rl.data.contracts import PORTABLE_FEATURE_NUMERICS_SCHEMA, VolumeUnit
+from trade_rl.data.contracts import (
+    PORTABLE_FEATURE_NUMERICS_SCHEMA,
+    FeatureKind,
+    FeatureSpec,
+    InstrumentContract,
+    VolumeUnit,
+)
 from trade_rl.data.features.clocked_overlay import (
+    _UNSUPPORTED_KINDS,
     ClockedNativeFeatureGroup,
     ClockedNativeSource,
+    _native_source_arrays,
     clocked_native_source_digest,
 )
-from trade_rl.data.features.multitimeframe import align_clocked_native_feature
+from trade_rl.data.features.multitimeframe import (
+    _align_events,
+    _native_events,
+    align_clocked_native_feature,
+)
 from trade_rl.data.features.numerics import portable_mean, portable_std
 from trade_rl.data.identity import content_and_arrays_digest
-from trade_rl.data.market import MarketDataset
+from trade_rl.data.market import (
+    MarketCalendarKind,
+    MarketDataset,
+    _session_close_frequency,
+)
 from trade_rl.data.native_clock import NativeBarClock, _native_unmasked_array
 from trade_rl.data.native_execution_clock import (
     calendar_month_clock_payload,
@@ -35,7 +54,8 @@ from trade_rl.data.native_resampling import (
     NativeResampledBars,
     resample_complete_native_bars,
 )
-from trade_rl.data.source import NativeRawMarketSeries
+from trade_rl.data.session_calendar import PinnedSessionCalendar
+from trade_rl.data.source import NEVER_PUBLISHED_AT, NativeRawMarketSeries
 
 _SCHEMA = "native_fixed_spot_build_v1"
 _GLOBAL_NAMES = (
@@ -130,6 +150,19 @@ def _verify_source(
     if type(source) is not ClockedNativeSource or type(clock) is not NativeBarClock:
         raise ValueError("expected explicit pinned native spot source")
     contract, raw = source.contract, source.raw
+    _require_spot_raw_contract(raw, contract)
+    starts, ends = clock.interval_bounds(raw.timestamps)
+    _require_spot_source_range(
+        source, starts, ends, cutoff=cutoff, last_close=last_close
+    )
+    if (
+        clocked_native_source_digest(raw, contract=contract, clock=clock)
+        != source.expected_source_digest
+    ):
+        raise ValueError("native source digest mismatch")
+
+
+def _require_spot_raw_contract(raw: object, contract: InstrumentContract) -> None:
     if type(raw) is not NativeRawMarketSeries:
         raise ValueError("native spot builder requires strict native raw sources")
     if (
@@ -143,7 +176,17 @@ def _verify_source(
         raise ValueError(
             "native spot builder requires unit multiplier and static spot rules"
         )
-    starts, ends = clock.interval_bounds(raw.timestamps)
+
+
+def _require_spot_source_range(
+    source: ClockedNativeSource,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    *,
+    cutoff: np.datetime64,
+    last_close: np.datetime64,
+) -> None:
+    contract, raw = source.contract, source.raw
     if starts[0] < _lifecycle(contract.listed_at) or (
         contract.delisted_at is not None
         and ends[-1] >= _lifecycle(contract.delisted_at)
@@ -154,11 +197,6 @@ def _verify_source(
         raise ValueError("native source exceeds requested range or as_of")
     if np.any(raw.funding_rate != 0) or np.any(raw.funding_event_count != 0):
         raise ValueError("native spot source cannot contain funding events")
-    if (
-        clocked_native_source_digest(raw, contract=contract, clock=clock)
-        != source.expected_source_digest
-    ):
-        raise ValueError("native source digest mismatch")
 
 
 def _clock_descriptor(clock: NativeBarClock) -> dict[str, object]:
@@ -310,8 +348,6 @@ def _build_native_spot_dataset(
                 stale[:, j, k] = _finite_float32(staleness)
         offset += len(group.specs)
 
-    close = column("close")
-    globals_, globals_available = _global_features(close, information)
     config = {
         "schema_version": "native_calendar_month_spot_build_v1"
         if calendar_month
@@ -326,12 +362,60 @@ def _build_native_spot_dataset(
         "feature_numerics_schema": PORTABLE_FEATURE_NUMERICS_SCHEMA,
         "cross_asset_reference_symbol": None,
     }
+    return _finish_spot_dataset(
+        grid=grid,
+        sources=sources,
+        names=names,
+        feature_columns=(values, available, ages, stale),
+        availability=availability,
+        frequency=frequency,
+        config=config,
+        normalization_schema=(
+            "native_calendar_month_spot_normalization_v1"
+            if calendar_month
+            else "native_fixed_spot_normalization_v1"
+        ),
+        provenance={
+            "feature_source_digests": tuple(
+                tuple(s.expected_source_digest for s in g.sources)
+                for g in feature_groups
+            ),
+            "as_of_ns": int(cutoff.astype(np.int64)),
+        },
+        clock=clock,
+    )
+
+
+def _finish_spot_dataset(
+    *,
+    grid: np.ndarray,
+    sources: tuple[ClockedNativeSource, ...],
+    names: tuple[str, ...],
+    feature_columns: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    availability: np.ndarray,
+    frequency: Fraction,
+    config: Mapping[str, object],
+    normalization_schema: str,
+    provenance: Mapping[str, object],
+    clock: NativeBarClock | None = None,
+    session_open_at: np.ndarray | None = None,
+) -> MarketDataset:
+    """Materialize the same immutable Spot accounting and feature arrays."""
+    n, m = len(grid), len(sources)
+    contracts = tuple(source.contract for source in sources)
+    symbols = tuple(c.symbol for c in contracts)
+    values, available, ages, stale = feature_columns
+
+    def column(field: str) -> np.ndarray:
+        return np.column_stack(tuple(getattr(s.raw, field)[-n:] for s in sources))
+
+    information = availability <= grid[:, None]
+    close = column("close")
+    globals_, globals_available = _global_features(close, information)
     config_digest = content_digest(config)
     normalization_digest = content_and_arrays_digest(
         {
-            "schema": "native_calendar_month_spot_normalization_v1"
-            if calendar_month
-            else "native_fixed_spot_normalization_v1",
+            "schema": normalization_schema,
             "feature_config_digest": config_digest,
         },
         (
@@ -379,6 +463,12 @@ def _build_native_spot_dataset(
         normalization_digest=normalization_digest,
         periods_per_year=frequency,
         native_clock=clock,
+        session_open_at=session_open_at,
+        calendar_kind=(
+            MarketCalendarKind.SESSION
+            if session_open_at is not None
+            else MarketCalendarKind.CONTINUOUS
+        ),
     ).with_content_identity(
         {
             "config": config,
@@ -386,11 +476,7 @@ def _build_native_spot_dataset(
             "execution_source_digests": tuple(
                 s.expected_source_digest for s in sources
             ),
-            "feature_source_digests": tuple(
-                tuple(s.expected_source_digest for s in g.sources)
-                for g in feature_groups
-            ),
-            "as_of_ns": int(cutoff.astype(np.int64)),
+            **provenance,
         }
     )
 
@@ -433,7 +519,191 @@ def build_native_calendar_month_spot_dataset(
     )
 
 
+def _session_grid(
+    opens: np.ndarray, closes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    # Snapshot caller arrays before any pin check or computation.
+    normalized = tuple(
+        _datetime64_values_to_ns_exact(
+            _native_unmasked_array(value, field_name=field)
+        ).copy()
+        for field, value in (("session opens", opens), ("session closes", closes))
+    )
+    starts, ends = normalized
+    if starts.ndim != 1 or ends.ndim != 1 or len(ends) < 3:
+        raise ValueError("session grid requires at least three one-dimensional rows")
+    _require_session_open_grid(
+        tuple(int(x) for x in ends.view(np.int64)),
+        tuple(int(x) for x in starts.view(np.int64)),
+    )
+    return starts, ends
+
+
+def variable_session_spot_source_digest(
+    raw: NativeRawMarketSeries,
+    *,
+    contract: InstrumentContract,
+    session_open_at: np.ndarray,
+) -> str:
+    """Bind a complete normalized Spot source and its declared open grid.
+
+    The caller retains independently established source pins and calendar
+    evidence. A content digest does not attest to provider authenticity.
+    """
+    if type(contract) is not InstrumentContract:
+        raise ValueError("expected a native instrument contract")
+    _require_spot_raw_contract(raw, contract)
+    starts, _ = _session_grid(session_open_at, raw.timestamps)
+    return _variable_session_source_digest(raw, contract, starts)
+
+
+def _variable_session_source_digest(
+    raw: NativeRawMarketSeries, contract: InstrumentContract, starts: np.ndarray
+) -> str:
+    if not np.all(raw.tradable) or np.any(raw.available_at == NEVER_PUBLISHED_AT):
+        raise ValueError(
+            "session source must contain only complete published tradable bars"
+        )
+    return content_and_arrays_digest(
+        {
+            "schema": "variable_session_spot_raw_source_v1",
+            "instrument": contract.canonical_payload(),
+        },
+        (*_native_source_arrays(raw), ("session_open_at", starts)),
+    )
+
+
+def build_native_variable_session_spot_dataset(
+    *,
+    session_open_at: np.ndarray,
+    closes: np.ndarray,
+    sources: tuple[ClockedNativeSource, ...],
+    feature_specs: tuple[FeatureSpec, ...],
+    as_of: np.datetime64,
+    session_calendar: PinnedSessionCalendar | None = None,
+) -> MarketDataset:
+    """Build v10 from independently pinned complete explicit session bars.
+
+    All sources must span exactly the supplied open/close grid, including
+    any caller-selected warm-up rows. Only same-session price/volume
+    features and static Spot rules are admitted. No inferred venue calendar,
+    separate higher-clock source, derivatives or funding events.
+    """
+    starts, grid = _session_grid(session_open_at, closes)
+    cutoff = _cutoff(as_of)
+    calendar_provenance: dict[str, object] = {}
+    if session_calendar is not None:
+        if type(session_calendar) is not PinnedSessionCalendar:
+            raise ValueError("expected a pinned session calendar")
+        session_calendar._require_available(int(cutoff.astype(np.int64)))
+        declared_starts, declared_ends = session_calendar.interval_bounds()
+        if not np.array_equal(starts, declared_starts) or not np.array_equal(
+            grid, declared_ends
+        ):
+            raise ValueError("session calendar differs from requested grid")
+        calendar_provenance["session_calendar"] = session_calendar.source_identity()
+    if grid[-1] > cutoff:
+        raise ValueError("session grid exceeds as_of")
+    if (
+        type(sources) is not tuple
+        or not sources
+        or any(type(s) is not ClockedNativeSource for s in sources)
+    ):
+        raise ValueError("expected a nonempty pinned execution source roster")
+    symbols = tuple(s.contract.symbol for s in sources)
+    if any(
+        type(name) is not str or not name or name != name.strip() for name in symbols
+    ):
+        raise ValueError("session symbols must be nonempty canonical native text")
+    if len(set(symbols)) != len(symbols):
+        raise ValueError("native execution symbols must be unique")
+    if (
+        type(feature_specs) is not tuple
+        or not feature_specs
+        or any(
+            type(spec) is not FeatureSpec
+            or type(spec.kind) is not FeatureKind
+            or spec.kind in _UNSUPPORTED_KINDS
+            or spec.timeframe is not None
+            for spec in feature_specs
+        )
+    ):
+        raise ValueError("session requires explicit price/volume feature specs")
+    names = tuple(spec.name for spec in feature_specs)
+    if any(type(name) is not str or not name or name != name.strip() for name in names):
+        raise ValueError("session feature names must be nonempty canonical native text")
+    if len(set(names)) != len(names):
+        raise ValueError("native feature names must be unique")
+    for source in sources:
+        raw = source.raw
+        if type(raw) is not NativeRawMarketSeries:
+            raise ValueError("native spot builder requires strict native raw sources")
+        if not np.array_equal(raw.timestamps, grid):
+            raise ValueError("session source must match the complete requested grid")
+        _require_spot_raw_contract(raw, source.contract)
+        _require_spot_source_range(
+            source, starts, grid, cutoff=cutoff, last_close=grid[-1]
+        )
+        if (
+            _variable_session_source_digest(raw, source.contract, starts)
+            != source.expected_source_digest
+        ):
+            raise ValueError("native session source digest mismatch")
+
+    availability = np.column_stack(
+        tuple(cast(np.ndarray, s.raw.available_at) for s in sources)
+    )
+    information = availability <= grid[:, None]
+    shape = (len(grid), len(sources), len(feature_specs))
+    values = np.zeros(shape, dtype=np.float32)
+    available = np.zeros(shape, dtype=bool)
+    ages = np.zeros(shape, dtype=np.float32)
+    stale = np.ones(shape, dtype=np.float32)
+    active = np.ones(len(grid), dtype=bool)
+    for j, source in enumerate(sources):
+        for k, spec in enumerate(feature_specs):
+            v, mask, age, staleness = _align_events(
+                spec,
+                source.raw,
+                _native_events(spec, source.raw, source.contract, active=active),
+                grid,
+                information[:, j],
+            )
+            values[:, j, k] = _finite_float32(v)
+            available[:, j, k] = mask
+            ages[:, j, k] = _finite_float32(age)
+            stale[:, j, k] = _finite_float32(staleness)
+    config = {
+        "schema_version": "native_variable_session_spot_build_v1",
+        "execution_clock": {"kind": "explicit_utc_session_open_v1"},
+        "features": tuple(spec.canonical_payload() for spec in feature_specs),
+        "global_feature_names": _GLOBAL_NAMES,
+        "feature_numerics_schema": PORTABLE_FEATURE_NUMERICS_SCHEMA,
+        "cross_asset_reference_symbol": None,
+    }
+    return _finish_spot_dataset(
+        grid=grid,
+        sources=sources,
+        names=names,
+        feature_columns=(values, available, ages, stale),
+        availability=availability,
+        frequency=_session_close_frequency(grid.view(np.int64)),
+        config=config,
+        normalization_schema="native_variable_session_spot_normalization_v1",
+        provenance={
+            "feature_source_digests": (
+                tuple(s.expected_source_digest for s in sources),
+            ),
+            "as_of_ns": int(cutoff.astype(np.int64)),
+            **calendar_provenance,
+        },
+        session_open_at=starts,
+    )
+
+
 __all__ = [
+    "build_native_variable_session_spot_dataset",
+    "variable_session_spot_source_digest",
     "build_native_calendar_month_spot_dataset",
     "build_native_fixed_spot_dataset",
     "spot_raw_from_resampled",

@@ -204,6 +204,67 @@ def open_regular_binary(path: Path, *, field: str) -> Iterator[BinaryIO]:
             os.close(descriptor)
 
 
+class _RegularFileSnapshotChangedError(ValueError):
+    """A regular file's observed identity or byte count changed during read."""
+
+
+def _regular_file_identity(status: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        status.st_dev,
+        status.st_ino,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    )
+
+
+def read_regular_file_snapshot(path: Path, *, field: str) -> bytes:
+    """Read one no-follow regular-file snapshot and detect observed mutation.
+
+    Compare the pre-open stat, descriptor, byte count and visible path before
+    returning bytes. Bound concurrent growth to one extra byte. This is not
+    an absolute byte budget, external authenticity or a filesystem transaction.
+    """
+    regular_error = f"{field} must be a regular file"
+    changed_error = f"{field} changed during read"
+    try:
+        inspected = os.stat(path, follow_symlinks=False)
+    except OSError as error:
+        raise ValueError(regular_error) from error
+    if not stat.S_ISREG(inspected.st_mode) or path.is_symlink() or not path.is_file():
+        raise ValueError(regular_error)
+    expected = _regular_file_identity(inspected)
+    try:
+        with open_regular_binary(path, field=field) as handle:
+            opened = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or _regular_file_identity(opened) != expected
+            ):
+                raise _RegularFileSnapshotChangedError(changed_error)
+            encoded = handle.read(inspected.st_size + 1)
+            if len(encoded) != inspected.st_size:
+                raise _RegularFileSnapshotChangedError(changed_error)
+            finished = os.fstat(handle.fileno())
+            try:
+                visible = os.stat(path, follow_symlinks=False)
+            except OSError as error:
+                raise _RegularFileSnapshotChangedError(changed_error) from error
+            if any(
+                not stat.S_ISREG(current.st_mode)
+                or _regular_file_identity(current) != expected
+                for current in (finished, visible)
+            ):
+                raise _RegularFileSnapshotChangedError(changed_error)
+    except _RegularFileSnapshotChangedError:
+        raise
+    except ValueError as error:
+        raise ValueError(regular_error) from error
+    except FileNotFoundError as error:
+        raise _RegularFileSnapshotChangedError(changed_error) from error
+    return encoded
+
+
 def read_verified_bytes(
     path: Path,
     *,

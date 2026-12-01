@@ -251,6 +251,8 @@ loaderはtyped inputからexecution policyとruntime/windowの条件を再構成
 
 契約数量単位の明示sessionは `native_session_linear_carry=True` を指定した場合のみ、新しいキャリーモードとして受理します。検証済みDatasetと独立に宣言した境界列・固定nominal秒を照合し、利用可能な全行・借入可否・資金調達イベント価格率を事前検査します。休場中の借入は前終値と旧数量、取引足の借入は次始値で約定した後の数量、現金利息は既存gap/processing basisで実経過時間を使います。固定nominal秒の既存モードでは、資金調達はprocessing closeに明示された1件までで、複数・途中イベント、疎なactor、profile/stress等は拒否します。専用execution digestと実経過returnを既存会計から生成し、既定Spotを変更しません。Gym・PPO・推論も同じ明示flagを使用し、別transform/training context schemaと既存forward bindingのdigestでmodeの違いをcheckpoint読込前に拒否します。経済結果・実取引所の真正性の証明ではありません。
 
+可変sessionのSpot Datasetは、`build_native_variable_session_spot_dataset` に独立に用意した全行の開始・終値時刻列、`variable_session_spot_source_digest` でpinした厳格なOHLCV source、同じsession足のFeatureSpec、as-of時刻を渡して構築できます。全銘柄のgrid、lifecycle、公開時刻、pin、現物単位、fundingなしを特徴量計算前に検査します。遅延公開を時刻修正で隠さず、既存の因果feature計算・Spot Dataset組立を再利用します。ウォームアップ行も明示gridに含め、未取得足やカレンダーを推定しません。別の高位足、実取引所カレンダーの認証・取得、デリバティブ取得は対象外です。
+
 可変sessionのリプレイでは、v10 Datasetに全行の明示開始時刻 `session_open_at` を保存し、artifact v7に束縛します。独立に宣言した `expected_session_open_ns` と終値時刻列を照合し、nominal秒を指定せず、前終値→開始と開始→終値の実時間で既存のcarry会計を使います。重複する足、秒未満の時刻、不正な公開・funding証拠、旧IDへの開始時刻追加を拒否します。新しい実行digestで固定nominalモードと区別し、旧保存形式は維持します。Spotでは下位replay/session/executorの明示 `native_variable_session_spot=True` とstrict cashを使用し、単位倍率1、現物volume、全行の利用可能性、処理行のfunding・corporate actionなし、前足volumeによる決定論的な成行を検査します。疎なactor、profile/stress、legacy close決済は拒否し、終端を予約します。wrapperは全区間の完了とexact flatまで確認します。整数の観測年率でも実経過returnを維持します。複数/途中funding、実取引所カレンダー取得・認証は未対応です。
 
 

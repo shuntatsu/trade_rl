@@ -88,7 +88,7 @@ cross-asset特徴量（BTCに対する相対return、相関、beta、横断的mo
 
 ## 4. 同じ入力から同じDataset identityを作る
 
-標準特徴量は`portable_feature_numerics_v1`の固定したscalar/reduction semanticsで計算します。確認済みのAMD / Intel hosted runner間で微小なCPU差がDataset identityへ混ざらないようにしています。 短い配列ではPython floatへの変換をまとめて行い、長い配列は順序を維持するiteratorを使います。積・対数・和の数値定義とidentityは変更せず、新しいnative依存も追加しません。 トレンド回帰では、同じ長さの窓で共通する回帰軸と分母だけを一回の特徴量計算中に再利用します。市場価格の窓ごとの計算、欠損、公開時刻、保存identityは従来どおりです。 完全な連続窓の判定も、直近の欠損・非active行の次のindexを保持して行い、窓全体のmaskを繰り返し走査しません。部分窓を許す特徴量は別の従来の判定を使います。 OBV以外では、通常の有限float64入力に限って未使用のOBV前計算を省略します。OBV自体の計算・欠損処理は変更しません。
+標準特徴量は`portable_feature_numerics_v1`の固定したscalar/reduction semanticsで計算します。確認済みのAMD / Intel hosted runner間で微小なCPU差がDataset identityへ混ざらないようにしています。 短い配列ではPython floatへの変換をまとめて行い、長い配列は順序を維持するiteratorを使います。積・対数・和の数値定義とidentityは変更せず、新しいnative依存も追加しません。 トレンド回帰では、同じ長さの窓で共通する回帰軸と分母だけを一回の特徴量計算中に再利用します。市場価格の窓ごとの計算、欠損、公開時刻、保存identityは従来どおりです。 完全な連続窓の判定も、直近の欠損・非active行の次のindexを保持して行い、窓全体のmaskを繰り返し走査しません。部分窓を許す特徴量は別の従来の判定を使います。 OBV以外では、通常の有限float64入力に限って未使用のOBV前計算を省略します。OBV自体の計算・欠損処理は変更しません。 依存窓の公開時刻が非減少順なら窓終端の時刻を最大値として使い、遅延で順序が逆転する場合は従来の厳密な窓最大値を計算します。どちらも利用可能性・公開時刻・保存identityは同じです。
 
 これはroundingやtoleranceで差を隠す方式ではありません。内容そのものが一致することを目標にします。
 

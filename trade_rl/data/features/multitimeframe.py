@@ -106,6 +106,15 @@ def _native_events(
     return values, valid, available_at
 
 
+def _nondecreasing_publications(raw_ns: np.ndarray) -> bool:
+    """Check all adjacent signed-ns pairs with bounded temporary storage."""
+    for begin in range(1, len(raw_ns), _ALIGNMENT_BATCH_ROWS):
+        end = min(begin + _ALIGNMENT_BATCH_ROWS, len(raw_ns))
+        if np.any(raw_ns[begin:end] < raw_ns[begin - 1 : end - 1]):
+            return False
+    return True
+
+
 def _dependency_available_at(
     raw_available_at: np.ndarray,
     valid: np.ndarray,
@@ -114,7 +123,9 @@ def _dependency_available_at(
     """Exact range maxima; linear for the maintained nondecreasing starts.
 
     RawMarketSeries has already excluded NaT and normalized timestamps to ns.
-    Compare integer timestamps to avoid repeated datetime conversion. A decreasing
+    Compare integer timestamps to avoid repeated datetime conversion. For a
+    nondecreasing publication prefix, select each valid event's own publication
+    after checking its start. Otherwise use the exact deque maximum; a decreasing
     dependency start requires rebuilding the queue, not forgetting older bars.
     """
 
@@ -123,10 +134,37 @@ def _dependency_available_at(
     )
     raw_ns = raw_available_at.view(np.int64)
     result_ns = available_at.view(np.int64)
+    events = np.flatnonzero(valid)
+    if not events.size:
+        return available_at
+    # In a nondecreasing publication clock the last member is the exact
+    # maximum of every nonempty dependency range, even with backward starts.
+    # Check all adjacent pairs, including chunk boundaries; late publications
+    # and absent-row sentinels may violate monotonicity. Keep the deque path.
+    if (
+        type(raw_available_at) is np.ndarray
+        and raw_available_at.dtype == np.dtype("datetime64[ns]")
+        and raw_available_at.ndim == 1
+        and type(valid) is np.ndarray
+        and valid.dtype == np.dtype(np.bool_)
+        and valid.shape == raw_available_at.shape
+        and type(source_start) is np.ndarray
+        and source_start.dtype == np.dtype(np.int64)
+        and source_start.shape == raw_available_at.shape
+        and _nondecreasing_publications(raw_ns[: int(events[-1]) + 1])
+    ):
+        for begin in range(0, len(events), _ALIGNMENT_BATCH_ROWS):
+            indices = events[begin : begin + _ALIGNMENT_BATCH_ROWS]
+            starts = source_start[indices]
+            if np.any(starts < 0) or np.any(starts > indices):
+                raise ValueError("feature source range is invalid")
+            result_ns[indices] = raw_ns[indices]
+        return available_at
+
     candidates: deque[int] = deque()
     cursor = 0
     previous_start = 0
-    for event in np.flatnonzero(valid):
+    for event in events:
         index = int(event)
         start = int(source_start[index])
         if start < 0 or start > index:

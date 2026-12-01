@@ -673,3 +673,31 @@ def test_manifest_stage_scenario_rejects_non_native_text(
     invalid = _StageTripwire(valid) if trap else _StageAlias("NOT_SUPPORTED", valid)
     with pytest.raises(ContractViolationError, match=message):
         replace(original, **{field: invalid})
+
+
+def test_verify_bytes_rejects_forged_bytes_subclass(input_manifest) -> None:
+    canonical = input_manifest.to_bytes()
+
+    class ForgedBytes(bytes):
+        def decode(self, encoding="utf-8", errors="strict"):
+            return canonical.decode(encoding, errors)
+
+        def __eq__(self, other):
+            return True
+
+        def __ne__(self, other):
+            return False
+
+    raw = ForgedBytes(b"not the declared bytes")
+    assert bytes(raw) != canonical
+    with pytest.raises(TypeError, match="raw must be bytes"):
+        verify_bytes(raw, expected=input_manifest)
+
+
+def test_verify_bytes_rejects_foreign_decode_before_hook(input_manifest) -> None:
+    class DecodeTrap(bytes):
+        def decode(self, encoding="utf-8", errors="strict"):
+            raise AssertionError("foreign decode must not run")
+
+    with pytest.raises(TypeError, match="raw must be bytes"):
+        verify_bytes(DecodeTrap(input_manifest.to_bytes()), expected=input_manifest)

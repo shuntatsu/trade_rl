@@ -11,11 +11,13 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from tools.agent_repo.coordination.leases import LeaseTiming
+from tools.agent_repo.coordination.leases import LeaseRecord, LeaseTiming, _utc_us
+from tools.agent_repo.coordination.model import TaskPhase
 from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
 from tools.github_coordination_registry_snapshot import (
+    RegistryRefSnapshot,
     _valid_node_id,
     validate_coordination_ref,
 )
@@ -25,10 +27,6 @@ from tools.github_workflow_attempts import (
     validate_workflow_state,
 )
 from tools.github_workflow_ref_guard import _validated_branch_names
-
-if TYPE_CHECKING:
-    from tools.agent_repo.coordination.leases import LeaseRecord
-    from tools.github_coordination_registry_snapshot import RegistryRefSnapshot
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -78,6 +76,132 @@ def _unique_strings(value: object, label: str) -> list[str]:
     return names
 
 
+def _nonnegative_count(value: object, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{label} must be a nonnegative native integer")
+    return value
+
+
+def _inspect_visible_registry(
+    registry: CoordinatorRegistry,
+    inventory: Mapping[str, Any],
+    branch_tips: Mapping[str, str],
+    *,
+    publisher_id: int,
+) -> dict[str, Any]:
+    """Match the supplied visible projections, not a trusted complete roster.
+
+    Do not infer that missing comments/refs are harmless. A completed Task
+    may have a retired branch, but any surviving branch must match its last
+    registered tip. Old or otherwise unregistered agent refs require separate
+    reconciliation; this check cannot classify them as safe to reuse/delete.
+    """
+    projections = inventory.get("task_projections")
+    if type(projections) is not list:
+        raise ValueError("all-visible Task projections must be a native list")
+    if _nonnegative_count(
+        inventory.get("task_projection_count"), "Task projection count"
+    ) != len(projections):
+        raise ValueError("Task projection count differs from visible roster")
+
+    open_count = _nonnegative_count(
+        inventory.get("open_issue_count"), "open Issue count"
+    )
+    closed_count = _nonnegative_count(
+        inventory.get("closed_issue_count"), "closed Issue count"
+    )
+    entries = {entry.status.task_id: entry for entry in registry.entries}
+    task_ids: set[str] = set()
+    comment_ids: set[int] = set()
+    issues: dict[int, tuple[str, str]] = {}
+    nodes: dict[str, int] = {}
+    lease_branches: set[str] = set()
+    closed_tasks = 0
+    fields = {
+        "issue_number",
+        "issue_node_id",
+        "issue_state",
+        "comment_id",
+        "publisher_user_id",
+        "status",
+    }
+    for raw in projections:
+        row = _object(raw, "visible Task projection")
+        if set(row) != fields:
+            raise ValueError("visible Task projection fields differ")
+        comment = _id(row["comment_id"], "projection comment id")
+        if comment in comment_ids:
+            raise ValueError("duplicate visible Task projection comment")
+        comment_ids.add(comment)
+        if _id(row["publisher_user_id"], "projection publisher id") != publisher_id:
+            raise ValueError("visible Task projection publisher differs from pin")
+
+        status = _object(row["status"], "visible Task status")
+        task_id = status.get("task_id")
+        if type(task_id) is not str or task_id not in entries or task_id in task_ids:
+            raise ValueError("unknown or duplicate visible Task projection")
+        task_ids.add(task_id)
+        entry = entries[task_id]
+        canonical = entry.status.canonical_payload()
+        # Native scalar identity is checked before comparing values (True,
+        # 1 and 1.0 are not interchangeable wire identities).
+        if set(status) != set(canonical) or any(
+            type(status[key]) is not type(value) or status[key] != value
+            for key, value in canonical.items()
+        ):
+            raise ValueError("visible Task status differs from registry")
+        issue = _id(row["issue_number"], "projection Issue number")
+        node = row["issue_node_id"]
+        state = row["issue_state"]
+        if (
+            issue != entry.issue_number
+            or not _valid_node_id(node)
+            or node != entry.issue_node_id
+            or type(state) is not str
+            or state not in ("open", "closed")
+        ):
+            raise ValueError("visible Task Issue identity/state differs from registry")
+        if (
+            issues.setdefault(issue, (node, state)) != (node, state)
+            or nodes.setdefault(node, issue) != issue
+        ):
+            raise ValueError(
+                "visible Issue identity/state is inconsistent across Tasks"
+            )
+        if state == "closed":
+            if entry.status.phase is not TaskPhase.COMPLETE:
+                raise ValueError("closed Issue has an incomplete registered Task")
+            closed_tasks += 1
+        branch = entry.status.lease_branch
+        assert branch is not None  # EnrollmentProjection requires a fenced lease.
+        lease_branches.add(branch)
+        tip = branch_tips.get(branch)
+        if tip is None:
+            if entry.status.phase is not TaskPhase.COMPLETE:
+                raise ValueError("active registry Task branch is absent")
+        elif tip != entry.status.head_sha:
+            raise ValueError("registry Task branch tip differs from inventory")
+
+    if task_ids != set(entries):
+        raise ValueError("registered Task has no visible matching projection")
+    if (
+        sum(state == "open" for _, state in issues.values()) > open_count
+        or sum(state == "closed" for _, state in issues.values()) > closed_count
+    ):
+        raise ValueError(
+            "visible Task Issue count exceeds supplied Issue roster counts"
+        )
+    if any(
+        name.startswith("agent/") and name not in lease_branches for name in branch_tips
+    ):
+        raise ValueError("unregistered agent branch requires reconciliation")
+    return {
+        "visible_registry_projections_match": True,
+        "visible_registry_task_count": len(task_ids),
+        "visible_closed_task_count": closed_tasks,
+    }
+
+
 def inspect_expired_lease_evidence(
     snapshot: RegistryRefSnapshot,
     lease: LeaseRecord,
@@ -87,19 +211,51 @@ def inspect_expired_lease_evidence(
     attempts: Sequence[Mapping[str, Any]],
     artifacts: Sequence[Mapping[str, Any]],
     now: datetime,
+    expected_projection_publisher_id: int | None = None,
 ) -> dict[str, Any]:
     """Compare bounded supplied inputs, reject inconsistencies, always HOLD.
 
     A matching supplied roster does NOT prove that all Tasks, closed Issues,
     PRs, workflow runs/attempts or deleted/expired artifacts were enumerated.
     Caller must independently authenticate evidence and detect changes between
-    source reads; no combined atomic snapshot is possible here.
+    source reads; no combined atomic snapshot is possible here. All-visible
+    inventory additionally requires an explicit expected publisher numeric ID
+    and the native durable registry; that pin is a comparison, not authentication.
     """
+    observed = _object(inventory, "work inventory")
+    scope = observed.get("task_scope")
+    visible = _same_text(scope, "all_visible_issue_comments")
+    publisher_id = None
+    durable_timing = None
+    if visible:
+        publisher_id = _id(
+            expected_projection_publisher_id, "expected projection publisher id"
+        )
+        if type(snapshot) is not RegistryRefSnapshot or type(lease) is not LeaseRecord:
+            raise ValueError(
+                "all-visible scope requires native registry snapshot and lease"
+            )
+        if (
+            type(snapshot.registry) is not CoordinatorRegistry
+            or snapshot.registry.schema_version != REGISTRY_V2
+        ):
+            raise ValueError("all-visible scope requires a durable v2 registry")
+        # Compare exact UTC microseconds; pre-heartbeat observations also refuse.
+        durable_timing = LeaseTiming.from_lease(lease)
+        if _utc_us(now) < durable_timing.expires_us:
+            raise ValueError("write lease is not expired")
+    elif expected_projection_publisher_id is not None:
+        raise ValueError("publisher pin requires all-visible inventory scope")
     _sha(expected_main_sha, "expected_main_sha")
-    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("now must be timezone-aware")
-    if now.astimezone(UTC) < lease.expires_at.astimezone(UTC):
-        raise ValueError("write lease is not expired")
+    if not visible:
+        if (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be timezone-aware")
+        if now.astimezone(UTC) < lease.expires_at.astimezone(UTC):
+            raise ValueError("write lease is not expired")
     if lease.head_sha is None:
         raise ValueError("lease has no exact branch tip")
     _sha(lease.head_sha, "lease head_sha")
@@ -139,19 +295,18 @@ def inspect_expired_lease_evidence(
     if (
         type(snapshot.registry) is CoordinatorRegistry
         and snapshot.registry.schema_version == REGISTRY_V2
-        and entry.lease_timing != LeaseTiming.from_lease(lease)
+        and entry.lease_timing != (durable_timing or LeaseTiming.from_lease(lease))
     ):
         raise ValueError("registry durable lease timing differs from supplied lease")
     if lease.base_sha != expected_main_sha:
         raise ValueError("current main differs from lease base")
 
-    observed = _object(inventory, "work inventory")
     if (
         not _same_text(observed.get("schema"), "github_work_inventory_v1")
         or not _same_text(observed.get("repository"), snapshot.repository)
         or _sha(observed.get("main_sha"), "inventory main_sha") != expected_main_sha
         or observed.get("unfinished_workflow_branch_names_checked") is not True
-        or not _same_text(observed.get("task_scope"), "open_issue_comments_only")
+        or not (visible or _same_text(scope, "open_issue_comments_only"))
     ):
         raise ValueError("work inventory scope, main, or repository differs")
     _false(
@@ -180,6 +335,14 @@ def inspect_expired_lease_evidence(
     registry_branch = snapshot.ref_name.removeprefix("refs/heads/")
     if seen.get(registry_branch) != snapshot.ref_oid:
         raise ValueError("registry ref is missing or tip differs from inventory")
+    visible_evidence: dict[str, Any] = {}
+    if publisher_id is not None:
+        visible_evidence = _inspect_visible_registry(
+            snapshot.registry,
+            observed,
+            seen,
+            publisher_id=publisher_id,
+        )
     active = _unique_strings(
         observed.get("unfinished_workflow_branches"), "unfinished workflow branches"
     )
@@ -323,6 +486,7 @@ def inspect_expired_lease_evidence(
     # Deliberately NEVER instantiate LeaseReconciliation or return a grant.
     return {
         "schema": "github_expired_lease_evidence_hold_v1",
+        **visible_evidence,
         "repository": snapshot.repository,
         "task_id": lease.task_id,
         "issue_number_unverified": entry.issue_number,

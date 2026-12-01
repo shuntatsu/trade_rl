@@ -80,6 +80,12 @@ def _as_string(value: object, *, field: str) -> str:
     return value
 
 
+def _as_native_schema_string(value: object, *, field: str) -> str:
+    if type(value) is not str or not value:
+        raise ArtifactIntegrityError(f"{field} must be a non-empty string")
+    return value
+
+
 def _as_optional_string(value: object, *, field: str) -> str | None:
     if value is None:
         return None
@@ -409,10 +415,9 @@ def _resolved_from_payload(payload: object, *, field: str) -> ResolvedRunConfig:
 
 
 def _study_plan_from_payload(payload: dict[str, object]) -> StudyPlan:
-    schema_version = _as_string(
-        payload.get("schema_version"),
-        field="schema_version",
-    )
+    schema_version = payload.get("schema_version")
+    if type(schema_version) is not str or not schema_version:
+        raise ArtifactIntegrityError("schema_version must be a non-empty string")
     expected = {
         "schema_version",
         "research_question",
@@ -711,7 +716,7 @@ def _definition_from_payload(payload: dict[str, object]) -> ExperimentDefinition
             candidate_config=_resolved_from_payload(
                 payload["candidate_config"], field="candidate_config"
             ),
-            schema_version=_as_string(
+            schema_version=_as_native_schema_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -768,7 +773,7 @@ def _verification_from_payload(payload: dict[str, object]) -> ControlledVerifica
             ),
             changed_paths=tuple(changed_paths),
             violations=_as_string_tuple(payload["violations"], field="violations"),
-            schema_version=_as_string(
+            schema_version=_as_native_schema_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -864,7 +869,7 @@ def _decision_from_payload(payload: dict[str, object]) -> ExperimentDecision:
             rationale=_as_string(payload["rationale"], field="rationale"),
             decided_by=_as_string(payload["decided_by"], field="decided_by"),
             decided_at=_as_datetime(payload["decided_at"], field="decided_at"),
-            schema_version=_as_string(
+            schema_version=_as_native_schema_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -896,7 +901,7 @@ def _failure_from_payload(payload: dict[str, object]) -> ExperimentFailure:
             reason=_as_string(payload["reason"], field="reason"),
             recorded_by=_as_string(payload["recorded_by"], field="recorded_by"),
             recorded_at=_as_datetime(payload["recorded_at"], field="recorded_at"),
-            schema_version=_as_string(
+            schema_version=_as_native_schema_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -939,7 +944,7 @@ def _freeze_from_payload(payload: dict[str, object]) -> StudyFreeze:
             rationale=_as_string(payload["rationale"], field="rationale"),
             frozen_by=_as_string(payload["frozen_by"], field="frozen_by"),
             frozen_at=_as_datetime(payload["frozen_at"], field="frozen_at"),
-            schema_version=_as_string(
+            schema_version=_as_native_schema_string(
                 payload["schema_version"], field="schema_version"
             ),
         )

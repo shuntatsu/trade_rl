@@ -115,6 +115,14 @@ class EvidenceSet:
     schema_version: str = _EVIDENCE_SCHEMA
 
     def __post_init__(self) -> None:
+        for field, value in (
+            ("fingerprint", self.fingerprint),
+            ("semantic_config_digest", self.semantic_config_digest),
+            ("research_context_digest", self.research_context_digest),
+            ("schema_version", self.schema_version),
+        ):
+            if type(value) is not str:
+                raise ArtifactIntegrityError(f"{field} must be a native string")
         try:
             require_sha256(self.fingerprint, field="fingerprint")
             require_sha256(

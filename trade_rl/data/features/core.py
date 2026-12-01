@@ -20,12 +20,14 @@ from trade_rl.data.features.indicators._ichimoku_windows import (
     _rolling_extrema,
 )
 from trade_rl.data.features.numerics import (
-    portable_correlation,
+    _correlation_from_variances,
+    _mean_and_std,
     portable_dot,
     portable_log,
     portable_mean,
     portable_std,
     portable_sum,
+    portable_variance,
 )
 
 _EPSILON = 1e-12
@@ -65,6 +67,29 @@ def _ema(values: np.ndarray, start: int, stop: int, period: int) -> np.ndarray:
     return result
 
 
+def _window_zscore(values: np.ndarray, index: int, sample: np.ndarray) -> float:
+    # Only native stable arrays can reuse the mean before reading the current
+    # scalar. Preserve the original read/conversion order for custom inputs.
+    if (
+        type(values) is np.ndarray
+        and values.dtype == np.dtype(np.float64)
+        and type(sample) is np.ndarray
+        and sample.dtype == np.dtype(np.float64)
+    ):
+        mean, std = _mean_and_std(sample, mean_first=False)
+        return 0.0 if std <= _EPSILON else (values[index] - mean) / std
+    std = float(portable_std(sample))
+    return (
+        0.0 if std <= _EPSILON else (values[index] - float(portable_mean(sample))) / std
+    )
+
+
+def _window_mean_std(sample: np.ndarray) -> tuple[float, float]:
+    if type(sample) is np.ndarray and sample.dtype == np.dtype(np.float64):
+        return _mean_and_std(sample, mean_first=True)
+    return float(portable_mean(sample)), float(portable_std(sample))
+
+
 def _rolling_normalize(
     values: np.ndarray,
     valid: np.ndarray,
@@ -84,12 +109,7 @@ def _rolling_normalize(
         sample = values[start : index + 1][sample_mask]
         if sample.size < min_periods:
             continue
-        std = float(portable_std(sample))
-        normalized[index] = (
-            0.0
-            if std <= _EPSILON
-            else (values[index] - float(portable_mean(sample))) / std
-        )
+        normalized[index] = _window_zscore(values, index, sample)
         normalized_valid[index] = True
         normalized_start[index] = int(
             np.min(source_start[start : index + 1][sample_mask])
@@ -490,12 +510,7 @@ def _funding_feature(
             if len(sample_indices) < min(4, lookback):
                 continue
             sample = funding_rate[sample_indices]
-            std = float(portable_std(sample))
-            values[index] = (
-                0.0
-                if std <= _EPSILON
-                else (funding_rate[index] - float(portable_mean(sample))) / std
-            )
+            values[index] = _window_zscore(funding_rate, index, sample)
             source_start[index] = sample_indices[0]
         else:
             if len(history) < 2:
@@ -928,17 +943,25 @@ def calculate_feature_events(
                     price_returns = np.diff(portable_log(close[start : index + 1]))
                     safe_volume = np.maximum(volume[start : index + 1], _EPSILON)
                     volume_changes = np.diff(portable_log(safe_volume))
-                    if (
-                        portable_std(price_returns) <= _EPSILON
-                        or portable_std(volume_changes) <= _EPSILON
-                    ):
+                    price_variance = portable_variance(price_returns)
+                    if math.sqrt(price_variance) <= _EPSILON:
                         values[index] = 0.0
                     else:
-                        values[index] = float(
-                            np.clip(
-                                portable_correlation(price_returns, volume_changes),
-                                -1.0,
-                                1.0,
+                        volume_variance = portable_variance(volume_changes)
+                        values[index] = (
+                            0.0
+                            if math.sqrt(volume_variance) <= _EPSILON
+                            else float(
+                                np.clip(
+                                    _correlation_from_variances(
+                                        price_returns,
+                                        volume_changes,
+                                        price_variance,
+                                        volume_variance,
+                                    ),
+                                    -1.0,
+                                    1.0,
+                                )
                             )
                         )
                     valid[index] = True
@@ -1008,12 +1031,7 @@ def calculate_feature_events(
                 mask = usable[start : index + 1]
                 sample = volume[start : index + 1][mask]
                 if sample.size >= spec.min_periods:
-                    std = float(portable_std(sample))
-                    values[index] = (
-                        0.0
-                        if std <= _EPSILON
-                        else (volume[index] - float(portable_mean(sample))) / std
-                    )
+                    values[index] = _window_zscore(volume, index, sample)
                     valid[index] = True
                     source_start[index] = start
             elif kind in {
@@ -1025,8 +1043,7 @@ def calculate_feature_events(
                     usable, start, index + 1, usable_start=usable_start
                 ):
                     sample = close[start : index + 1]
-                    mean = float(portable_mean(sample))
-                    std = float(portable_std(sample))
+                    mean, std = _window_mean_std(sample)
                     if kind is FeatureKind.BOLLINGER_POSITION:
                         values[index] = (
                             0.0

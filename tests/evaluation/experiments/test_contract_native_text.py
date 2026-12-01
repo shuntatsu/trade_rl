@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from hashlib import sha256
 
 import pytest
@@ -14,6 +15,7 @@ from trade_rl.evaluation.experiments.contracts._common import (
     contract_text,
 )
 from trade_rl.evaluation.experiments.errors import ContractViolationError
+from trade_rl.strategies.rl.intent import PPO_OBSERVATION_SCHEMA
 
 
 class _TrueEmpty(str):
@@ -186,3 +188,75 @@ def test_freeze_scalar_text_rejects_truth_hook(field):
     freeze = _freeze(("b" * 64,))
     with pytest.raises(ContractViolationError, match=field):
         replace(freeze, **{field: _TruthTrap(getattr(freeze, field))})
+
+
+class _InequalityTrap(str):
+    def __ne__(self, other):
+        raise AssertionError("inequality before native text check")
+
+
+class _FalseInequality(str):
+    def __ne__(self, other):
+        return False
+
+
+class _LayoutAlias(StrEnum):
+    SEQUENTIAL = "sequential"
+
+
+class _PlainAlias(str):
+    pass
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+@pytest.mark.parametrize(
+    "layout",
+    [
+        _InequalityTrap("sequential"),
+        _FalseInequality("forbidden"),
+        _LayoutAlias.SEQUENTIAL,
+    ],
+)
+def test_run_training_layout_rejects_non_native_before_comparison(version, layout):
+    fields = {"schema_version": f"resolved_run_config_v{version}"}
+    if version >= 2:
+        fields["ppo_observation_schema"] = PPO_OBSERVATION_SCHEMA
+    with pytest.raises(ContractViolationError, match="ppo_training_layout"):
+        replace(resolved_config(), ppo_training_layout=layout, **fields)
+
+
+@pytest.mark.parametrize(
+    "field", ["final_evaluation_start", "final_evaluation_stop_exclusive"]
+)
+@pytest.mark.parametrize("alias", [_TruthTrap, _InequalityTrap, _PlainAlias])
+def test_final_timestamp_text_rejects_non_native_before_hooks(field, alias):
+    fields = {
+        "schema_version": "controlled_study_plan_v2",
+        "final_evaluation_start": "2026-03-01T00:00:00.000000000",
+        "final_evaluation_stop_exclusive": "2026-04-01T00:00:00.000000000",
+    }
+    value = alias(fields[field])
+    with pytest.raises(ContractViolationError, match=field):
+        study_plan(**{**fields, field: value})
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+def test_native_training_layout_preserves_legacy_and_current_schema(version):
+    fields = {"schema_version": f"resolved_run_config_v{version}"}
+    if version >= 2:
+        fields["ppo_observation_schema"] = PPO_OBSERVATION_SCHEMA
+    config = replace(resolved_config(), ppo_training_layout="sequential", **fields)
+    assert type(config.ppo_training_layout) is str
+    payload = config.to_payload()
+    if version <= 2:
+        assert "ppo_training_layout" not in payload
+    else:
+        assert payload["ppo_training_layout"] == "sequential"
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    assert config.digest == sha256(raw).hexdigest()

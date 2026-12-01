@@ -92,9 +92,21 @@ def portable_variance(values: np.ndarray | Sequence[float]) -> float:
 
     array = _non_empty(values, field="portable variance input")
     center = portable_mean(array)
-    return math.fsum((value - center) ** 2 for value in _float_values(array)) / float(
-        array.size
-    )
+    return _variance_from_mean(_float_values(array), center, array.size)
+
+
+def _variance_from_mean(values: Iterable[float], center: float, size: int) -> float:
+    return math.fsum((value - center) ** 2 for value in values) / float(size)
+
+
+def _mean_and_std(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
+    """Use the same admitted stable native sample for both scalar moments."""
+    field = "portable mean input" if mean_first else "portable variance input"
+    array = _non_empty(values, field=field)
+    items = _float_values(array)
+    mean = math.fsum(items) / float(array.size)
+    residuals = items if isinstance(items, list) else _float_values(array)
+    return mean, math.sqrt(_variance_from_mean(residuals, mean, array.size))
 
 
 def portable_std(values: np.ndarray | Sequence[float]) -> float:
@@ -154,10 +166,30 @@ def portable_correlation(
     left_array, right_array = _paired_samples(left, right, field="portable correlation")
     left_variance = portable_variance(left_array)
     right_variance = portable_variance(right_array)
+    return _correlation_from_variances(
+        left_array, right_array, left_variance, right_variance
+    )
+
+
+def _correlation_from_variances(
+    left: np.ndarray,
+    right: np.ndarray,
+    left_variance: float,
+    right_variance: float,
+) -> float:
+    """Finish correlation from variances just computed on stable finite windows.
+
+    Internal callers already admitted each nonempty one-dimensional sample.
+    Check the paired shape, retain the original product-before-sqrt rounding,
+    and use the canonical covariance reduction. Do not accept cached moments
+    across windows or recompute variance from a rounded standard deviation.
+    """
+    if left.shape != right.shape:
+        raise ValueError("portable correlation inputs must have identical shape")
     denominator = math.sqrt(left_variance * right_variance)
     if denominator == 0.0:
         raise ValueError("portable correlation requires non-zero variance")
-    return portable_covariance(left_array, right_array) / denominator
+    return portable_covariance(left, right) / denominator
 
 
 __all__ = [

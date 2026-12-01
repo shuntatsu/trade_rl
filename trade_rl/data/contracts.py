@@ -10,7 +10,9 @@ from typing import ClassVar
 
 import numpy as np
 
-from trade_rl._validation import require_aware_datetime, require_non_empty
+from trade_rl._validation import require_non_empty
+from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
+from trade_rl.data.timestamps import utc_timestamp_ns
 
 
 class MarketCalendarKind(str, Enum):
@@ -146,6 +148,13 @@ def timeframe_hours(value: str) -> float:
         raise ValueError(f"unsupported timeframe: {value}") from error
 
 
+def _instrument_timestamp_ns(value: datetime, *, field: str) -> int:
+    """Validate native instrument datetimes on the exact UTC clock."""
+    if type(value) is not datetime:
+        raise ValueError(f"{field} must be a native timezone-aware datetime")
+    return utc_timestamp_ns(value)
+
+
 @dataclass(frozen=True, slots=True)
 class InstrumentExecutionRule:
     """Execution filters that become effective at one point in time."""
@@ -156,7 +165,7 @@ class InstrumentExecutionRule:
     minimum_notional: float
 
     def __post_init__(self) -> None:
-        require_aware_datetime(self.effective_at, field="effective_at")
+        _instrument_timestamp_ns(self.effective_at, field="effective_at")
         for name, value in (
             ("tick_size", self.tick_size),
             ("lot_size", self.lot_size),
@@ -190,10 +199,12 @@ class InstrumentContract:
 
     def __post_init__(self) -> None:
         require_non_empty(self.symbol, field="symbol")
-        require_aware_datetime(self.listed_at, field="listed_at")
+        listed_ns = _instrument_timestamp_ns(self.listed_at, field="listed_at")
         if self.delisted_at is not None:
-            require_aware_datetime(self.delisted_at, field="delisted_at")
-            if self.delisted_at <= self.listed_at:
+            delisted_ns = _instrument_timestamp_ns(
+                self.delisted_at, field="delisted_at"
+            )
+            if delisted_ns <= listed_ns:
                 raise ValueError("delisted_at must be later than listed_at")
         if (
             not math.isfinite(self.contract_multiplier)
@@ -207,9 +218,15 @@ class InstrumentContract:
         ):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{field_name} must be finite and non-negative")
-        rules = tuple(sorted(self.execution_rules, key=lambda item: item.effective_at))
-        if len({item.effective_at for item in rules}) != len(rules):
+        # Sort and detect duplicates by the UTC instant, not DST wall time.
+        # Preserve the timestamp representation in the canonical payload.
+        timed_rules = [
+            (_instrument_timestamp_ns(item.effective_at, field="effective_at"), item)
+            for item in self.execution_rules
+        ]
+        if len({instant for instant, _ in timed_rules}) != len(timed_rules):
             raise ValueError("execution rule effective_at values must be unique")
+        rules = tuple(item for _, item in sorted(timed_rules, key=lambda pair: pair[0]))
         object.__setattr__(self, "execution_rules", rules)
 
     def execution_rule_arrays(
@@ -220,6 +237,8 @@ class InstrumentContract:
             raise ValueError(
                 "execution rule timestamps must be one-dimensional datetime64"
             )
+        # Validate before even static rules are broadcast on a caller clock.
+        timestamp_ns = _datetime64_values_to_ns_exact(values).view(np.int64)
         if not self.execution_rules:
             shape = values.shape
             return (
@@ -227,17 +246,15 @@ class InstrumentContract:
                 np.full(shape, self.lot_size, dtype=np.float64),
                 np.full(shape, self.minimum_notional, dtype=np.float64),
             )
-        timestamp_ns = values.astype("datetime64[ns]").astype(np.int64)
         effective_ns = np.asarray(
-            [
-                np.datetime64(
-                    item.effective_at.astimezone(timezone.utc).replace(tzinfo=None),
-                    "ns",
-                ).astype(np.int64)
-                for item in self.execution_rules
-            ],
+            [utc_timestamp_ns(item.effective_at) for item in self.execution_rules],
             dtype=np.int64,
         )
+        # Revalidate UTC order at use; never reinterpret a changed history.
+        if np.any(effective_ns[1:] <= effective_ns[:-1]):
+            raise ValueError(
+                "execution rule effective_at UTC order must be strictly increasing"
+            )
         indices = np.searchsorted(effective_ns, timestamp_ns, side="right") - 1
         if np.any(indices < 0):
             raise ValueError("execution rule history does not cover all timestamps")

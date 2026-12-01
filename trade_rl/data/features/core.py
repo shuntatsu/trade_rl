@@ -615,6 +615,10 @@ def calculate_feature_events(
             for index in range(segment_start + 1, segment_stop):
                 direction = float(np.sign(close[index] - close[index - 1]))
                 obv_flow[index] = direction * volume[index]
+        # Only the fixed regression axis depends on the window length alone.
+        # Build it after the first usable log window, not during warm-up, and
+        # retain at most one geometry for this invocation.
+        trend_geometry: tuple[np.ndarray, float] | None = None
         for index in range(n_bars):
             if not usable[index]:
                 continue
@@ -729,10 +733,20 @@ def calculate_feature_events(
                 start = index - spec.lookback + 1
                 if _window_is_valid(usable, start, index + 1):
                     sample = portable_log(close[start : index + 1])
-                    x = np.arange(sample.size, dtype=np.float64)
-                    x_centered = x - float(portable_mean(x))
-                    y_centered = sample - float(portable_mean(sample))
-                    denominator = float(portable_dot(x_centered, x_centered))
+                    if trend_geometry is None or trend_geometry[0].size != sample.size:
+                        x = np.arange(sample.size, dtype=np.float64)
+                        x_centered = x - float(portable_mean(x))
+                        trend_geometry = None
+                    else:
+                        x_centered = trend_geometry[0]
+                    y_mean = float(portable_mean(sample))
+                    y_centered = sample - y_mean
+                    if trend_geometry is None:
+                        trend_geometry = (
+                            x_centered,
+                            float(portable_dot(x_centered, x_centered)),
+                        )
+                    denominator = trend_geometry[1]
                     slope = (
                         0.0
                         if denominator <= _EPSILON
@@ -741,7 +755,7 @@ def calculate_feature_events(
                     if kind is FeatureKind.LINEAR_REGRESSION_SLOPE:
                         values[index] = slope
                     else:
-                        fitted = float(portable_mean(sample)) + slope * x_centered
+                        fitted = y_mean + slope * x_centered
                         total = float(portable_dot(y_centered, y_centered))
                         residual = float(portable_sum(np.square(sample - fitted)))
                         values[index] = (

@@ -23,7 +23,7 @@ from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.artifacts.verified_file import (
     _open_directory_descriptor_nofollow,
     _trusted_process_directory_fd,
-    open_regular_binary,
+    read_regular_file_snapshot,
 )
 from trade_rl.evaluation.experiments.errors import (
     ArtifactIntegrityError,
@@ -788,78 +788,10 @@ class StudyStore:
 
     def _read_json_locked(self, relative: Path) -> dict[str, object]:
         target = self._checked_target(relative)
-        # A link-free open is not enough: a competing writer can replace one
-        # ordinary file inode with another after the initial is_file check.
-        # Pin the prechecked inode and compare both the opened descriptor and
-        # final pathname before JSON decoding.
         try:
-            inspected = os.stat(target, follow_symlinks=False)
-        except OSError as error:
-            raise ArtifactIntegrityError(
-                "Study artifact must be a regular file"
-            ) from error
-        if (
-            not stat.S_ISREG(inspected.st_mode)
-            or target.is_symlink()
-            or not target.is_file()
-        ):
-            raise ArtifactIntegrityError("Study artifact must be a regular file")
-        inspected_identity = (
-            inspected.st_dev,
-            inspected.st_ino,
-            inspected.st_size,
-            inspected.st_mtime_ns,
-            inspected.st_ctime_ns,
-        )
-        try:
-            with open_regular_binary(target, field="Study artifact") as handle:
-                opened = os.fstat(handle.fileno())
-                if (
-                    opened.st_dev,
-                    opened.st_ino,
-                    opened.st_size,
-                    opened.st_mtime_ns,
-                    opened.st_ctime_ns,
-                ) != inspected_identity:
-                    raise ArtifactIntegrityError("Study artifact changed during read")
-                # Read one extra byte to detect growth without buffering an
-                # unbounded concurrent append. The inspected size is not a
-                # global artifact size limit.
-                encoded = handle.read(inspected.st_size + 1)
-                if len(encoded) != inspected.st_size:
-                    raise ArtifactIntegrityError("Study artifact changed during read")
-                finished = os.fstat(handle.fileno())
-                try:
-                    visible = os.stat(target, follow_symlinks=False)
-                except OSError as error:
-                    raise ArtifactIntegrityError(
-                        "Study artifact changed during read"
-                    ) from error
-                for current in (finished, visible):
-                    if (
-                        not stat.S_ISREG(current.st_mode)
-                        or (
-                            current.st_dev,
-                            current.st_ino,
-                            current.st_size,
-                            current.st_mtime_ns,
-                            current.st_ctime_ns,
-                        )
-                        != inspected_identity
-                    ):
-                        raise ArtifactIntegrityError(
-                            "Study artifact changed during read"
-                        )
-        except ArtifactIntegrityError:
-            # ArtifactIntegrityError also inherits ValueError. Do not remap a
-            # precise identity-race failure to a misleading file-type error.
-            raise
+            encoded = read_regular_file_snapshot(target, field="Study artifact")
         except ValueError as error:
-            raise ArtifactIntegrityError(
-                "Study artifact must be a regular file"
-            ) from error
-        except OSError as error:
-            raise ArtifactIntegrityError("Study artifact JSON is malformed") from error
+            raise ArtifactIntegrityError(str(error)) from error
         try:
             raw = strict_json_loads(encoded.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:

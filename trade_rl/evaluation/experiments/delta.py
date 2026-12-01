@@ -20,7 +20,10 @@ from trade_rl.evaluation.experiments.errors import (
     ArtifactIntegrityError,
     ContractViolationError,
 )
-from trade_rl.evaluation.experiments.evidence import LoadedEvidenceSet
+from trade_rl.evaluation.experiments.evidence import (
+    LoadedEvidenceSet,
+    _config_identity_matches,
+)
 from trade_rl.evaluation.runs import LoadedCandidateRun
 from trade_rl.strategies.rl.ppo_training import expected_ppo_realized_timesteps
 
@@ -587,7 +590,9 @@ def verify_controlled_delta(
     # frozen definition binds the exact baseline EvidenceSet fingerprint, so a
     # prior ACCEPT_CANDIDATE may legitimately differ from StudyPlan.baseline_config.
     defined_candidate = _without_seed(definition.candidate_config.to_payload())
-    if _without_seed(candidate.semantic_config) != defined_candidate:
+    if not _config_identity_matches(
+        _without_seed(candidate.semantic_config), defined_candidate
+    ):
         violations.append("candidate evidence does not match the frozen definition")
 
     violations.extend(

@@ -22,6 +22,7 @@ from tools.github_coordination_disposable_e2e import (
     GitHubGitObjectHttpApi,
     GitHubGraphQLHttpApi,
 )
+from tools.github_coordination_ref_cas import CASMutationUnconfirmed
 
 
 class _Text(str):
@@ -150,7 +151,7 @@ def test_foreign_graphql_error_collection_refused_without_comparison() -> None:
     assert len(api.calls) == 1
 
 
-def test_foreign_graphql_mutation_id_is_not_successful_readback() -> None:
+def test_foreign_graphql_mutation_id_is_not_successful_acknowledgement() -> None:
     class Api(cas_tests.FakeGraphQL):
         def execute(self, document, variables):
             row = super().execute(document, variables)
@@ -160,9 +161,11 @@ def test_foreign_graphql_mutation_id_is_not_successful_readback() -> None:
             return row
 
     api = Api()
-    with pytest.raises(ValueError, match="clientMutationId"):
+    with pytest.raises(CASMutationUnconfirmed) as error:
         cas_tests._cas(api)
-    # A failed readback cannot be called a rollback or retried.
+    assert type(error.value.__cause__) is ValueError
+    assert "clientMutationId" in str(error.value.__cause__)
+    # A failed acknowledgement cannot be called a rollback or retried.
     assert api.oid == cas_tests.B
     assert len(api.calls) == 2
 

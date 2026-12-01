@@ -16,6 +16,7 @@ from tests.tools import (
 from tests.tools import test_github_coordination_ref_cas as cas_tests
 from tests.tools import test_github_coordination_registry_cas_payload as payload_tests
 from tools.branch_hygiene import GitHubApi
+from tools.github_coordination_ref_cas import CASReadbackFailed
 
 
 class _TextAlias(str):
@@ -497,8 +498,14 @@ def test_registry_tree_validation_through_rest_json_transport(
             if fault == "truncated"
             else "duplicate tree entry path prevents registry path uniqueness"
         )
-        with pytest.raises(ValueError, match=f"^{message}$"):
-            run()
+        if phase == "after":
+            with pytest.raises(CASReadbackFailed) as error:
+                run()
+            assert type(error.value.__cause__) is ValueError
+            assert str(error.value.__cause__) == message
+        else:
+            with pytest.raises(ValueError, match=f"^{message}$"):
+                run()
         if endpoint == "transaction":
             if phase == "before":
                 assert graphql.mutations == 0 and graphql.oid == before_commit

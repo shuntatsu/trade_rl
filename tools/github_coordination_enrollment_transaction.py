@@ -19,6 +19,7 @@ from tools.github_coordination_enrollment_audit import (
     _text,
 )
 from tools.github_coordination_ref_cas import (
+    CASReadbackFailed,
     GraphQLApi,
     RegistryObjectReader,
     _read_snapshot,
@@ -57,7 +58,9 @@ def execute_source_bound_disposable_enrollment(
 
     This is not atomic across REST reads. A source change after updateRefs may
     leave an already-mutated disposable ref; exceptions must not trigger an
-    automatic retry, compensation or success acknowledgment.
+    automatic retry, compensation or success acknowledgment. CAS exceptions
+    propagate unchanged; a later independent REST failure is CASReadbackFailed
+    with its original exception chained.
     """
 
     # Reject real repositories, non-coordination refs and missing opt-in BEFORE
@@ -147,40 +150,45 @@ def execute_source_bound_disposable_enrollment(
 
     # Check the *independent REST Git-object source*, not merely the object
     # reader that was supplied to GraphQL CAS. A failed check cannot undo CAS.
-    if (
-        _read_state(
+    try:
+        if (
+            _read_state(
+                rest,
+                repository=repository,
+                issue_number=packet.parent_issue,
+                lease_branch=lease.lease_branch,
+            )
+            != source
+        ):
+            raise ValueError("GitHub source changed after enrollment CAS")
+        after_snapshot = observe_registry_snapshot(
             rest,
-            repository=repository,
-            issue_number=packet.parent_issue,
-            lease_branch=lease.lease_branch,
+            expected_repository=repository,
+            ref_name=ref_name,
+            registry_path=registry_path,
+            expected_repository_identity=source.repository,
         )
-        != source
-    ):
-        raise ValueError("GitHub source changed after enrollment CAS")
-    after_snapshot = observe_registry_snapshot(
-        rest,
-        expected_repository=repository,
-        ref_name=ref_name,
-        registry_path=registry_path,
-        expected_repository_identity=source.repository,
-    )
-    if (
-        after_snapshot.ref_oid != after_oid
-        or after_snapshot.registry != audit.plan.after_registry
-        or after_snapshot.registry_digest != audit.plan.after_digest
-    ):
-        raise ValueError("GitHub registry does not match the enrollment CAS plan")
-    if (
-        _read_state(
-            rest,
-            repository=repository,
-            issue_number=packet.parent_issue,
-            lease_branch=lease.lease_branch,
-        )
-        != source
-        or _commit_ref(rest, ref_name) != after_oid
-    ):
-        raise ValueError("GitHub source changed during final enrollment readback")
+        if (
+            after_snapshot.ref_oid != after_oid
+            or after_snapshot.registry != audit.plan.after_registry
+            or after_snapshot.registry_digest != audit.plan.after_digest
+        ):
+            raise ValueError("GitHub registry does not match the enrollment CAS plan")
+        if (
+            _read_state(
+                rest,
+                repository=repository,
+                issue_number=packet.parent_issue,
+                lease_branch=lease.lease_branch,
+            )
+            != source
+            or _commit_ref(rest, ref_name) != after_oid
+        ):
+            raise ValueError("GitHub source changed during final enrollment readback")
+    except Exception as exc:
+        raise CASReadbackFailed(
+            "coordination CAS acknowledged but source readback failed; reconciliation required"
+        ) from exc
 
     return {
         **receipt,

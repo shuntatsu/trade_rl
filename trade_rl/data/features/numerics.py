@@ -154,10 +154,30 @@ def portable_correlation(
     left_array, right_array = _paired_samples(left, right, field="portable correlation")
     left_variance = portable_variance(left_array)
     right_variance = portable_variance(right_array)
+    return _correlation_from_variances(
+        left_array, right_array, left_variance, right_variance
+    )
+
+
+def _correlation_from_variances(
+    left: np.ndarray,
+    right: np.ndarray,
+    left_variance: float,
+    right_variance: float,
+) -> float:
+    """Finish correlation from variances just computed on stable finite windows.
+
+    Internal callers already admitted each nonempty one-dimensional sample.
+    Check the paired shape, retain the original product-before-sqrt rounding,
+    and use the canonical covariance reduction. Do not accept cached moments
+    across windows or recompute variance from a rounded standard deviation.
+    """
+    if left.shape != right.shape:
+        raise ValueError("portable correlation inputs must have identical shape")
     denominator = math.sqrt(left_variance * right_variance)
     if denominator == 0.0:
         raise ValueError("portable correlation requires non-zero variance")
-    return portable_covariance(left_array, right_array) / denominator
+    return portable_covariance(left, right) / denominator
 
 
 __all__ = [

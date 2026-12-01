@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from trade_rl.data.contracts import FeatureKind, FeatureSpec
 from trade_rl.data.features.numerics import (
-    portable_correlation,
+    _correlation_from_variances,
     portable_covariance,
     portable_mean,
     portable_std,
@@ -188,11 +189,14 @@ def calculate_cross_asset_feature_events(
                         / btc_variance
                     )
                 else:
-                    asset_std = float(portable_std(asset_sample))
-                    btc_std = float(portable_std(btc_sample))
+                    asset_variance = portable_variance(asset_sample)
+                    asset_std = math.sqrt(asset_variance)
+                    btc_std = math.sqrt(btc_variance)
                     if asset_std <= _EPSILON or btc_std <= _EPSILON:
                         continue
-                    value = float(portable_correlation(asset_sample, btc_sample))
+                    value = _correlation_from_variances(
+                        asset_sample, btc_sample, asset_variance, btc_variance
+                    )
                     value = float(np.clip(value, -1.0, 1.0))
                 values[index, symbol_index] = value
                 valid[index, symbol_index] = True

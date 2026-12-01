@@ -23,7 +23,7 @@ from tools.github_coordination_disposable_e2e import (
     inspect_disposable_interrupted_cas,
     prepare_disposable_registry_plan,
 )
-from tools.github_coordination_ref_cas import ZERO_OID
+from tools.github_coordination_ref_cas import ZERO_OID, CASMutationUnconfirmed
 
 REPOSITORY = "shuntatsu/trade-rl-coordination-disposable"
 PRODUCTION = "shuntatsu/trade_rl"
@@ -311,8 +311,10 @@ def test_parallel_competing_clients_only_one_succeeds_in_fake_store() -> None:
 def test_interruption_after_remote_mutation_never_reports_success_or_retries() -> None:
     api, objects = _fixture()
     api.fail_after_commit = True
-    with pytest.raises(RuntimeError, match="interrupted after remote mutation"):
+    with pytest.raises(CASMutationUnconfirmed) as error:
         _run(api, objects)
+    assert type(error.value.__cause__) is RuntimeError
+    assert "interrupted after remote mutation" in str(error.value.__cause__)
     assert api.oid == B
     assert api.mutation_count == 1
     assert api.calls == ["read", "mutation"]

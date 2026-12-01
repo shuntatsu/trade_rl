@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,7 +16,10 @@ from tests.simulation.test_stateful_execution import (
     _market,
     _zero_book,
 )
-from trade_rl.simulation.orders.admission import OrderAdmissionError
+from trade_rl.simulation.orders.admission import (
+    OrderAdmissionError,
+    OrderAdmissionPolicy,
+)
 from trade_rl.simulation.orders.model import (
     OrderBookState,
     OrderDomainError,
@@ -368,6 +372,9 @@ def test_admission_rejects_nonnative_timing(field: str, value: int) -> None:
     [
         ({"submit_index": 2, "eligible_index": 1}, "eligible_index"),
         ({"eligible_index": 3, "expiry_index": 2}, "expiry_index"),
+        ({"submit_index": -1}, "submit_index"),
+        ({"eligible_index": -1}, "eligible_index"),
+        ({"expiry_index": -1}, "expiry_index"),
     ],
 )
 @pytest.mark.parametrize("boundary", ["fill", "admission", "new", "pending"])
@@ -432,3 +439,107 @@ def test_open_ended_fill_and_monotonic_processing() -> None:
     final = first.apply_fill(quantity=6.0, notional=600.0, processing_index=101)
     assert final.status is OrderStatus.FILLED
     assert final.remaining_quantity == 0.0
+
+
+@pytest.mark.parametrize("field", ["submit_index", "eligible_index", "expiry_index"])
+def test_create_rejects_negative_native_clock(field: str) -> None:
+    with pytest.raises(OrderDomainError, match=field):
+        _domain_intent(**{field: -1})
+
+
+@pytest.mark.parametrize("field", ["last_processed_index", "trigger_index"])
+def test_future_pending_state_cannot_enter_longer_execution_window(field: str) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    pending = replace(PendingOrder.from_intent(_intent(executor, 1.0)), **{field: 2})
+    state = OrderBookState.empty().add(pending)
+    with pytest.raises(OrderDomainError, match="pending.*start_index"):
+        executor.execute_orders(book, state, (), start_index=0, bars=4)
+    assert state.active_orders == (pending,)
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+
+
+@pytest.mark.parametrize(
+    "multiplier",
+    [
+        None,
+        np.nan,
+        np.inf,
+        -np.inf,
+        0.0,
+        -0.0,
+        -1.0,
+        -1e-16,
+        -float(np.nextafter(0.0, 1.0)),
+    ],
+)
+@pytest.mark.parametrize("view", ["book", "projection"])
+def test_admission_rejects_invalid_contract_multiplier(multiplier, view) -> None:
+    # BookState is mutable; a protocol-compatible projection may also expose
+    # bad units. Neither path may reach price/quantity arithmetic.
+    book = _zero_book(_market())
+    values = None if multiplier is None else np.array([multiplier])
+    if view == "book":
+        book.contract_multipliers = values
+    else:
+        book = SimpleNamespace(
+            quantities=np.array([0.0]),
+            contract_multipliers=values,
+            portfolio_value=1000.0,
+            insolvent=False,
+        )
+    with (
+        np.errstate(all="raise"),
+        pytest.raises(OrderAdmissionError, match="contract_multipliers"),
+    ):
+        _evaluate(book=book)
+    assert book.quantities.tolist() == [0.0]
+
+
+def test_admission_rejects_invalid_multiplier_on_unselected_symbol() -> None:
+    view = SimpleNamespace(
+        quantities=np.array([0.0, 0.0]),
+        contract_multipliers=np.array([1.0, -1e-16]),
+        portfolio_value=1000.0,
+        insolvent=False,
+    )
+    intent = _domain_intent(submit_index=0, eligible_index=1)
+    policy = OrderAdmissionPolicy(
+        expected_dataset_id=intent.dataset_id,
+        expected_execution_policy_digest=intent.execution_policy_digest,
+        allow_short=True,
+        max_leverage=1.0,
+    )
+    with pytest.raises(OrderAdmissionError, match="contract_multipliers"):
+        policy.evaluate(
+            intent,
+            book=view,
+            processing_index=1,
+            asset_active=True,
+            tradable=True,
+            buy_allowed=True,
+            sell_allowed=True,
+            borrow_available=True,
+            tick_size=0.0,
+            lot_size=0.0,
+            minimum_notional=0.0,
+            reference_prices=np.array([100.0, 100.0]),
+        )
+
+
+@pytest.mark.parametrize("multiplier", [1.0, float(np.nextafter(0.0, 1.0))])
+def test_admission_preserves_positive_finite_multiplier(multiplier: float) -> None:
+
+    view = SimpleNamespace(
+        quantities=np.array([0.0]),
+        contract_multipliers=np.array([multiplier]),
+        portfolio_value=1000.0,
+        insolvent=False,
+    )
+    with np.errstate(all="raise"):
+        decision = _evaluate(book=view)
+    assert decision.accepted
+    assert decision.admitted_notional == 100.0 * multiplier
+    assert decision.admitted_notional > 0

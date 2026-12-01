@@ -296,12 +296,20 @@ class OrderAdmissionPolicy:
 
         prices = np.asarray(reference_prices, dtype=np.float64).reshape(-1)
         quantities = np.asarray(book.quantities, dtype=np.float64).reshape(-1)
-        multipliers = np.asarray(book.contract_multipliers, dtype=np.float64).reshape(
-            -1
-        )
+        raw_multipliers = book.contract_multipliers
+        if raw_multipliers is None:
+            raise OrderAdmissionError("contract_multipliers must be present")
+        multipliers = np.asarray(raw_multipliers, dtype=np.float64).reshape(-1)
+        if (
+            multipliers.shape != quantities.shape
+            or not np.isfinite(multipliers).all()
+            or np.any(multipliers <= 0.0)
+        ):
+            raise OrderAdmissionError(
+                "contract_multipliers must match book symbols and be finite and positive"
+            )
         if (
             prices.shape != quantities.shape
-            or multipliers.shape != quantities.shape
             or prices.size == 0
             or not np.isfinite(prices).all()
             or np.any(prices <= 0.0)

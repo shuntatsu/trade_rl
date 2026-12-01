@@ -1,0 +1,102 @@
+"""Reject numeric conversion hooks at immutable Run contract boundaries."""
+
+import hashlib
+import json
+from dataclasses import replace
+
+import pytest
+
+from tests.evaluation.experiments.test_resolved_run_schema_identity import _config
+from trade_rl.evaluation.experiments.codec import _resolved_from_payload
+from trade_rl.evaluation.experiments.errors import (
+    ArtifactIntegrityError,
+    ContractViolationError,
+)
+
+
+class _FloatAlias(float):
+    def __float__(self):
+        return 0.001 if self == -2.0 else 0.5
+
+
+class _IntTrap(int):
+    def __float__(self):
+        raise AssertionError("conversion before numeric admission")
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "rule_entry_threshold",
+        "rule_exit_threshold",
+        "forecast_entry_threshold",
+        "forecast_exit_threshold",
+        "gross_budget",
+        "initial_capital",
+        "forecast_switch_cost",
+    ],
+)
+@pytest.mark.parametrize("value", [_FloatAlias(-1.0), _IntTrap(-1)])
+@pytest.mark.parametrize("reader", [False, True])
+def test_reject_non_native_run_number(field, value, reader):
+    config = _config(7)
+    if type(value) is _FloatAlias and field.endswith("exit_threshold"):
+        value = _FloatAlias(-2.0)
+    if reader:
+        payload = config.to_payload()
+        payload[field] = value
+        with pytest.raises(ArtifactIntegrityError, match=field):
+            _resolved_from_payload(payload, field="config")
+    else:
+        with pytest.raises(ContractViolationError, match=field):
+            replace(config, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "version, expected",
+    (
+        (1, "6dca80936d9a1f625c5bd497d3c48fbc6ccb5daea5b7b243f0d0f478d6bb51b7"),
+        (2, "2fdf37c0336ac4f6a6a43da49b31c131f9dea4f18d7a4bbb1e792b2e5e999cad"),
+        (3, "37a9781eb293937e59afaee36bdc95d02f62506e66f28cf4ee8a69e5a8b906a2"),
+        (4, "fd95d044bc8021be50c763654738a07be89e8a7e872c3b9588683f64abfe9c6e"),
+        (5, "e9245d2da4ad9a0874750833f7bee7473cc7698a4c2750f43a702d6b44c08a30"),
+        (6, "a8c9f3734a94c8205d05414aea8c677395b63720eabb4dd69b0c9fb8127d05ac"),
+        (7, "e925a8dcef5387a918ef98a05c4f7c4fc423079b3ae11ad27693cd50a980e958"),
+    ),
+)
+def test_native_run_numeric_wire_identity(version, expected):
+    config = replace(_config(version), initial_capital=1000, gross_budget=1)
+    payload = config.to_payload()
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode()
+    restored = _resolved_from_payload(json.loads(encoded), field="config")
+    assert type(restored.gross_budget) is float
+    assert type(restored.initial_capital) is float
+    assert restored.to_payload() == payload
+    assert (
+        restored.digest
+        == config.digest
+        == hashlib.sha256(encoded).hexdigest()
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "value", [True, None, "0.5", float("nan"), float("inf"), -float("inf"), 10**400]
+)
+@pytest.mark.parametrize("reader", [False, True])
+def test_native_number_rejection_preserved(value, reader):
+    config = _config(7)
+    if reader:
+        payload = config.to_payload()
+        payload["gross_budget"] = value
+        with pytest.raises(ArtifactIntegrityError, match="gross_budget"):
+            _resolved_from_payload(payload, field="config")
+    else:
+        with pytest.raises(ContractViolationError, match="gross_budget"):
+            replace(config, gross_budget=value)

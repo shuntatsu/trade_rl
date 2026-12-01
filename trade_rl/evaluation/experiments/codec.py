@@ -99,7 +99,7 @@ def _as_int(value: object, *, field: str) -> int:
 
 
 def _as_float(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) is not int and type(value) is not float:
         raise ArtifactIntegrityError(f"{field} must be numeric")
     try:
         resolved = float(value)

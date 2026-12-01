@@ -141,10 +141,19 @@ def align_native_feature(
     *,
     timeframe: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Calculate on the native clock and causally align to the base clock."""
+    """Calculate on the native clock and causally align to the base clock.
 
+    The direct caller supplies an ordered decision grid and boolean activity
+    mask. Instrument lifetime additionally limits all decision rows.
+    """
+
+    base, active = _decision_grid(base_timestamps, base_active)
+    listed, delisted = _clocked_lifetime(contract)
+    decision_active = active & (base >= listed)
+    if delisted is not None:
+        decision_active &= base < delisted
     values, available, ages, staleness, _ = _align_native_feature_events(
-        spec, raw, contract, base_timestamps, base_active, timeframe=timeframe
+        spec, raw, contract, base, decision_active, timeframe=timeframe
     )
     return values, available, ages, staleness
 

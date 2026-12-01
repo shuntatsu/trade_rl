@@ -71,9 +71,9 @@ def _feature(timestamps, contract, *, clocked=False):
 )
 @pytest.mark.parametrize("path", ["legacy_feature", "clocked_feature", "economic"])
 def test_unrepresentable_instrument_lifetime_is_rejected(lifetime, path):
-    contract = InstrumentContract("SYNTH", **lifetime)
     timestamps = _timestamps()
     with pytest.raises(ValueError, match="finite nanosecond range"):
+        contract = InstrumentContract("SYNTH", **lifetime)
         if path == "economic":
             _economics(timestamps, contract)
         else:
@@ -91,12 +91,12 @@ def test_unrepresentable_instrument_lifetime_is_rejected(lifetime, path):
 )
 @pytest.mark.parametrize("path", ["direct", "economic"])
 def test_unrepresentable_execution_rule_is_rejected_before_resolution(instant, path):
-    contract = InstrumentContract(
-        "SYNTH",
-        execution_rules=(InstrumentExecutionRule(instant, 0.25, 0.125, 50.0),),
-    )
     timestamps = _timestamps()
     with pytest.raises(ValueError, match="finite nanosecond range"):
+        contract = InstrumentContract(
+            "SYNTH",
+            execution_rules=(InstrumentExecutionRule(instant, 0.25, 0.125, 50.0),),
+        )
         if path == "direct":
             contract.execution_rule_arrays(timestamps)
         else:
@@ -145,7 +145,9 @@ def test_representable_non_utc_lifetime_and_rule_boundaries_remain_exact():
     np.testing.assert_array_equal(economics.tick_size[:, 0], [0.1, 0.2, 0.2])
     np.testing.assert_array_equal(economics.lot_size[:, 0], [0.01, 0.02, 0.02])
     np.testing.assert_array_equal(economics.minimum_notional[:, 0], [1.0, 2.0, 2.0])
-    np.testing.assert_array_equal(_feature(timestamps, contract)[1][:2], [True, True])
+    np.testing.assert_array_equal(
+        _feature(timestamps, contract)[1], [True, True, False]
+    )
     np.testing.assert_array_equal(
         _feature(timestamps, contract, clocked=True)[1], [False, True, False]
     )
@@ -169,9 +171,8 @@ def test_economic_clock_never_rounds_or_wraps_before_causal_mask(path, bad):
             _economics(_timestamps(), contract, available_at=bad[:, None])
 
 
-def test_execution_rule_history_rejects_nonmonotonic_utc_order():
-    # During DST fall-back Python sorts datetimes with the same tzinfo by
-    # local wall time, even if their UTC instants occur in the opposite order.
+def test_execution_rule_history_orders_by_utc_across_dst_fold():
+    # Same ZoneInfo wall-time order is not actual chronological order.
     eastern = ZoneInfo("America/New_York")
     rules = (
         InstrumentExecutionRule(datetime(2024, 11, 3, 0, 0, tzinfo=eastern), 1, 1, 1),
@@ -183,23 +184,153 @@ def test_execution_rule_history_rejects_nonmonotonic_utc_order():
         ),
     )
     clock = np.array(
-        ["2024-11-03T05:30", "2024-11-03T06:00", "2024-11-03T06:30"],
+        [
+            "2024-11-03T05:30",
+            "2024-11-03T05:45",
+            "2024-11-03T06:00",
+            "2024-11-03T06:15",
+            "2024-11-03T06:30",
+        ],
         dtype="datetime64[m]",
     )
-    invalid = InstrumentContract("SYNTH", execution_rules=rules)
-    with pytest.raises(ValueError, match="execution rule effective_at UTC order"):
-        invalid.execution_rule_arrays(clock)
-
-    # A UTC-normalized schedule has an unambiguous canonical order.
-    normalized = tuple(
-        InstrumentExecutionRule(
-            rule.effective_at.astimezone(UTC),
-            rule.tick_size,
-            rule.lot_size,
-            rule.minimum_notional,
+    # Input order is deliberately reversed; construction is the canonical sorter.
+    contract = InstrumentContract("SYNTH", execution_rules=rules[::-1])
+    assert [item.tick_size for item in contract.execution_rules] == [1, 2, 3]
+    assert [
+        item["effective_at"] for item in contract.canonical_payload()["execution_rules"]
+    ] == [
+        "2024-11-03T00:00:00-04:00",
+        "2024-11-03T01:45:00-04:00",
+        "2024-11-03T01:15:00-05:00",
+    ]
+    for array in contract.execution_rule_arrays(clock):
+        np.testing.assert_array_equal(array, [1, 2, 2, 3, 3])
+    with pytest.raises(ValueError, match="history does not cover all timestamps"):
+        contract.execution_rule_arrays(
+            np.array(["2024-11-03T03:59"], dtype="datetime64[m]")
         )
-        for rule in rules
+
+
+def test_distinct_fold_instants_are_not_duplicate_rules():
+    eastern = ZoneInfo("America/New_York")
+    earlier = datetime(2024, 11, 3, 1, 30, tzinfo=eastern, fold=0)
+    later = datetime(2024, 11, 3, 1, 30, tzinfo=eastern, fold=1)
+    first = InstrumentExecutionRule(earlier, 1, 1, 1)
+    second = InstrumentExecutionRule(later, 2, 2, 2)
+    contract = InstrumentContract("SYNTH", execution_rules=(second, first))
+    clock = np.array(
+        ["2024-11-03T05:30", "2024-11-03T06:29", "2024-11-03T06:30"],
+        dtype="datetime64[m]",
     )
-    valid = InstrumentContract("SYNTH", execution_rules=normalized)
-    for array in valid.execution_rule_arrays(clock):
-        np.testing.assert_array_equal(array, [1, 2, 3])
+    for array in contract.execution_rule_arrays(clock):
+        np.testing.assert_array_equal(array, [1, 1, 2])
+    # Different local representations of the SAME instant are duplicates.
+    duplicate = InstrumentExecutionRule(
+        datetime(2024, 11, 3, 5, 30, tzinfo=UTC), 3, 3, 3
+    )
+    with pytest.raises(ValueError, match="effective_at values must be unique"):
+        InstrumentContract("SYNTH", execution_rules=(first, duplicate))
+
+
+def test_instrument_lifetime_is_ordered_by_utc_not_wall_time():
+    eastern = ZoneInfo("America/New_York")
+    listed = datetime(2024, 11, 3, 1, 45, tzinfo=eastern, fold=0)
+    delisted = datetime(2024, 11, 3, 1, 15, tzinfo=eastern, fold=1)
+    contract = InstrumentContract("SYNTH", listed_at=listed, delisted_at=delisted)
+    clock = np.array(
+        [
+            "2024-11-03T05:30",
+            "2024-11-03T05:45",
+            "2024-11-03T06:14",
+            "2024-11-03T06:15",
+        ],
+        dtype="datetime64[m]",
+    )
+    np.testing.assert_array_equal(
+        _economics(clock, contract).symbol_active[:, 0], [False, True, True, False]
+    )
+    with pytest.raises(ValueError, match="delisted_at"):
+        InstrumentContract("SYNTH", listed_at=delisted, delisted_at=listed)
+
+
+@pytest.mark.parametrize("field", ["listed_at", "delisted_at", "effective_at"])
+def test_unrepresentable_instrument_time_rejected_at_construction(field):
+    invalid = datetime(2500, 1, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="finite nanosecond range"):
+        if field == "effective_at":
+            InstrumentExecutionRule(invalid, 1, 1, 1)
+        else:
+            InstrumentContract("SYNTH", **{field: invalid})
+
+
+def test_legacy_decision_clock_rejects_reverse_order_and_masks_delisting():
+    clock = _timestamps()
+    raw = _source(clock, clock)
+    contract = InstrumentContract(
+        "SYNTH", delisted_at=datetime(2024, 1, 1, 3, tzinfo=UTC)
+    )
+    spec = FeatureSpec("body", FeatureKind.BODY_RETURN)
+    active = np.ones(len(clock), dtype=bool)
+    result = align_native_feature(spec, raw, contract, clock, active, timeframe="1h")
+    np.testing.assert_array_equal(result[1], [True, True, False])
+    assert result[0][2] == 0.0
+    with pytest.raises(
+        ValueError, match="base timestamps must be nonempty and strictly increasing"
+    ):
+        align_native_feature(spec, raw, contract, clock[::-1], active, timeframe="1h")
+
+
+def test_exact_representable_instrument_datetime_boundaries():
+    earliest = datetime(1677, 9, 21, 0, 12, 43, 145225, tzinfo=UTC)
+    latest = datetime(2262, 4, 11, 23, 47, 16, 854775, tzinfo=UTC)
+    contract = InstrumentContract(
+        "SYNTH",
+        listed_at=earliest,
+        delisted_at=latest,
+        execution_rules=(
+            InstrumentExecutionRule(latest, 2, 2, 2),
+            InstrumentExecutionRule(earliest, 1, 1, 1),
+        ),
+    )
+    clock = np.array(
+        [-9223372036854775000, 9223372036854774999, 9223372036854775000],
+        dtype="datetime64[ns]",
+    )
+    np.testing.assert_array_equal(
+        _economics(clock, contract).symbol_active[:, 0], [True, True, False]
+    )
+    for array in contract.execution_rule_arrays(clock):
+        np.testing.assert_array_equal(array, [1, 1, 2])
+
+
+@pytest.mark.parametrize(
+    ("clock", "message"),
+    [
+        (np.array(["2500-01-01"], dtype="datetime64[D]"), "finite nanosecond range"),
+        (np.array([1], dtype="datetime64[ps]"), "sub-nanosecond"),
+        (np.array(["NaT"], dtype="datetime64[ns]"), "NaT"),
+    ],
+)
+def test_legacy_decision_clock_rejects_lossy_time_before_alignment(clock, message):
+    timestamps = _timestamps()
+    raw = _source(timestamps, timestamps)
+    with pytest.raises(ValueError, match=message):
+        align_native_feature(
+            FeatureSpec("body", FeatureKind.BODY_RETURN),
+            raw,
+            InstrumentContract("SYNTH"),
+            clock,
+            np.ones(len(clock), dtype=bool),
+            timeframe="1h",
+        )
+
+
+def test_economic_availability_scalar_broadcast_preserves_exact_timestamp():
+    clock = _timestamps()
+    instant = np.datetime64("2024-01-01T02:00", "m")
+    result = _economics(clock, InstrumentContract("SYNTH"), available_at=instant)
+    np.testing.assert_array_equal(
+        result.information_available[:, 0], [False, True, True]
+    )
+    assert result.available_at.dtype == np.dtype("datetime64[ns]")
+    assert np.all(result.available_at == instant)

@@ -59,9 +59,11 @@ def _canonical_ns_timestamp(value: object, *, field: str) -> str:
 
 
 def _payload_text(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
+    # Inspect the real type without consulting a foreign object's __class__.
+    # The owning constructors enforce exact native strings and field semantics.
+    if not issubclass(type(value), str):
         raise ContractViolationError(f"{field} must be a string")
-    return value
+    return cast(str, value)
 
 
 @dataclass(frozen=True, slots=True)

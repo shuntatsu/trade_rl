@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeGuard
 
+from tools.github_workflow_ref_guard import _valid_branch_name
+
 API_VERSION = "2022-11-28"
 _RETIREMENT_ORIGIN_URLS = frozenset(
     {
@@ -180,24 +182,43 @@ class GitHubApi:
             base_repo = base.get("repo")
             if not isinstance(base_repo, dict):
                 raise RuntimeError("pull request base repository is missing")
-            if base_repo.get("full_name") != self._repository:
+            base_repository = base_repo.get("full_name")
+            if (
+                not _valid_open_pr_repository_name(base_repository)
+                or base_repository.casefold() != self._repository.casefold()
+            ):
                 raise RuntimeError("pull request base repository does not match target")
             base_name = base.get("ref")
             base_sha = base.get("sha")
-            if not isinstance(base_name, str) or not isinstance(base_sha, str):
+            if (
+                not isinstance(base_name, str)
+                or not _valid_branch_name(base_name)
+                or type(base_sha) is not str
+                or not _is_nonzero_oid(base_sha)
+            ):
                 raise RuntimeError("pull request base ref has an invalid shape")
 
             head_name: str | None = None
             head_sha: str | None = None
-            head_repo = head.get("repo")
-            if (
-                isinstance(head_repo, dict)
-                and head_repo.get("full_name") == self._repository
-            ):
+            if "repo" not in head:
+                raise RuntimeError("pull request head repository is missing")
+            head_repo = head["repo"]
+            head_repository: str | None = None
+            if head_repo is not None:
+                if not isinstance(head_repo, dict):
+                    raise RuntimeError("pull request head repository is malformed")
+                full_name = head_repo.get("full_name")
+                if not _valid_open_pr_repository_name(full_name):
+                    raise RuntimeError("pull request head repository name is malformed")
+                head_repository = full_name.casefold()
+            if head_repository == self._repository.casefold():
                 raw_head_name = head.get("ref")
                 raw_head_sha = head.get("sha")
-                if not isinstance(raw_head_name, str) or not isinstance(
-                    raw_head_sha, str
+                if (
+                    not isinstance(raw_head_name, str)
+                    or not _valid_branch_name(raw_head_name)
+                    or type(raw_head_sha) is not str
+                    or not _is_nonzero_oid(raw_head_sha)
                 ):
                     raise RuntimeError("pull request head ref has an invalid shape")
                 head_name = raw_head_name
@@ -485,6 +506,15 @@ def reachable_commits(shas: Iterable[str]) -> frozenset[str]:
     if process.returncode != 0:
         raise RuntimeError(f"git rev-list failed: {process.stderr.strip()}")
     return frozenset(line for line in process.stdout.splitlines() if line)
+
+
+def _valid_open_pr_repository_name(value: object) -> TypeGuard[str]:
+    """Accept a native ASCII owner/name, not URL dot segments."""
+    return (
+        type(value) is str
+        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is not None
+        and all(part not in {".", ".."} for part in value.split("/"))
+    )
 
 
 def _is_nonzero_oid(value: object) -> TypeGuard[str]:

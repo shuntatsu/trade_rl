@@ -46,7 +46,8 @@ def _size(value: Any, name: str) -> int:
     return value
 
 
-def _path(value: str) -> str:
+def validate_registry_path(value: str) -> str:
+    """Validate the caller-supplied Git tree path without transport I/O."""
     if (
         type(value) is not str
         or not value
@@ -76,7 +77,7 @@ class GitHubRegistryObjectReader:
             raise ValueError("expected repository must use owner/name form")
         self._api = api
         self._repository = expected_repository
-        self._registry_path = _path(registry_path)
+        self._registry_path = validate_registry_path(registry_path)
 
     def read_registry_bytes(self, repository: str, commit_oid: str) -> bytes:
         """Fail closed on absent/drifting objects; never update a GitHub ref."""
@@ -196,4 +197,4 @@ class GitHubRegistryObjectReader:
         return raw
 
 
-__all__ = ["GitHubRegistryObjectReader"]
+__all__ = ["GitHubRegistryObjectReader", "validate_registry_path"]

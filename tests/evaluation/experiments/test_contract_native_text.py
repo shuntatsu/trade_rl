@@ -2,12 +2,17 @@
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 
 import pytest
 
 from tests.evaluation.experiments.test_contract_native_rosters import _freeze
 from tests.evaluation.experiments.test_contracts import resolved_config, study_plan
+from trade_rl.evaluation.experiments.contracts._common import (
+    contract_sha256,
+    contract_text,
+)
 from trade_rl.evaluation.experiments.errors import ContractViolationError
 
 
@@ -90,3 +95,94 @@ def test_freeze_digest_roster_rejects_non_native_before_hash():
 def test_empty_native_text_still_rejected():
     with pytest.raises(ContractViolationError, match="research_question"):
         study_plan(research_question="")
+
+
+@pytest.mark.parametrize("validator", [contract_text, contract_sha256])
+@pytest.mark.parametrize(
+    "value",
+    [
+        _TrueEmpty(""),
+        _TruthTrap("a" * 64),
+        _ComparisonTrap("a" * 64),
+        3,
+        True,
+        b"a",
+        [],
+        None,
+    ],
+)
+def test_direct_native_text_guards_reject_before_hooks(validator, value):
+    with pytest.raises(ContractViolationError, match="field_name"):
+        validator(value, field="field_name")
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (
+            study_plan,
+            "6dbc0dfad6f9c4b2ed5d4fd98e74e2f93a50aaef9905b51e5c731c81534eeb2d",
+        ),
+        (
+            resolved_config,
+            "3693e51b9416b73f7fa2f3346c0ad38c0ba4579b3ac5f579ec816d1da930601a",
+        ),
+        (
+            lambda: _freeze(("b" * 64,)),
+            "924afe422517f4264dec9c08db5170615d6bd5862fabf1d837ffba6a207ec538",
+        ),
+    ],
+)
+def test_baseline_pinned_canonical_digest(factory, expected):
+    def encode_datetime(value):
+        assert type(value) is datetime
+        return value.astimezone(UTC).isoformat().removesuffix("+00:00") + "Z"
+
+    artifact = factory()
+    encoded = json.dumps(
+        artifact.to_payload(),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+        default=encode_datetime,
+    ).encode("utf-8")
+    assert sha256(encoded).hexdigest() == expected
+    assert artifact.digest == expected
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "dataset_id",
+        "dataset_artifact_digest",
+        "implementation_digest",
+        "runtime_environment_digest",
+    ],
+)
+def test_study_digest_rejects_truth_hook(field):
+    with pytest.raises(ContractViolationError, match=field):
+        study_plan(**{field: _TruthTrap("a" * 64)})
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "signal_name",
+        "fit_cutoff",
+        "evaluation_start",
+        "evaluation_stop_exclusive",
+        "execution_overlay",
+    ],
+)
+def test_run_scalar_text_rejects_truth_hook(field):
+    cfg = resolved_config()
+    with pytest.raises(ContractViolationError, match=field):
+        replace(cfg, **{field: _TruthTrap(getattr(cfg, field))})
+
+
+@pytest.mark.parametrize("field", ["study_digest", "rationale", "frozen_by"])
+def test_freeze_scalar_text_rejects_truth_hook(field):
+    freeze = _freeze(("b" * 64,))
+    with pytest.raises(ContractViolationError, match=field):
+        replace(freeze, **{field: _TruthTrap(getattr(freeze, field))})

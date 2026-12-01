@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from datetime import UTC
 from typing import Mapping
 
 import numpy as np
 
+from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
 from trade_rl.data.contracts import InstrumentContract
+from trade_rl.data.timestamps import utc_timestamp_ns
 
 
 def _readonly(
@@ -110,7 +111,7 @@ def build_market_economic_semantics(
 ) -> MarketEconomicSemantics:
     """Resolve one point-in-time, explicit economic contract for a dataset."""
 
-    resolved_timestamps = np.asarray(timestamps, dtype="datetime64[ns]")
+    resolved_timestamps = _datetime64_values_to_ns_exact(np.asarray(timestamps))
     if resolved_timestamps.ndim != 1 or resolved_timestamps.size < 2:
         raise ValueError("economic timestamps must be a rank-one market clock")
     if not instruments:
@@ -129,7 +130,7 @@ def build_market_economic_semantics(
         field="source_information_available",
     )
     resolved_available_at = _readonly(
-        available_at,
+        _datetime64_values_to_ns_exact(np.asarray(available_at)),
         shape=shape,
         dtype=np.dtype("datetime64[ns]"),
         field="available_at",
@@ -151,16 +152,10 @@ def build_market_economic_semantics(
     lot = np.zeros(shape, dtype=np.float64)
     minimum = np.zeros(shape, dtype=np.float64)
     for symbol_index, contract in enumerate(instruments):
-        listed = np.datetime64(
-            contract.listed_at.astimezone(UTC).replace(tzinfo=None),
-            "ns",
-        )
+        listed = np.datetime64(utc_timestamp_ns(contract.listed_at), "ns")
         mask = resolved_timestamps >= listed
         if contract.delisted_at is not None:
-            delisted = np.datetime64(
-                contract.delisted_at.astimezone(UTC).replace(tzinfo=None),
-                "ns",
-            )
+            delisted = np.datetime64(utc_timestamp_ns(contract.delisted_at), "ns")
             mask &= resolved_timestamps < delisted
         active[:, symbol_index] = mask
         resolved_tick, resolved_lot, resolved_minimum = contract.execution_rule_arrays(

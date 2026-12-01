@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timezone
-from typing import cast
+from datetime import datetime
 
 import numpy as np
 
@@ -18,6 +17,7 @@ from trade_rl.data.contracts import (
 from trade_rl.data.features import calculate_feature_events
 from trade_rl.data.native_clock import NativeBarClock, _native_unmasked_array
 from trade_rl.data.source import NEVER_PUBLISHED_AT, RawMarketSeries
+from trade_rl.data.timestamps import utc_timestamp_ns
 
 _NS_PER_HOUR = 3_600_000_000_000
 # Smallest valid ``datetime64[ns]`` (``NaT`` is the int64 minimum): an absent
@@ -31,14 +31,28 @@ _AlignedFeatureColumns = tuple[
 
 
 def _utc_datetime64(value: datetime) -> np.datetime64:
-    resolved = value.astimezone(timezone.utc).replace(tzinfo=None)
-    return np.datetime64(resolved, "ns")
+    return np.datetime64(utc_timestamp_ns(value), "ns")
 
 
 def _validate_regular_native_series(raw: RawMarketSeries, timeframe: str) -> None:
     expected_step = int(round(timeframe_hours(timeframe) * _NS_PER_HOUR))
-    timestamps = raw.timestamps.astype("datetime64[ns]").astype(np.int64)
-    if timestamps.size >= 2 and np.any(np.diff(timestamps) != expected_step):
+    # RawMarketSeries stores exact, immutable native-endian datetime64[ns].
+    # Check the stored invariant instead of casting potentially corrupted data.
+    stored = raw.timestamps
+    if (
+        type(stored) is not np.ndarray
+        or stored.dtype != np.dtype("datetime64[ns]")
+        or stored.ndim != 1
+        or not stored.size
+        or np.any(np.isnat(stored))
+    ):
+        raise ValueError(
+            "native market timestamps must be finite, nonempty datetime64[ns]"
+        )
+    timestamps = stored.view(np.int64)
+    if np.any(timestamps[1:] <= timestamps[:-1]) or np.any(
+        np.diff(timestamps) != expected_step
+    ):
         raise ValueError(
             f"native {timeframe} market series must be complete and exactly regular"
         )
@@ -142,10 +156,19 @@ def align_native_feature(
     *,
     timeframe: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Calculate on the native clock and causally align to the base clock."""
+    """Calculate on the native clock and causally align to the base clock.
 
+    The direct caller supplies an ordered decision grid and boolean activity
+    mask. Instrument lifetime additionally limits all decision rows.
+    """
+
+    base, active = _decision_grid(base_timestamps, base_active)
+    listed, delisted = _clocked_lifetime(contract)
+    decision_active = active & (base >= listed)
+    if delisted is not None:
+        decision_active &= base < delisted
     values, available, ages, staleness, _ = _align_native_feature_events(
-        spec, raw, contract, base_timestamps, base_active, timeframe=timeframe
+        spec, raw, contract, base, decision_active, timeframe=timeframe
     )
     return values, available, ages, staleness
 
@@ -240,17 +263,9 @@ def _decision_grid(
 def _clocked_lifetime(
     contract: InstrumentContract,
 ) -> tuple[np.datetime64, np.datetime64 | None]:
-    # Convert through microseconds to detect out-of-nanosecond-range lifetimes.
-    def lifecycle_time(value: datetime) -> np.datetime64:
-        utc = value.astimezone(timezone.utc).replace(tzinfo=None)
-        return cast(
-            np.datetime64,
-            _datetime64_values_to_ns_exact(np.asarray(np.datetime64(utc, "us")))[()],
-        )
-
     return (
-        lifecycle_time(contract.listed_at),
-        None if contract.delisted_at is None else lifecycle_time(contract.delisted_at),
+        _utc_datetime64(contract.listed_at),
+        None if contract.delisted_at is None else _utc_datetime64(contract.delisted_at),
     )
 
 

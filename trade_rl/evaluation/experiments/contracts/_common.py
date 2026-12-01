@@ -35,7 +35,7 @@ def contract_aware_datetime(value: object, *, field: str) -> datetime:
 
 
 def contract_non_negative_int(value: object, *, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if type(value) is not int or value < 0:
         raise ContractViolationError(f"{field} must be a non-negative integer")
     return value
 
@@ -46,7 +46,7 @@ def contract_positive_int(
     field: str,
     maximum: int | None = None,
 ) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if type(value) is not int or value <= 0:
         raise ContractViolationError(f"{field} must be a positive integer")
     if maximum is not None and value > maximum:
         raise ContractViolationError(f"{field} must be <= {maximum}")

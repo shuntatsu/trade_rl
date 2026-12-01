@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 import pytest
 
 from tests.evaluation.experiments.test_contracts import resolved_config, study_plan
+from trade_rl.artifacts.hashing import content_digest
+from trade_rl.evaluation.experiments.codec import _resolved_from_payload
 from trade_rl.evaluation.experiments.contracts import (
     ControlledFactor,
     StudyFreeze,
@@ -13,6 +15,10 @@ from trade_rl.evaluation.experiments.contracts import (
 )
 from trade_rl.evaluation.experiments.contracts._common import contract_sha256_tuple
 from trade_rl.evaluation.experiments.errors import ContractViolationError
+from trade_rl.strategies.rl.intent import (
+    PPO_GLOBAL_FEATURE_NAMES,
+    PPO_OBSERVATION_SCHEMA,
+)
 
 
 class _ShortIteration(tuple):
@@ -118,3 +124,78 @@ def test_native_rosters_unchanged() -> None:
     )
     with pytest.raises(ContractViolationError, match="decisions"):
         contract_sha256_tuple((), field="decisions", allow_empty=False)
+
+
+class _FalseTruth(tuple):
+    def __bool__(self):
+        return False
+
+
+@pytest.mark.parametrize(
+    ("index_field", "name_field", "name"),
+    [
+        ("feature_indices", "feature_names", "signal"),
+        ("fit_symbol_indices", "fit_symbol_names", "BTCUSDT"),
+    ],
+)
+@pytest.mark.parametrize(
+    "roster",
+    [
+        _ShortIteration((0, 999)),
+        _EmptyIteration((0, 999)),
+        _IterationTrap((0, 999)),
+        _TruthLengthTrap((0, 999)),
+    ],
+)
+def test_run_index_rosters_reject_non_native_before_hooks(
+    index_field, name_field, name, roster
+):
+    # The short iterator would otherwise discard a declared index and make
+    # the observed roster agree with a one-name input.
+    with pytest.raises(ContractViolationError, match=index_field):
+        replace(resolved_config(), **{index_field: roster, name_field: (name,)})
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+@pytest.mark.parametrize(
+    "roster",
+    [
+        [],
+        _FalseTruth(("forbidden",)),
+        _EmptyIteration(("forbidden",)),
+        _IterationTrap(()),
+        _TruthLengthTrap(()),
+        _ShortIteration(()),
+    ],
+)
+def test_run_global_feature_roster_requires_native_tuple(version, roster):
+    config = resolved_config()
+    fields = {"schema_version": f"resolved_run_config_v{version}"}
+    if version >= 2:
+        fields["ppo_observation_schema"] = PPO_OBSERVATION_SCHEMA
+    with pytest.raises(ContractViolationError, match="ppo_global_feature_names"):
+        replace(config, ppo_global_feature_names=roster, **fields)
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+def test_native_run_rosters_preserve_payload_and_digest(version):
+    fields = {"schema_version": f"resolved_run_config_v{version}"}
+    if version >= 2:
+        fields["ppo_observation_schema"] = PPO_OBSERVATION_SCHEMA
+    config = replace(
+        resolved_config(), ppo_global_feature_names=PPO_GLOBAL_FEATURE_NAMES, **fields
+    )
+    assert config.feature_indices == (0, 1)
+    assert config.fit_symbol_indices == (0, 1)
+    assert config.ppo_global_feature_names == ()
+    payload = config.to_payload()
+    assert payload["feature_indices"] == [0, 1]
+    assert payload["fit_symbol_indices"] == [0, 1]
+    assert ("ppo_global_feature_names" in payload) is (version >= 2)
+    if version >= 2:
+        assert payload["ppo_global_feature_names"] == []
+    assert config.digest == content_digest(payload)
+    restored = _resolved_from_payload(payload, field="resolved")
+    assert restored == config
+    assert restored.to_payload() == payload
+    assert restored.digest == config.digest

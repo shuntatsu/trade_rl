@@ -326,6 +326,8 @@ class CanonicalM2BootstrapConfig:
     study_protocol: StudyProtocol | None = None
 
     def __post_init__(self) -> None:
+        if type(self.schema_version) is not str:
+            raise ValueError("schema_version must be a native string")
         if self.schema_version not in {
             _SCHEMA_VERSION_V1,
             _SCHEMA_VERSION_V2,
@@ -663,7 +665,10 @@ class CanonicalM2BootstrapConfig:
 
 
 def _parse_config(raw: Mapping[str, object]) -> CanonicalM2BootstrapConfig:
-    schema_version = _require_text(raw.get("schema_version"), field="schema_version")
+    raw_schema = raw.get("schema_version")
+    if type(raw_schema) is not str:
+        raise ValueError("schema_version must be a native string")
+    schema_version = _require_text(raw_schema, field="schema_version")
     study_protocol: StudyProtocol | None = None
     if schema_version == _SCHEMA_VERSION_V1:
         _expect_exact_keys(raw, _TOP_LEVEL_KEYS_V1, field="bootstrap config")

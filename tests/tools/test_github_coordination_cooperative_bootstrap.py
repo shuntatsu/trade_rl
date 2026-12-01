@@ -54,8 +54,8 @@ def test_default_preview(api):
 
 
 def test_explicit_creation_and_readback(api):
-    api.registry_rest_oid.side_effect = [b.ZERO_OID, b.ZERO_OID, ROOT]
-    api.registry_graphql_oid.side_effect = [b.ZERO_OID, b.ZERO_OID, ROOT]
+    api.registry_rest_oid.side_effect = [b.ZERO_OID, b.ZERO_OID, ROOT, ROOT]
+    api.registry_graphql_oid.side_effect = [b.ZERO_OID, b.ZERO_OID, ROOT, ROOT]
     r = b.bootstrap_registry("token", ROOT, apply=True)
     api.create_ref.assert_called_once_with(ROOT)
     assert r["registry_ref_created"] is True
@@ -428,3 +428,21 @@ def test_literal_tree_matches_real_git(tmp_path):
     tree = git("mktree", data=f"040000 tree {subtree}\tcoordination\n".encode())
     assert (blob, subtree, tree) == (BLOB_OID, SUB_OID, ROOT_TREE_OID)
     assert b._git_oid(b"tree", b"40000 coordination\0" + bytes.fromhex(subtree)) == tree
+
+
+@pytest.mark.parametrize("changed", ["oid", "main", "viewer"])
+def test_bootstrap_rejects_drift_during_post_cas_object_read(
+    http, monkeypatch, changed
+):
+    original = http.open
+
+    def open_with_drift(request, timeout):
+        response = original(request, timeout)
+        if http.mutations and request.full_url == REPO_URL + "/git/blobs/" + BLOB_OID:
+            setattr(http, changed, "f" * 40 if changed != "viewer" else "worker")
+        return response
+
+    monkeypatch.setattr(http, "open", open_with_drift)
+    with pytest.raises(CASReadbackFailed):
+        b.bootstrap_registry("token", ROOT, apply=True)
+    assert len(http.mutations) == 1

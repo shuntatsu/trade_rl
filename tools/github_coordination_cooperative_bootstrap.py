@@ -337,7 +337,11 @@ def bootstrap_registry(
                 "registry bootstrap outcome unconfirmed; reconcile without retry"
             ) from exc
         try:
-            if _observe(api, oid) != main_oid or api.candidate_bytes(oid) != canonical:
+            if (
+                _observe(api, oid) != main_oid
+                or api.candidate_bytes(oid) != canonical
+                or _observe(api, oid) != main_oid
+            ):
                 raise ValueError("bootstrap source or candidate changed")
         except Exception as exc:
             raise CASReadbackFailed(

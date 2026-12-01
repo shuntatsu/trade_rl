@@ -19,7 +19,7 @@
     {
       "path": "docs/architecture/lean-core.md",
       "heading": "Data contract",
-      "sha256": "b5ede9e842cdcdfdd02eb2af7d1d809829d60a200ffa96c302ffa94a7002c4f6"
+      "sha256": "6a9faa6786eec082d1dd1e9cde0691955dc3d35f6eb7521426ef7e4c06ededf5"
     },
     {
       "path": "docs/architecture/controlled-experiment-loop.md",

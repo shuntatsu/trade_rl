@@ -3,18 +3,37 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import operator
+from collections.abc import Iterable, Sequence
+from itertools import starmap
 
 import numpy as np
 
 from trade_rl.data.contracts import PORTABLE_FEATURE_NUMERICS_SCHEMA
+
+# Bound Python object materialization independently of the input history size.
+_SCALAR_VALIDATION_LIMIT = 256
+_SCALAR_LIST_LIMIT = 4096
+
+
+def _float_values(array: np.ndarray) -> Iterable[float]:
+    """Read an already normalized 1-D array in order as native Python floats."""
+
+    if array.size <= _SCALAR_LIST_LIMIT:
+        return array.tolist()
+    return map(float, array)
 
 
 def _sample(values: np.ndarray | Sequence[float], *, field: str) -> np.ndarray:
     array = np.asarray(values, dtype=np.float64)
     if array.ndim != 1:
         raise ValueError(f"{field} must be one-dimensional")
-    if not np.isfinite(array).all():
+    finite = (
+        all(map(math.isfinite, array.tolist()))
+        if array.size <= _SCALAR_VALIDATION_LIMIT
+        else np.isfinite(array).all()
+    )
+    if not finite:
         raise ValueError(f"{field} must contain only finite values")
     return array
 
@@ -47,7 +66,7 @@ def portable_log(values: np.ndarray) -> np.ndarray:
         raise ValueError("portable log input must contain only positive values")
     flattened = array.reshape(-1, order="C")
     logged = np.fromiter(
-        (math.log(float(value)) for value in flattened),
+        map(math.log, _float_values(flattened)),
         dtype=np.float64,
         count=flattened.size,
     )
@@ -58,14 +77,14 @@ def portable_sum(values: np.ndarray | Sequence[float]) -> float:
     """Sum one finite one-dimensional sequence in fixed order using ``math.fsum``."""
 
     array = _sample(values, field="portable sum input")
-    return math.fsum(float(value) for value in array)
+    return math.fsum(_float_values(array))
 
 
 def portable_mean(values: np.ndarray | Sequence[float]) -> float:
     """Return the population mean of one finite non-empty sequence."""
 
     array = _non_empty(values, field="portable mean input")
-    return math.fsum(float(value) for value in array) / float(array.size)
+    return math.fsum(_float_values(array)) / float(array.size)
 
 
 def portable_variance(values: np.ndarray | Sequence[float]) -> float:
@@ -73,7 +92,7 @@ def portable_variance(values: np.ndarray | Sequence[float]) -> float:
 
     array = _non_empty(values, field="portable variance input")
     center = portable_mean(array)
-    return math.fsum((float(value) - center) ** 2 for value in array) / float(
+    return math.fsum((value - center) ** 2 for value in _float_values(array)) / float(
         array.size
     )
 
@@ -104,8 +123,10 @@ def portable_dot(
 
     left_array, right_array = _paired_samples(left, right, field="portable dot")
     return math.fsum(
-        float(left_value) * float(right_value)
-        for left_value, right_value in zip(left_array, right_array, strict=True)
+        starmap(
+            operator.mul,
+            zip(_float_values(left_array), _float_values(right_array), strict=True),
+        )
     )
 
 
@@ -118,8 +139,10 @@ def portable_covariance(
     left_mean = portable_mean(left_array)
     right_mean = portable_mean(right_array)
     return math.fsum(
-        (float(left_value) - left_mean) * (float(right_value) - right_mean)
-        for left_value, right_value in zip(left_array, right_array, strict=True)
+        (left_value - left_mean) * (right_value - right_mean)
+        for left_value, right_value in zip(
+            _float_values(left_array), _float_values(right_array), strict=True
+        )
     ) / float(left_array.size)
 
 

@@ -8,7 +8,11 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from trade_rl.risk.portfolio import PortfolioRiskConfig, PortfolioRiskModel
+from trade_rl.risk.portfolio import (
+    PortfolioRiskConfig,
+    PortfolioRiskModel,
+    _projected_variance,
+)
 
 
 def test_final_diagnostics_describe_final_weights_after_all_limits() -> None:
@@ -376,3 +380,125 @@ def test_inexact_nonzero_subnormal_variance_rejected(mode):
             market_notional=np.ones(1),
             covariance=np.array([[2 * _TINY]]),
         )
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+def test_disabled_beta_limit_does_not_require_intermediate_projection(mode, sign):
+    target = np.array([sign * 2.0])
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel(PortfolioRiskConfig(max_stress_loss=0.5)).constrain(
+            target,
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            beta=np.array([1e308]),
+            stress_losses=np.ones(1),
+        )
+    np.testing.assert_array_equal(result.weights, [sign * 0.5])
+    assert result.portfolio_beta == sign * 5e307
+    assert result.stress_loss == 0.5
+    assert result.reasons == ("max_stress_loss",)
+    np.testing.assert_array_equal(target, [sign * 2.0])
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_disabled_volatility_limit_does_not_require_intermediate_projection(mode):
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel(PortfolioRiskConfig(max_stress_loss=0.5)).constrain(
+            np.array([2.0]),
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            covariance=np.array([[1e308]]),
+            stress_losses=np.ones(1),
+        )
+    np.testing.assert_array_equal(result.weights, [0.5])
+    assert result.portfolio_volatility == math.sqrt(2.5e307)
+    assert result.stress_loss == 0.5
+    assert result.reasons == ("max_stress_loss",)
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("field", ["beta", "covariance"])
+def test_enabled_limit_still_requires_intermediate_projection(mode, field):
+    config = {"max_abs_beta": 1.0} if field == "beta" else {"volatility_target": 1.0}
+    config["max_stress_loss"] = 0.5
+    data = (
+        {"beta": np.array([1e308])}
+        if field == "beta"
+        else {"covariance": np.array([[1e308]])}
+    )
+    with (
+        np.errstate(all=mode),
+        pytest.raises(ValueError, match="projection must be finite"),
+    ):
+        PortfolioRiskModel(PortfolioRiskConfig(**config)).constrain(
+            np.array([2.0]),
+            portfolio_value=1.0,
+            market_notional=np.ones(1),
+            stress_losses=np.ones(1),
+            **data,
+        )
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_disabled_net_limit_does_not_require_intermediate_sum(mode):
+    target = np.array([1e308, 1e308])
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel().constrain(
+            target, portfolio_value=1.0, market_notional=np.ones(2)
+        )
+    np.testing.assert_array_equal(result.weights, target)
+    assert result.reasons == ()
+
+
+class _FlagBlindMatmul(np.ndarray):
+    """Keep actual matmul values but model a backend that hides underflow flags."""
+
+    def __matmul__(self, other):
+        with np.errstate(under="ignore"):
+            result = np.asarray(self) @ np.asarray(other)
+        if isinstance(result, np.ndarray):
+            return result.view(type(self))
+        return result
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("hidden_flags", [False, True])
+def test_tiny_quadratic_second_contraction_checks_underflow(mode, hidden_flags):
+    # Positive definite: eigenvalues tiny and twice normal_min plus tiny terms.
+    # The outer terms are normal; the first dot cancels to tiny values, which
+    # the second dot multiplies by fractional weights. Real values are used
+    # in both paths; only the reporting of matmul underflow is suppressed in
+    # the flag-blind test double.
+    diagonal = _NORMAL_MIN + 2 * _TINY
+    offdiag = -(_NORMAL_MIN + _TINY)
+    weights = np.array([1.25, 1.25])
+    covariance = np.array([[diagonal, offdiag], [offdiag, diagonal]])
+    exact = sum(
+        (
+            Fraction(float(weights[i]))
+            * Fraction(float(covariance[i, j]))
+            * Fraction(float(weights[j]))
+            for i in range(2)
+            for j in range(2)
+        ),
+        Fraction(),
+    )
+    assert exact == Fraction(25, 8) * Fraction(_TINY)
+    if hidden_flags:
+        with (
+            np.errstate(all=mode),
+            pytest.raises(ValueError, match="covariance projection underflow"),
+        ):
+            _projected_variance(weights.view(_FlagBlindMatmul), covariance)
+    else:
+        with (
+            np.errstate(all=mode),
+            pytest.raises(ValueError, match="covariance projection underflow"),
+        ):
+            PortfolioRiskModel().constrain(
+                weights,
+                portfolio_value=1.0,
+                market_notional=np.ones(2),
+                covariance=covariance,
+            )

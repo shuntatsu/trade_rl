@@ -17,6 +17,7 @@ from trade_rl.simulation.diagnostics.funding import FundingBoundaryEvidence
 from trade_rl.simulation.liquidity import SymbolCapacityEvidence
 from trade_rl.simulation.orders.model import (
     OrderBookState,
+    OrderDomainError,
     OrderEvent,
     OrderIntent,
     OrderStatus,
@@ -24,6 +25,8 @@ from trade_rl.simulation.orders.model import (
     PendingOrder,
     TerminalOrderArchive,
     TimeInForce,
+    _require_order_symbol,
+    _validate_intent_clock,
 )
 from trade_rl.simulation.stateful.bar_lifecycle import StatefulBarLifecycle
 from trade_rl.simulation.stateful.order_transitions import (
@@ -289,8 +292,10 @@ def _execute_stateful_orders_impl(
     reconciliation_cancellations: Sequence[tuple[PendingOrder, PendingOrder]] = (),
 ) -> StatefulExecutionResult:
     dataset = executor.dataset
-    if bars <= 0:
+    if type(bars) is not int or bars <= 0:
         raise ValueError("bars must be positive")
+    if type(start_index) is not int:
+        raise ValueError("start_index must be an integer")
     if start_index < 0 or start_index + bars >= dataset.n_bars:
         raise ValueError("execution interval is outside the dataset")
     _require_market_book_contract(
@@ -302,6 +307,30 @@ def _execute_stateful_orders_impl(
         raise ValueError(
             "retain_debt execution cannot restart from an already terminated book"
         )
+
+    # All supplied orders and explicit reconciliation transitions belong to
+    # the decision-time snapshot. Do not rescan the historical terminal archive.
+    reconciliation_cancellations = tuple(reconciliation_cancellations)
+    pending_at_entry = (
+        *order_book.active_orders,
+        *(order for transition in reconciliation_cancellations for order in transition),
+    )
+    for intent in (*intents, *(order.intent for order in pending_at_entry)):
+        _require_order_symbol(intent.symbol_index, dataset.n_symbols)
+        _validate_intent_clock(
+            intent.submit_index, intent.eligible_index, intent.expiry_index
+        )
+        if intent.submit_index > start_index:
+            raise OrderDomainError("order submission must be known at start_index")
+    for order in pending_at_entry:
+        for index in (order.last_processed_index, order.trigger_index):
+            if index is not None and (
+                type(index) is not int
+                or not order.intent.submit_index <= index <= start_index
+            ):
+                raise OrderDomainError(
+                    "pending order state must be known at start_index"
+                )
 
     executor._validate_native_fixed_configuration()
     native_fixed = dataset.native_clock is not None

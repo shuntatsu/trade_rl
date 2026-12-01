@@ -16,7 +16,12 @@ _TOLERANCE = 1e-12
 def _quadratic_projection(
     weights: np.ndarray, covariance: np.ndarray
 ) -> tuple[float, float]:
-    variance = float(weights @ covariance @ weights)
+    matrix_weights = weights @ covariance
+    variance = float(matrix_weights @ weights)
+    # A BLAS dot product may hide underflow flags. Check the second
+    # contraction's operands explicitly when the result is tiny.
+    if abs(variance) <= np.finfo(np.float64).tiny:
+        np.multiply(matrix_weights, weights)
     cancellation_scale = float(
         np.sum(
             np.abs(weights[:, None] * covariance * weights[None, :]),
@@ -252,15 +257,16 @@ class PortfolioRiskModel:
                 or not np.isfinite(matrix).all()
             ):
                 raise ValueError("covariance must be a finite square matrix")
-            variance = _projected_variance(weights, matrix)
-            volatility = math.sqrt(variance)
-            weights = self._scale_to_limit(
-                weights,
-                volatility,
-                self.config.volatility_target,
-                "volatility_target",
-                reasons,
-            )
+            if self.config.volatility_target is not None:
+                variance = _projected_variance(weights, matrix)
+                volatility = math.sqrt(variance)
+                weights = self._scale_to_limit(
+                    weights,
+                    volatility,
+                    self.config.volatility_target,
+                    "volatility_target",
+                    reasons,
+                )
         elif self.config.volatility_target is not None:
             raise ValueError("volatility_target requires covariance")
 
@@ -269,14 +275,15 @@ class PortfolioRiskModel:
             beta_vector = np.asarray(beta, dtype=np.float64).reshape(-1)
             if beta_vector.shape != weights.shape or not np.isfinite(beta_vector).all():
                 raise ValueError("beta must be a finite vector matching target")
-            portfolio_beta = _projected_exposure(weights, beta_vector, name="beta")
-            weights = self._scale_to_limit(
-                weights,
-                abs(portfolio_beta),
-                self.config.max_abs_beta,
-                "max_abs_beta",
-                reasons,
-            )
+            if self.config.max_abs_beta is not None:
+                portfolio_beta = _projected_exposure(weights, beta_vector, name="beta")
+                weights = self._scale_to_limit(
+                    weights,
+                    abs(portfolio_beta),
+                    self.config.max_abs_beta,
+                    "max_abs_beta",
+                    reasons,
+                )
         elif self.config.max_abs_beta is not None:
             raise ValueError("max_abs_beta requires beta")
 
@@ -290,16 +297,17 @@ class PortfolioRiskModel:
                 raise ValueError(
                     "stress_losses must be a finite vector matching target"
                 )
-            stress_loss = abs(
-                _projected_exposure(weights, stress_vector, name="stress loss")
-            )
-            weights = self._scale_to_limit(
-                weights,
-                stress_loss,
-                self.config.max_stress_loss,
-                "max_stress_loss",
-                reasons,
-            )
+            if self.config.max_stress_loss is not None:
+                stress_loss = abs(
+                    _projected_exposure(weights, stress_vector, name="stress loss")
+                )
+                weights = self._scale_to_limit(
+                    weights,
+                    stress_loss,
+                    self.config.max_stress_loss,
+                    "max_stress_loss",
+                    reasons,
+                )
         elif self.config.max_stress_loss is not None:
             raise ValueError("max_stress_loss requires stress_losses")
 

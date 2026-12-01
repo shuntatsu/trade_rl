@@ -4,10 +4,11 @@ import hashlib
 import json
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from tests.evaluation.experiments.test_resolved_run_schema_identity import _config
-from trade_rl.evaluation.experiments.codec import _resolved_from_payload
+from trade_rl.evaluation.experiments.codec import _as_int, _resolved_from_payload
 from trade_rl.evaluation.experiments.errors import (
     ArtifactIntegrityError,
     ContractViolationError,
@@ -101,6 +102,107 @@ def test_native_number_rejection_preserved(value, reader):
     else:
         with pytest.raises(ContractViolationError, match="gross_budget"):
             replace(config, gross_budget=value)
+
+
+class _PositiveFloatTrap(float):
+    def __float__(self):
+        raise AssertionError("conversion before numeric admission")
+
+
+_RISK_NUMBERS = (
+    ("max_gross", 1),
+    ("max_abs_weight", 1),
+    ("max_turnover", 1),
+    ("drawdown_start", 0),
+    ("drawdown_stop", 1),
+    ("fail_closed_tolerance", 0),
+)
+
+
+@pytest.mark.parametrize("field, native", _RISK_NUMBERS)
+@pytest.mark.parametrize(
+    "convert", [bool, _IntTrap, _PositiveFloatTrap, np.float64, np.int64]
+)
+def test_pretrade_numeric_owner_rejects_non_native_before_hooks(field, native, convert):
+    with pytest.raises(ValueError, match=field):
+        PreTradeRiskConfig(**{field: convert(native)})
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+@pytest.mark.parametrize("field, native", _RISK_NUMBERS)
+@pytest.mark.parametrize("convert", [int, float])
+def test_nested_risk_wire_identity(version, field, native, convert):
+    risk = PreTradeRiskConfig(**{field: convert(native)})
+    config = replace(_config(version), pretrade_risk_config=risk)
+    payload = config.to_payload()
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode()
+    restored = _resolved_from_payload(json.loads(encoded), field="config")
+    assert restored.pretrade_risk_config is not None
+    assert type(getattr(restored.pretrade_risk_config, field)) is convert
+    assert restored.digest == config.digest == hashlib.sha256(encoded).hexdigest()
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+@pytest.mark.parametrize("field, native", _RISK_NUMBERS)
+@pytest.mark.parametrize(
+    "convert", [bool, _IntTrap, _PositiveFloatTrap, np.float64, np.int64]
+)
+def test_nested_risk_reader_rejects_non_native(version, field, native, convert):
+    config = replace(_config(version), pretrade_risk_config=PreTradeRiskConfig())
+    payload = config.to_payload()
+    payload["pretrade_risk_config"][field] = convert(native)
+    with pytest.raises(ArtifactIntegrityError, match="pretrade_risk_config"):
+        _resolved_from_payload(payload, field="config")
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+@pytest.mark.parametrize(
+    "value", [_PositiveFloatTrap(0.5), _IntTrap(1), np.float64(0.5), np.int64(1)]
+)
+@pytest.mark.parametrize("reader", [False, True])
+def test_all_run_versions_reject_in_range_non_native_number(version, value, reader):
+    config = _config(version)
+    if reader:
+        payload = config.to_payload()
+        payload["gross_budget"] = value
+        with pytest.raises(ArtifactIntegrityError, match="gross_budget"):
+            _resolved_from_payload(payload, field="config")
+    else:
+        with pytest.raises(ContractViolationError, match="gross_budget"):
+            replace(config, gross_budget=value)
+
+
+@pytest.mark.parametrize("value", [_IntTrap(1), True, np.int64(1), 1.0])
+def test_integer_codec_rejects_non_native_at_admission(value):
+    with pytest.raises(ArtifactIntegrityError, match="integer_field"):
+        _as_int(value, field="integer_field")
+
+
+@pytest.mark.parametrize("version", range(1, 8))
+@pytest.mark.parametrize(
+    "field",
+    [
+        "signal_index",
+        "feature_indices",
+        "fit_symbol_indices",
+        "ppo_seed",
+        "ppo_total_timesteps",
+    ],
+)
+def test_run_integer_reader_rejects_subclasses_at_named_boundary(version, field):
+    payload = _config(version).to_payload()
+    if isinstance(payload[field], list):
+        payload[field] = [_IntTrap(payload[field][0])]
+    else:
+        payload[field] = _IntTrap(payload[field])
+    with pytest.raises(ArtifactIntegrityError, match=field):
+        _resolved_from_payload(payload, field="config")
 
 
 @pytest.mark.parametrize(

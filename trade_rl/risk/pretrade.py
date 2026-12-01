@@ -50,11 +50,20 @@ class PreTradeRiskConfig:
         for field_name, value in (
             ("max_gross", self.max_gross),
             ("max_abs_weight", self.max_abs_weight),
+            ("max_turnover", self.max_turnover),
             ("drawdown_start", self.drawdown_start),
             ("drawdown_stop", self.drawdown_stop),
             ("fail_closed_tolerance", self.fail_closed_tolerance),
         ):
-            if not math.isfinite(value):
+            if field_name == "max_turnover" and value is None:
+                continue
+            if type(value) is not int and type(value) is not float:
+                raise ValueError(f"{field_name} must be numeric")
+            try:
+                finite = math.isfinite(value)
+            except OverflowError as error:
+                raise ValueError(f"{field_name} must be finite") from error
+            if not finite:
                 raise ValueError(f"{field_name} must be finite")
         if not 0.0 < self.max_gross <= 10.0:
             raise ValueError("max_gross must be within (0, 10]")

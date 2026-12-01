@@ -10,9 +10,11 @@ proof, repository-wide roster completeness, or cleanup authorization.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, NamedTuple, Protocol
 
 from tools.agent_repo.coordination.registry import (
+    REGISTRY_V2,
     CoordinatorRegistry,
     RegistryTransitionPlan,
     parse_registry_bytes,
@@ -310,6 +312,7 @@ def _require_plan_payload(
     repository: str,
     expected_oid: str,
     after_oid: str,
+    observed_at: datetime | None,
 ) -> None:
     """Bind a proposed CAS to canonical before/after content, not just OIDs."""
 
@@ -327,9 +330,13 @@ def _require_plan_payload(
         raise ValueError("registry transition plan fields must be native")
     if plan.after_registry.repository != repository:
         raise ValueError("plan repository differs from CAS repository")
+    if plan.after_registry.schema_version == REGISTRY_V2 and observed_at is None:
+        raise ValueError("v2 registry CAS requires explicit observation time")
 
     if expected_oid == ZERO_OID:
-        before = CoordinatorRegistry(repository)
+        before = CoordinatorRegistry(
+            repository, schema_version=plan.after_registry.schema_version
+        )
     else:
         before = parse_registry_bytes(
             objects.read_registry_bytes(repository, expected_oid)
@@ -351,6 +358,7 @@ def _require_plan_payload(
         before,
         candidate,
         expected_before_digest=plan.before_digest,
+        observed_at=observed_at,
     )
     if rebuilt != plan:
         raise ValueError("transition plan does not match canonical before registry")
@@ -382,8 +390,13 @@ def compare_and_swap_registry_plan(
     expected_coordinator_login: str,
     allow_unprotected_test_mutation: bool = False,
     expected_repository_id: str | None = None,
+    observed_at: datetime | None = None,
 ) -> dict[str, object]:
     """Test-only CAS with canonical commit-payload checks before and after.
+
+    V2 requires a caller-supplied observation time for both stored and
+    candidate lease clocks. This is not an authenticated server clock or
+    an atomic expiry check at the instant GitHub applies the mutation.
 
     The supplied object reader is not independently authenticated here.
     An expected repository node ID, when supplied, is retained through the
@@ -415,6 +428,7 @@ def compare_and_swap_registry_plan(
         repository=repository,
         expected_oid=expected_oid,
         after_oid=after_oid,
+        observed_at=observed_at,
     )
     receipt = compare_and_swap_coordination_ref(
         api,

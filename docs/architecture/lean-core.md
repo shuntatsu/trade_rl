@@ -1393,6 +1393,29 @@ still refuse variable-session inputs. Multiple or intrabar funding,
 independently observed intrabar liquidation order, and venue calendar
 acquisition remain outside this contract.
 
+`trade_rl.data.build.native_spot.build_native_variable_session_spot_dataset`
+constructs the existing v10 Dataset directly from a caller-established complete
+open/close grid and independently expected `ClockedNativeSource` pins computed
+with `variable_session_spot_source_digest`. The latter uses a distinct
+`variable_session_spot_raw_source_v1` namespace and binds the same normalized raw
+array roster, instrument contract and explicit opens. All execution sources
+must use strict `NativeRawMarketSeries`, match the entire declared grid
+(including caller-selected warm-up rows), have complete published/tradable
+source bars, be within the instrument lifetime and as-of cutoff, and use
+unit-multiplier base/quote Spot volume with static rules and zero funding
+events. A delayed actual receipt is retained and masked at its close; it does
+not become timely by being inside the later as-of cutoff. All pins are
+checked before features are computed. The ordered same-session price/volume
+`FeatureSpec` tuple has no legacy timeframe; features reuse the existing
+native event calculation, dependency publication and elapsed-age alignment.
+Fixed/month/variable-session builders share the Spot Dataset assembly,
+normalization arrays and static rule handling. Variable-session build and
+normalization metadata use distinct v1 schema names, without changing the
+v10 Dataset/v7 artifact contract or old fixed/month identity.
+No nominal duration, inferred bars, provider-calendar acquisition or
+authentication, separate higher-clock feature group, derivative acquisition,
+intrabar funding or economic authority is supplied by this builder.
+
 Variable-session shared-portfolio Gym/training/inference accepts the same
 v10 Dataset only with an explicit `SessionFinancialClockContract` containing
 the independently declared `session_open_ns` and `boundaries_ns` for all rows

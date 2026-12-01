@@ -25,7 +25,7 @@ from trade_rl.data.source import MarketDataSource, NativeRawMarketSeries, RawMar
 from trade_rl.data.timestamps import utc_timestamp_ns
 from trade_rl.data.features.clocked_overlay import ClockedNativeFeatureGroup, ClockedNativeSource, append_clocked_native_feature_groups
 from trade_rl.data.native_clock import NativeBarClock
-from trade_rl.data.build.native_spot import build_native_calendar_month_spot_dataset
+from trade_rl.data.build.native_spot import build_native_calendar_month_spot_dataset, build_native_variable_session_spot_dataset, variable_session_spot_source_digest
 from trade_rl.evaluation.series import CalendarMonthReturnSeries, SessionElapsedReturnSeries
 from trade_rl.evaluation.session_returns import run_session_elapsed_portfolio_replay, session_elapsed_return_payload, load_session_elapsed_return_payload
 from trade_rl.evaluation.native_annualization import NativeAnnualization, evaluate_session_elapsed_annualization
@@ -116,6 +116,10 @@ def month(market: MarketDataset, native: ClockedNativeSource, clock: NativeBarCl
         assert_type(result.returns.exact_elapsed_years, Fraction)
         payload = native_calendar_month_return_payload(market, result.returns, start_index=0)
         assert_type(load_native_calendar_month_return_payload(market, payload), CalendarMonthReturnSeries)
+def session_spot_build(raw: NativeRawMarketSeries, contract: InstrumentContract, opens: np.ndarray[Any, Any], closes: np.ndarray[Any, Any]) -> None:
+    pin = assert_type(variable_session_spot_source_digest(raw, contract=contract, session_open_at=opens), str)
+    source = ClockedNativeSource(contract, raw, pin)
+    assert_type(build_native_variable_session_spot_dataset(session_open_at=opens, closes=closes, sources=(source,), feature_specs=(FeatureSpec("ret", FeatureKind.LOG_RETURN),), as_of=np.datetime64("2024-01-01")), MarketDataset)
 def session_elapsed(market: MarketDataset, boundaries: tuple[int, ...]) -> None:
     result = assert_type(run_session_elapsed_portfolio_replay(market, policy, start_index=0, stop_index=2, expected_boundaries_ns=boundaries, expected_nominal_bar_seconds=3600, initial_capital=1000., execution_cost=ExecutionCostConfig()), SharedCashPortfolioReplayResult)
     if isinstance(result.returns, SessionElapsedReturnSeries):
@@ -230,6 +234,9 @@ def bad_cloud(raw: RawMarketSeries, native: NativeRawMarketSeries, clock: Native
 def bad_external(pin: PackageSourcePin, path: Path, source: ExternalPackageInput) -> None:
     ExternalPackageInput(pin, "bad", path)  # expect: arg-type
     verify_external_source_provenance(source, source, runtime_config={}, expected_core_pin_digest="a"*64, expected_research_pin_digest="b"*64)  # expect: call-arg
+def bad_session_build(raw: NativeRawMarketSeries, contract: InstrumentContract, opens: np.ndarray[Any, Any], closes: np.ndarray[Any, Any]) -> None:
+    variable_session_spot_source_digest(raw, contract=contract, session_open_at=[])  # expect: arg-type
+    build_native_variable_session_spot_dataset(session_open_at=opens, closes=closes, sources=[], feature_specs=(FeatureSpec("ret", FeatureKind.LOG_RETURN),), as_of=np.datetime64("2024-01-01"))  # expect: arg-type
 def bad_session(market: MarketDataset) -> None:
     SessionFinancialClockContract(boundaries_ns=[0,1,2], nominal_bar_seconds=1, economic_horizon_seconds=2, rollout_steps=4, gamma=1.0, gae_lambda=0.95, reward_schema="equity_delta_v1")  # expect: arg-type
     run_session_elapsed_portfolio_replay(market, policy, start_index=0, stop_index=2, expected_boundaries_ns=[0,1,2], expected_nominal_bar_seconds=3600, initial_capital=1000., execution_cost=ExecutionCostConfig())  # expect: arg-type

@@ -471,3 +471,39 @@ def test_analysis_rejects_forged_return_kind_and_metric_numbers(
     assert type(stored) is type(invalid)
     with pytest.raises(ArtifactIntegrityError, match=message):
         analyze_evidence_set({0: broken, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7)
+
+
+class _SeedSortTrap(int):
+    def __lt__(self, other: object) -> bool:
+        raise AssertionError("foreign seed comparison")
+
+
+@pytest.mark.parametrize("invalid_seed", ["1", 1.5, True, -1, _SeedSortTrap(1)])
+@pytest.mark.parametrize(
+    "entrypoint", ["analyze", "compare_baseline", "compare_candidate"]
+)
+def test_analysis_rejects_invalid_seed_before_sort(invalid_seed, entrypoint) -> None:
+    runs = {0: _run(0), invalid_seed: _run(1)}
+    with pytest.raises(ArtifactIntegrityError, match="seed roster is malformed"):
+        if entrypoint == "analyze":
+            analyze_evidence_set(runs, n_bootstrap=8, bootstrap_seed=7)
+        elif entrypoint == "compare_baseline":
+            compare_evidence_sets(
+                runs, {0: _run(0), 1: _run(1)}, n_bootstrap=8, bootstrap_seed=7
+            )
+        else:
+            compare_evidence_sets(
+                {0: _run(0), 1: _run(1)}, runs, n_bootstrap=8, bootstrap_seed=7
+            )
+
+
+def test_analysis_native_seed_order_preserves_payload() -> None:
+    runs = {0: _run(0), 1: _run(1)}
+    reversed_runs = dict(reversed(tuple(runs.items())))
+    kwargs = {"n_bootstrap": 8, "bootstrap_seed": 7}
+    assert analyze_evidence_set(reversed_runs, **kwargs) == analyze_evidence_set(
+        runs, **kwargs
+    )
+    assert compare_evidence_sets(
+        reversed_runs, runs, **kwargs
+    ) == compare_evidence_sets(runs, runs, **kwargs)

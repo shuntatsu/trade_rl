@@ -234,7 +234,7 @@ candidate EvidenceSet完成前の実行失敗は `record_experiment_failure` で
 
 後続Experimentのbaselineは初期baselineまたは過去の`ACCEPT_CANDIDATE`で到達可能なEvidenceSetだけである。KEEP/INCONCLUSIVE/INVALID/FAILED candidateを復活させない。
 
-Experiment definition・verification・decision・failure・Study freezeの`schema_version`は、それぞれ実装済みのv1のみを構築・読込時に受理する。未知のversionを同一field集合や自己整合digestだけでv1として解釈しない。既存v1のfield・canonical bytes・digestは変更しない。 `ControlledVerification`の4つの参照digestはネイティブ`str`の小文字SHA-256のみを受理し、比較・ハッシュ動作を上書きできる派生型を保持しない。
+Experiment definition・verification・decision・failure・Study freezeの`schema_version`は、それぞれ実装済みのv1のみを構築・読込時に受理する。未知のversionを同一field集合や自己整合digestだけでv1として解釈しない。既存v1のfield・canonical bytes・digestは変更しない。 `ControlledVerification`の4つの参照digestはネイティブ`str`の小文字SHA-256のみを受理し、比較・ハッシュ動作を上書きできる派生型を保持しない。 `changed_paths`はネイティブ文字列のtupleを要素とするネイティブtuple、`violations`はネイティブ文字列のtupleとして、集合化・比較より前に検証する。
 
 ## Freeze
 

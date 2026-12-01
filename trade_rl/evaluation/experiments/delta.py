@@ -214,11 +214,22 @@ class ControlledVerification:
             raise ArtifactIntegrityError("verification factor is unsupported")
         if not isinstance(self.status, ControlledVerificationStatus):
             raise ArtifactIntegrityError("verification status is unsupported")
+        if type(self.changed_paths) is not tuple or any(
+            type(path) is not tuple or any(type(part) is not str for part in path)
+            for path in self.changed_paths
+        ):
+            raise ArtifactIntegrityError("verification changed paths are not canonical")
         normalized_paths = tuple(sorted(set(self.changed_paths)))
         if normalized_paths != self.changed_paths or any(
             not path or any(not part for part in path) for path in self.changed_paths
         ):
             raise ArtifactIntegrityError("verification changed paths are not canonical")
+        if type(self.violations) is not tuple or any(
+            type(violation) is not str for violation in self.violations
+        ):
+            raise ArtifactIntegrityError(
+                "verification violations must be a native string tuple"
+            )
         if any(not violation for violation in self.violations):
             raise ArtifactIntegrityError("verification violations must be non-empty")
         if self.status is ControlledVerificationStatus.CONTROLLED:

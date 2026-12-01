@@ -340,3 +340,84 @@ def test_verification_rejects_non_native_digest(field, alias_type):
         ArtifactIntegrityError, match=f"^{field} must be a native string$"
     ):
         replace(verification, **{field: alias_type(getattr(verification, field))})
+
+
+class _VerificationTupleTrap(tuple):
+    def __iter__(self):
+        raise AssertionError("tuple iterated before native type validation")
+
+    def __hash__(self):
+        raise AssertionError("tuple hashed before native type validation")
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        None,
+        [("feature_names",)],
+        ("feature_names",),
+        (["feature_names"],),
+        ((1,),),
+        ((_VerificationDigestTrap("feature_names"),),),
+        _VerificationTupleTrap((("feature_names",),)),
+        (_VerificationTupleTrap(("feature_names",)),),
+    ],
+    ids=[
+        "null",
+        "list",
+        "string-row",
+        "list-row",
+        "integer-part",
+        "str-trap",
+        "outer-trap",
+        "row-trap",
+    ],
+)
+def test_verification_requires_native_changed_path_tuples(paths):
+    verification = _records()[1][0]
+    with pytest.raises(
+        ArtifactIntegrityError, match="^verification changed paths are not canonical$"
+    ):
+        replace(verification, changed_paths=paths)
+
+
+@pytest.mark.parametrize(
+    "violations",
+    [
+        None,
+        ["mismatch"],
+        "mismatch",
+        (1,),
+        (_VerificationDigestTrap("mismatch"),),
+        _VerificationTupleTrap(("mismatch",)),
+    ],
+    ids=["null", "list", "string", "integer", "str-trap", "tuple-trap"],
+)
+def test_verification_requires_native_violation_tuple(violations):
+    verification = _records()[1][0]
+    with pytest.raises(
+        ArtifactIntegrityError,
+        match="^verification violations must be a native string tuple$",
+    ):
+        replace(
+            verification,
+            status=ControlledVerificationStatus.INVALID,
+            violations=violations,
+        )
+
+
+def test_verification_native_invalid_record_roundtrip():
+    verification = replace(
+        _records()[1][0],
+        status=ControlledVerificationStatus.INVALID,
+        changed_paths=(),
+        violations=("mismatch",),
+    )
+    restored = _verification_from_payload(
+        json.loads(canonical_json_bytes(verification.to_payload()))
+    )
+    assert restored == verification
+    assert restored.digest == verification.digest
+    assert type(restored.changed_paths) is tuple
+    assert type(restored.violations) is tuple
+    assert type(restored.violations[0]) is str

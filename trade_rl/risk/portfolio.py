@@ -14,22 +14,29 @@ _TOLERANCE = 1e-12
 
 
 def _projected_variance(weights: np.ndarray, covariance: np.ndarray) -> float:
-    with np.errstate(over="ignore", invalid="ignore"):
-        variance = float(weights @ covariance @ weights)
-        cancellation_scale = float(
-            np.sum(
-                np.abs(weights[:, None] * covariance * weights[None, :]),
-                dtype=np.float64,
+    # Reject detected quadratic-form underflow instead of publishing a
+    # spurious zero diagnostic. Caller NumPy error modes are not policy.
+    try:
+        with np.errstate(over="ignore", invalid="ignore", under="raise"):
+            variance = float(weights @ covariance @ weights)
+            cancellation_scale = float(
+                np.sum(
+                    np.abs(weights[:, None] * covariance * weights[None, :]),
+                    dtype=np.float64,
+                )
             )
-        )
+    except FloatingPointError as error:
+        raise ValueError("covariance projection underflow") from error
     if not math.isfinite(variance) or not math.isfinite(cancellation_scale):
         raise ValueError("covariance projection must be finite")
 
     # The quadratic form uses two floating-point dot products. Bound only
     # cancellation-sized negatives using the sum of its actual term magnitudes.
-    roundoff_bound = (
-        8.0 * np.finfo(np.float64).eps * covariance.size * cancellation_scale
-    )
+    # Rounding the tolerance to zero only tightens the negative check.
+    with np.errstate(under="ignore"):
+        roundoff_bound = (
+            8.0 * np.finfo(np.float64).eps * covariance.size * cancellation_scale
+        )
     if variance < -roundoff_bound:
         raise ValueError("covariance implies negative portfolio variance")
     return max(variance, 0.0)

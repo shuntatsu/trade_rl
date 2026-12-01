@@ -89,9 +89,10 @@ def test_unrepresentable_nonzero_liquidity_cap_fails_closed() -> None:
         )
 
 
-def test_net_limit_cannot_use_nonfinite_projection() -> None:
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_net_limit_cannot_use_nonfinite_projection(mode) -> None:
     with (
-        np.errstate(all="ignore"),
+        np.errstate(all=mode),
         pytest.raises(ValueError, match="net exposure projection must be finite"),
     ):
         PortfolioRiskModel(PortfolioRiskConfig(max_net_exposure=0.5)).constrain(
@@ -176,3 +177,75 @@ def test_exact_subnormal_intermediate_and_conservative_rounding_remain_usable(mo
     exact = Fraction(_NORMAL_MIN) / 3
     assert 0 < Fraction(float(result.weights[0])) <= exact
     assert float(result.weights[0]) == float(exact)
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("late", [False, True])
+def test_lost_positive_covariance_projection_fails_closed(mode, late):
+    config = PortfolioRiskConfig(max_stress_loss=1e-100 if late else None)
+    target = np.array([1.0 if late else 1e-200])
+    extras = {"stress_losses": np.array([1e100])} if late else {}
+    assert 0 < Fraction(1e-200) ** 2
+    assert float(Fraction(1e-200) ** 2) == 0.0
+    with (
+        np.errstate(all=mode),
+        pytest.raises(ValueError, match="covariance projection.*underflow"),
+    ):
+        PortfolioRiskModel(config).constrain(
+            target,
+            portfolio_value=1.0,
+            market_notional=np.array([1.0]),
+            covariance=np.array([[1.0]]),
+            **extras,
+        )
+    np.testing.assert_array_equal(target, [1.0 if late else 1e-200])
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+@pytest.mark.parametrize("variance", [0.0, _TINY])
+def test_exact_tiny_covariance_projection_preserves_nonzero_variance(mode, variance):
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel().constrain(
+            np.array([1.0]),
+            portfolio_value=1.0,
+            market_notional=np.array([1.0]),
+            covariance=np.array([[variance]]),
+        )
+    assert result.portfolio_volatility == math.sqrt(variance)
+    assert result.weights[0] == 1.0
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_covariance_projection_overflow_remains_domain_error(mode):
+    with (
+        np.errstate(all=mode),
+        pytest.raises(ValueError, match="covariance projection must be finite"),
+    ):
+        PortfolioRiskModel().constrain(
+            np.array([2.0]),
+            portfolio_value=1.0,
+            market_notional=np.array([1.0]),
+            covariance=np.array([[1e308]]),
+        )
+
+
+@pytest.mark.parametrize("downstream", ["beta", "stress"])
+def test_unlimited_diagnostics_still_describe_downstream_final_weights(downstream):
+    model = PortfolioRiskModel(
+        PortfolioRiskConfig(
+            max_abs_beta=0.125 if downstream == "beta" else None,
+            max_stress_loss=0.125 if downstream == "stress" else None,
+        )
+    )
+    result = model.constrain(
+        np.array([0.5, 0.5]),
+        portfolio_value=1.0,
+        market_notional=np.ones(2),
+        covariance=np.eye(2),
+        beta=np.ones(2),
+        **({"stress_losses": np.ones(2)} if downstream == "stress" else {}),
+    )
+    np.testing.assert_array_equal(result.weights, [0.0625, 0.0625])
+    assert result.portfolio_volatility == pytest.approx(math.sqrt(2) / 16)
+    assert result.portfolio_beta == 0.125
+    assert result.stress_loss == (0.125 if downstream == "stress" else 0.0)

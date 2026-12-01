@@ -213,6 +213,8 @@ factorごとに影響しないstrategyのraw returnsを完全一致で検証す�
 - symbolは同calendar shockを共有し得るため、cross-symbol significance claimを作らない。
 - symbol別結果、正負count、median、worst/best、drawdown/cost/turnover等はdescriptive evidenceとして保持する。
 
+保存済み `controlled_evidence_analysis_v1` は、内側のanalysis digest・外側のbinding digest・EvidenceSet fingerprintを検査しただけでは解析内容の真正性を証明しない。Study reconstructionは同じ読込済みRun snapshotと凍結Planの `n_bootstrap` / `bootstrap_seed` から既存の `analyze_evidence_set` を再実行し、baselineと全candidateの解析内容全体をcanonical JSONで照合する。欠落・余分なfield、seed/symbol roster、型、統計値やbootstrap条件の差異は、両digestを再計算しても拒否する。比較・decision前のcandidateも対象とし、同じ再構築内で各evidence nodeを一度照合する。正当な既存v1のwriter、保存形式、fingerprint、統計式、乱数streamは変えず、artifactを上書きしない。再構築は派生統計の計算費用を伴い、当時と異なる数値runtimeのbit-level互換性、自己整合した全Studyの改変防止、経済評価の真正性を保証するものではない。
+
 ## State machine and lineage
 
 Study mutationは`StudyStore.mutation_lock()`でprocess間serializeし、各mutation前にdisk artifactからstateを再構築する。別DBやin-memory pointerをstateの正本にしない。 read-only `inspect_study` も同じmutation lock内でdisk graphを再構築するため、inspectionとmutationが別moduleでもstate authorityはfilesystemのままである。

@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.evaluation.experiments.analysis import (
     PPO_HOLDING_DURATION_COMPARISON_SCHEMA,
     PPO_SHARED_CASH_HOLDING_DURATION_COMPARISON_SCHEMA,
+    analyze_evidence_set,
     compare_evidence_sets,
 )
 from trade_rl.evaluation.experiments.codec import (
@@ -136,6 +138,23 @@ def _load_evidence_node(
         store.read_json(relative / "analysis.json"),
         expected_evidence_fingerprint=evidence.evidence.fingerprint,
     )
+    # The two stored hashes only bind the claimed statistics to the named
+    # EvidenceSet. They cannot establish that those statistics were derived
+    # from its actual returns using the frozen Study bootstrap parameters.
+    try:
+        expected_analysis = analyze_evidence_set(
+            evidence.runs,
+            n_bootstrap=plan.n_bootstrap,
+            bootstrap_seed=plan.bootstrap_seed,
+        )
+    except (ValueError, OverflowError) as error:
+        raise ArtifactIntegrityError(
+            f"{relative} analysis cannot be reconstructed from evidence"
+        ) from error
+    if canonical_json_bytes(analysis.analysis) != canonical_json_bytes(
+        expected_analysis
+    ):
+        raise ArtifactIntegrityError(f"{relative} analysis does not match evidence")
     return evidence, analysis
 
 

@@ -280,3 +280,52 @@ def test_registry_path_must_match_exact_tree_entry_before_blob_or_cas(
         assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
         assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
         assert not objects.calls
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "duplicate", "message"),
+    [
+        (
+            "blob",
+            "100644",
+            True,
+            "duplicate tree entry path prevents registry path uniqueness",
+        ),
+        ("tree", "040000", False, r"registry path must be an ordinary blob \(100644\)"),
+        (
+            "commit",
+            "160000",
+            False,
+            r"registry path must be an ordinary blob \(100644\)",
+        ),
+        ("blob", "120000", False, r"registry path must be an ordinary blob \(100644\)"),
+        ("blob", "100755", False, r"registry path must be an ordinary blob \(100644\)"),
+    ],
+)
+@pytest.mark.parametrize("endpoint", ("audit", "transaction"))
+def test_registry_tree_entry_must_be_unique_ordinary_blob_before_read_or_cas(
+    endpoint, kind, mode, duplicate, message
+):
+    path = audit_tests.PATH
+    entry = {"path": path, "type": kind, "mode": mode, "sha": "e" * 40, "size": 1}
+    entries = [entry, dict(entry)] if duplicate else [entry]
+    if endpoint == "audit":
+        api = audit_tests.FakeGitHub()
+        api.drifts[f"git/trees/{audit_tests.TREE}"] = (1, {"tree": entries})
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            audit_tests.audit(api, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in api.calls)
+        assert all(method == "GET" for method, _ in api.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in api.calls)
+    else:
+        graphql, rest, objects = transaction_tests.fixture()
+        rest.drift[f"git/trees/{transaction_tests.BEFORE_TREE}"] = (
+            1,
+            {"tree": entries},
+        )
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            transaction_tests.run(graphql, rest, objects, registry_path=path)
+        assert any(s.startswith("git/trees/") for _, s in rest.calls)
+        assert not any(s.startswith("git/blobs/") for _, s in rest.calls)
+        assert graphql.mutations == 0 and graphql.oid == transaction_tests.BEFORE
+        assert not objects.calls

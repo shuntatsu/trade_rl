@@ -5,9 +5,18 @@ from __future__ import annotations
 import pytest
 
 from tests.tools.test_github_work_inventory import FakeWorkApi
+from tools import github_work_inventory
 from tools.github_work_inventory import GitHubWorkApi, _pull_identity, build_inventory
 
 _REPOSITORY = "shuntatsu/trade_rl"
+
+
+class _RepositoryAlias(str):
+    def casefold(self):
+        raise AssertionError("foreign repository compared")
+
+    def split(self, *args, **kwargs):
+        raise AssertionError("foreign repository inspected")
 
 
 def _pr(head_repository_fields: dict[str, object]) -> dict[str, object]:
@@ -128,26 +137,51 @@ def test_native_ascii_repository_names_keep_local_and_fork_contract(
     )
 
 
-@pytest.mark.parametrize("name", ["./.", "../..", "owner/.", "../fork"])
+@pytest.mark.parametrize(
+    "name", ["./.", "../..", "owner/.", "../fork", _RepositoryAlias(_REPOSITORY)]
+)
 @pytest.mark.parametrize("endpoint", ("adapter", "inventory"))
 def test_inventory_rejects_invalid_target_before_transport(name, endpoint, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("transport reached for invalid target")
+
     if endpoint == "adapter":
+        monkeypatch.setattr(github_work_inventory, "GitHubApi", forbidden)
         with pytest.raises(ValueError, match="repository must"):
             GitHubWorkApi(repository=name, token="fake")
         return
     api = FakeWorkApi()
     api.repository = name
-
-    def forbidden():
-        pytest.fail("transport reached for invalid target")
-
-    monkeypatch.setattr(api, "repository_default_branch", forbidden)
+    for method in (
+        "repository_default_branch",
+        "branches",
+        "open_pulls",
+        "open_issues",
+        "issue_comments",
+        "compare_head_to_main",
+    ):
+        monkeypatch.setattr(api, method, forbidden)
     with pytest.raises(ValueError, match="repository must"):
         build_inventory(api)
 
 
-def test_inventory_rejects_malformed_fork_before_projection():
+@pytest.mark.parametrize("compare_prs", (False, True))
+@pytest.mark.parametrize("name", ("../..", _RepositoryAlias("other/fork")))
+def test_inventory_rejects_malformed_fork_before_projection(
+    compare_prs, name, monkeypatch
+):
     api = FakeWorkApi()
-    api.pull_rows = [_pr({"repo": {"full_name": "../.."}})]
+    api.pull_rows = [_pr({"repo": {"full_name": name}})]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("comparison or later projection reached")
+
+    monkeypatch.setattr(api, "compare_head_to_main", forbidden)
+    monkeypatch.setattr(api, "open_issues", forbidden)
     with pytest.raises(ValueError, match="PR head repository"):
-        build_inventory(api, compare_prs=True)
+        build_inventory(api, compare_prs=compare_prs)
+
+
+def test_pull_identity_rejects_non_native_target_before_comparison():
+    with pytest.raises(ValueError, match="repository must"):
+        _pull_identity(_pr({"repo": None}), _RepositoryAlias(_REPOSITORY))

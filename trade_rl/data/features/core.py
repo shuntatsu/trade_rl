@@ -744,7 +744,7 @@ def calculate_feature_events(
         # Only ordinary finite positive price extrema are interchangeable
         # with the legacy NumPy reductions. The stable-input contract allows
         # native scalar iteration; custom input paths retain their old reads.
-        linear_legacy = (
+        linear_trailing = (
             kind
             in {
                 FeatureKind.ICHIMOKU_TENKAN_DISTANCE,
@@ -753,8 +753,14 @@ def calculate_feature_events(
                 FeatureKind.ICHIMOKU_CLOUD_THICKNESS,
                 FeatureKind.ICHIMOKU_CLOUD_EDGE_DISTANCE,
                 FeatureKind.ICHIMOKU_CLOUD_TWIST,
+                FeatureKind.STOCHASTIC_K,
+                FeatureKind.WILLIAMS_R,
             }
             and type(spec) is FeatureSpec
+            and (
+                kind not in {FeatureKind.STOCHASTIC_K, FeatureKind.WILLIAMS_R}
+                or type(spec.lookback) is int
+            )
             and type(close) is np.ndarray
             and close.dtype == np.dtype(np.float64)
             and type(high) is np.ndarray
@@ -766,13 +772,13 @@ def calculate_feature_events(
             and np.all(high > 0.0)
             and np.all(low > 0.0)
         )
-        legacy_extrema: dict[int, tuple[int, Iterator[tuple[int, float, float]]]] = {}
+        trailing_iterators: dict[
+            int, tuple[int, Iterator[tuple[int, float, float]]]
+        ] = {}
 
-        def legacy_line(period: int, index: int) -> float:
+        def native_extrema(period: int, index: int) -> tuple[float, float]:
             start = index - period + 1
-            if not linear_legacy:
-                return _ichimoku_line(high, low, start, index + 1)
-            prior = legacy_extrema.get(period)
+            prior = trailing_iterators.get(period)
             if prior is None or prior[0] != index - 1:
                 # The iterator is lazy: read only up to the admitted row.
                 # A gap restarts exactly at the first required dependency.
@@ -780,7 +786,13 @@ def calculate_feature_events(
             else:
                 iterator = prior[1]
             _, highest, lowest = next(iterator)
-            legacy_extrema[period] = (index, iterator)
+            trailing_iterators[period] = (index, iterator)
+            return highest, lowest
+
+        def legacy_line(period: int, index: int) -> float:
+            if not linear_trailing:
+                return _ichimoku_line(high, low, index - period + 1, index + 1)
+            highest, lowest = native_extrema(period, index)
             # Keep the legacy sum-before-half, not the explicit profile's
             # overflow-safe midpoint. These are distinct numeric contracts.
             return 0.5 * (highest + lowest)
@@ -1141,8 +1153,11 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    highest = float(np.max(high[start : index + 1]))
-                    lowest = float(np.min(low[start : index + 1]))
+                    if linear_trailing:
+                        highest, lowest = native_extrema(spec.lookback, index)
+                    else:
+                        highest = float(np.max(high[start : index + 1]))
+                        lowest = float(np.min(low[start : index + 1]))
                     spread = highest - lowest
                     ratio = (
                         0.5 if spread <= _EPSILON else (close[index] - lowest) / spread

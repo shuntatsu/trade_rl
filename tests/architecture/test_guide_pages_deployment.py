@@ -62,3 +62,19 @@ def test_guide_builds_are_bound_to_the_exact_verified_revision() -> None:
     )
     assert deploy_revision in deploy
     assert ci_revision in ci
+
+
+def test_browser_verification_uses_same_explicit_supported_runner() -> None:
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    guide = ci.split("  guide:\n", 1)[1].split("  market-store:\n", 1)[0]
+    smoke = _workflow().split("  smoke:\n", 1)[1]
+    for job, browser_command in (
+        (guide, "npm run e2e"),
+        (smoke, "npm run e2e:public"),
+    ):
+        assert "    runs-on: ubuntu-24.04\n" in job
+        assert "run: npx playwright install --with-deps chromium" in job
+        assert f"run: {browser_command}\n" in job
+        assert "continue-on-error" not in job
+    assert guide.index("Install Chromium") < guide.index("Browser UX and accessibility")
+    assert smoke.index("Install Chromium") < smoke.index("Smoke public Guide")

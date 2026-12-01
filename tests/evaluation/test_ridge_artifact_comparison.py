@@ -494,7 +494,11 @@ def test_comparison_config_rejects_nested_boolean_numeric_values(
     if owner == "execution":
         execution_cost = replace(execution_cost, **{field: value})
     else:
-        risk = replace(risk, **{field: value})
+        with pytest.raises(ValueError, match=field):
+            replace(risk, **{field: value})
+        # Deliberately corrupt a valid instance to exercise the independent
+        # comparison boundary even when the risk owner rejects construction.
+        object.__setattr__(risk, field, value)
 
     with pytest.raises(ValueError, match="boolean"):
         _config(api, execution_cost=execution_cost, risk=risk)

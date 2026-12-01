@@ -90,11 +90,11 @@ def test_study_read_rejects_in_place_mutation_during_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A non-cooperating writer cannot alter a published Study read in flight."""
-    from trade_rl.evaluation.experiments import store as store_module
+    from trade_rl.artifacts import verified_file
 
     store = StudyStore(tmp_path / "study")
     target = store.publish_json_once("plan.json", {"trusted": True})
-    real_open = store_module.open_regular_binary
+    real_open = verified_file.open_regular_binary
     raced = False
 
     class MutatingRead:
@@ -117,7 +117,7 @@ def test_study_read_rejects_in_place_mutation_during_read(
         with real_open(path, field=field) as handle:
             yield MutatingRead(handle)
 
-    monkeypatch.setattr(store_module, "open_regular_binary", changing_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", changing_open)
     with pytest.raises(ArtifactIntegrityError, match="changed during read"):
         store.read_json("plan.json")
 
@@ -130,11 +130,11 @@ def test_study_read_maps_unlinked_leaf_during_read_to_integrity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A late unlink is an integrity failure, not a malformed JSON verdict."""
-    from trade_rl.evaluation.experiments import store as store_module
+    from trade_rl.artifacts import verified_file
 
     store = StudyStore(tmp_path / "study")
     target = store.publish_json_once("plan.json", {"trusted": True})
-    real_open = store_module.open_regular_binary
+    real_open = verified_file.open_regular_binary
     removed = False
 
     class UnlinkDuringRead:
@@ -157,7 +157,7 @@ def test_study_read_maps_unlinked_leaf_during_read_to_integrity_error(
         with real_open(path, field=field) as handle:
             yield UnlinkDuringRead(handle)
 
-    monkeypatch.setattr(store_module, "open_regular_binary", changing_open)
+    monkeypatch.setattr(verified_file, "open_regular_binary", changing_open)
     with pytest.raises(
         ArtifactIntegrityError, match="Study artifact changed during read"
     ):

@@ -624,6 +624,11 @@ PPO trainingとcanonical replayはprivateなdefault-risk factoryを持たず、�
 authorityを使う。これは閾値変更ではなく、training/replay間の将来driftを防ぐ
 ownership契約である。
 
+`PreTradeRiskConfig` の数値fieldは有限の組込み整数・浮動小数点のみを
+受理し、真偽値や派生数値型の変換・比較hookを呼び出す前に拒否する。
+`emergency_turnover_override` は組込みの `bool` のみを受理し、型偽装hookを呼ばない。
+`max_turnover=None` は従来通りで、正常な数値fieldの
+型・閾値・計算順序を変更しない。外部callerは数値を明示的に正規化する。
 
 Risk / executionが担当するもの:
 

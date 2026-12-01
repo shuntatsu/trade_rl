@@ -61,7 +61,7 @@ class ExperimentDefinition:
             self.candidate_requested_config_digest,
             field="candidate_requested_config_digest",
         )
-        if not isinstance(self.candidate_config, ResolvedRunConfig):
+        if type(self.candidate_config) is not ResolvedRunConfig:
             raise ContractViolationError("candidate_config must be a ResolvedRunConfig")
         if self.candidate_config.supervised_forecast_horizon_hours != 24:
             raise ContractViolationError(

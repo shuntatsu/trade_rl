@@ -19,6 +19,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from tools import github_coordination_ref_cas as cas
@@ -425,11 +426,13 @@ def prepare_disposable_registry_plan(
     from tools.github_coordination_ref_cas import ZERO_OID
 
     before = (
-        CoordinatorRegistry(repository)
+        None
         if expected_oid == ZERO_OID
         else parse_registry_bytes(objects.read_registry_bytes(repository, expected_oid))
     )
     after = parse_registry_bytes(objects.read_registry_bytes(repository, after_oid))
+    if before is None:
+        before = CoordinatorRegistry(repository, schema_version=after.schema_version)
     if before.repository != repository or after.repository != repository:
         raise ValueError("registry repository differs from the disposable target")
     prior = {entry.status.task_id: entry for entry in before.entries}
@@ -457,8 +460,13 @@ def execute_disposable_registry_cas(
     after_oid: str,
     expected_coordinator_login: str,
     allow_unprotected_test_mutation: bool = False,
+    observed_at: datetime | None = None,
 ) -> dict[str, object]:
-    """Exactly one guarded CAS attempt; no retry, rollback or cleanup grant."""
+    """Exactly one guarded CAS attempt; no retry, rollback or cleanup grant.
+
+    For v2, use the explicitly supplied observation time or the local UTC
+    clock. The low-level primitive rechecks both persisted and proposed clocks.
+    """
     from tools.github_coordination_ref_cas import (
         _validated_test_only_update,
         compare_and_swap_registry_plan,
@@ -486,6 +494,7 @@ def execute_disposable_registry_cas(
         after_oid=after_oid,
         expected_coordinator_login=expected_coordinator_login,
         allow_unprotected_test_mutation=allow_unprotected_test_mutation,
+        observed_at=datetime.now(UTC) if observed_at is None else observed_at,
     )
 
 

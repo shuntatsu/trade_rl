@@ -18,6 +18,7 @@ from tools.agent_repo.coordination.github_state import TaskStatusRecord
 from tools.agent_repo.coordination.leases import LeaseRecord
 from tools.agent_repo.coordination.model import TaskPacket
 from tools.agent_repo.coordination.registry import (
+    REGISTRY_V2,
     RegistryTransitionPlan,
     plan_registry_transition,
 )
@@ -248,11 +249,13 @@ def _audit_task_enrollment(
         observed_branch_sha=initial.branch_sha,
         issue_is_open=True,
         now=now,
+        bind_lease_timing=snapshot.registry.schema_version == REGISTRY_V2,
     )
     plan = plan_registry_transition(
         snapshot.registry,
         candidate,
         expected_before_digest=snapshot.registry_digest,
+        observed_at=now,
     )
     final = _read_state(
         api,

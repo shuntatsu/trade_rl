@@ -89,6 +89,39 @@ def _normalized_ranks(values: np.ndarray) -> np.ndarray:
     return 2.0 * ranks / float(count - 1) - 1.0
 
 
+class _PairWindow:
+    """Owned ordered native-float pairs, growing only with consumed events."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._size = 0
+        self._pairs = np.empty((0, 2), dtype=np.float64)
+
+    def append(self, asset: float, reference: float) -> None:
+        size = self._size
+        if size == self._limit:
+            self._pairs[: size - 1] = self._pairs[1:size]
+            row = size - 1
+        else:
+            if size == len(self._pairs):
+                grown = np.empty(
+                    (min(self._limit, max(1, 2 * size)), 2), dtype=np.float64
+                )
+                grown[:size] = self._pairs[:size]
+                self._pairs = grown
+            row = size
+            self._size += 1
+        self._pairs[row, 0] = asset
+        self._pairs[row, 1] = reference
+
+    def __len__(self) -> int:
+        return self._size
+
+    def sample(self) -> np.ndarray:
+        """Borrow only the initialized prefix until the next append."""
+        return self._pairs[: self._size]
+
+
 def calculate_cross_asset_feature_events(
     spec: FeatureSpec,
     *,
@@ -163,7 +196,15 @@ def calculate_cross_asset_feature_events(
         FeatureKind.ROLLING_CORRELATION_TO_BTC,
         FeatureKind.ROLLING_BETA_TO_BTC,
     }:
-        pair_histories: list[list[tuple[float, float]]] = [[] for _ in range(n_symbols)]
+        native_history = (
+            type(spec) is FeatureSpec
+            and type(spec.lookback) is int
+            and type(spec.min_periods) is int
+        )
+        pair_histories: list[list[tuple[float, float]]] = (
+            [] if native_history else [[] for _ in range(n_symbols)]
+        )
+        native_histories: dict[int, _PairWindow] = {}
         for index in range(n_bars):
             if not event_mask[index, btc_index]:
                 continue
@@ -171,13 +212,24 @@ def calculate_cross_asset_feature_events(
             for symbol_index in range(n_symbols):
                 if not event_mask[index, symbol_index]:
                     continue
-                pair_history = pair_histories[symbol_index]
-                pair_history.append((float(returns[index, symbol_index]), reference))
-                if len(pair_history) > spec.lookback:
-                    del pair_history[0]
-                if len(pair_history) < spec.min_periods:
-                    continue
-                sample = np.asarray(pair_history, dtype=np.float64)
+                asset = float(returns[index, symbol_index])
+                if native_history:
+                    history = native_histories.get(symbol_index)
+                    if history is None:
+                        history = _PairWindow(spec.lookback)
+                        native_histories[symbol_index] = history
+                    history.append(asset, reference)
+                    if len(history) < spec.min_periods:
+                        continue
+                    sample = history.sample()
+                else:
+                    pair_history = pair_histories[symbol_index]
+                    pair_history.append((asset, reference))
+                    if len(pair_history) > spec.lookback:
+                        del pair_history[0]
+                    if len(pair_history) < spec.min_periods:
+                        continue
+                    sample = np.asarray(pair_history, dtype=np.float64)
                 asset_sample = sample[:, 0]
                 btc_sample = sample[:, 1]
                 btc_variance = float(portable_variance(btc_sample))

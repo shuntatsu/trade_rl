@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 
 def _index_tuple(values: object, *, field: str) -> tuple[int, ...]:
-    if not isinstance(values, tuple) or not values:
+    if type(values) is not tuple or not values:
         raise ContractViolationError(f"{field} must be a non-empty tuple")
     result = tuple(contract_non_negative_int(value, field=field) for value in values)
     if len(set(result)) != len(result):
@@ -194,6 +194,10 @@ class ResolvedRunConfig:
             )
         else:
             supervised_forecast_horizon_hours = 24
+        # The legacy empty roster and all current rosters use the same
+        # native-container boundary, before truth or iteration hooks.
+        if type(self.ppo_global_feature_names) is not tuple:
+            raise ContractViolationError("ppo_global_feature_names must be a tuple")
         ppo_training_layout = self.ppo_training_layout
         ppo_rollout_steps_per_env = self.ppo_rollout_steps_per_env
         ppo_minimum_hold_bars = 0
@@ -237,8 +241,6 @@ class ResolvedRunConfig:
                 self.ppo_observation_schema,
                 field="ppo_observation_schema",
             )
-            if not isinstance(self.ppo_global_feature_names, tuple):
-                raise ContractViolationError("ppo_global_feature_names must be a tuple")
             ppo_global_feature_names = tuple(
                 contract_text(value, field="ppo_global_feature_names")
                 for value in self.ppo_global_feature_names

@@ -409,10 +409,9 @@ def _resolved_from_payload(payload: object, *, field: str) -> ResolvedRunConfig:
 
 
 def _study_plan_from_payload(payload: dict[str, object]) -> StudyPlan:
-    schema_version = _as_string(
-        payload.get("schema_version"),
-        field="schema_version",
-    )
+    schema_version = payload.get("schema_version")
+    if type(schema_version) is not str or not schema_version:
+        raise ArtifactIntegrityError("schema_version must be a non-empty string")
     expected = {
         "schema_version",
         "research_question",

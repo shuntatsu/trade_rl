@@ -21,8 +21,14 @@ from tools.agent_repo.coordination.registry import (
     RegistryTransitionPlan,
     plan_registry_transition,
 )
-from tools.github_coordination_registry_reader import GitObjectReadApi
-from tools.github_coordination_registry_snapshot import observe_registry_snapshot
+from tools.github_coordination_registry_reader import (
+    GitObjectReadApi,
+    validate_registry_path,
+)
+from tools.github_coordination_registry_snapshot import (
+    observe_registry_snapshot,
+    validate_coordination_ref,
+)
 
 _REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -208,6 +214,8 @@ def _audit_task_enrollment(
         raise ValueError("now must be timezone-aware")
 
     expected_issue_node_id = _text(expected_issue_node_id, "expected Issue node ID")
+    registry_ref = validate_coordination_ref(registry_ref)
+    registry_path = validate_registry_path(registry_path)
 
     initial = _read_state(
         api,

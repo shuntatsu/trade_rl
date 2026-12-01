@@ -18,9 +18,9 @@ from tools.agent_repo.coordination.registry import (
     parse_registry_bytes,
     plan_registry_transition,
 )
+from tools.github_coordination_registry_snapshot import validate_coordination_ref
 
 ZERO_OID = "0" * 40
-_REF_PREFIX = "refs/heads/coordination/"
 _PRODUCTION_REPOSITORY = "shuntatsu/trade_rl"
 _DISPOSABLE_REPOSITORY_SUFFIX = "-coordination-disposable"
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -92,17 +92,13 @@ def _repository(value: Any) -> tuple[str, str, str]:
 
 
 def _ref_name(value: Any) -> str:
-    if (
-        type(value) is not str
-        or not value.startswith(_REF_PREFIX)
-        or len(value) <= len(_REF_PREFIX)
-        or value.endswith("/")
-        or ".." in value
-        or "//" in value
-        or any(character.isspace() for character in value)
-    ):
-        raise ValueError("ref must be inside the coordination branch namespace")
-    return value
+    try:
+        return validate_coordination_ref(value)
+    except ValueError as exc:
+        raise ValueError(
+            "ref must be inside the coordination branch namespace: "
+            "expected a safe coordination branch ref"
+        ) from exc
 
 
 def _login(value: Any, name: str) -> str:

@@ -50,7 +50,8 @@ def _read_json_object(
             opened = os.fstat(handle.fileno())
             if not stat.S_ISREG(opened.st_mode) or _identity(opened) != expected:
                 raise _SourceChangedError(changed_error)
-            encoded = handle.read()
+            # Bound concurrent growth, not the initial artifact size.
+            encoded = handle.read(inspected.st_size + 1)
             finished = os.fstat(handle.fileno())
             try:
                 visible = os.stat(path, follow_symlinks=False)

@@ -151,7 +151,7 @@ def test_foreign_graphql_error_collection_refused_without_comparison() -> None:
     assert len(api.calls) == 1
 
 
-def test_foreign_graphql_mutation_id_is_not_successful_readback() -> None:
+def test_foreign_graphql_mutation_id_is_not_successful_acknowledgement() -> None:
     class Api(cas_tests.FakeGraphQL):
         def execute(self, document, variables):
             row = super().execute(document, variables)
@@ -165,7 +165,7 @@ def test_foreign_graphql_mutation_id_is_not_successful_readback() -> None:
         cas_tests._cas(api)
     assert type(error.value.__cause__) is ValueError
     assert "clientMutationId" in str(error.value.__cause__)
-    # A failed readback cannot be called a rollback or retried.
+    # A failed acknowledgement cannot be called a rollback or retried.
     assert api.oid == cas_tests.B
     assert len(api.calls) == 2
 

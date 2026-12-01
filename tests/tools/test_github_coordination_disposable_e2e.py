@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from tools import github_coordination_disposable_e2e as disposable
+from tools import github_coordination_registry_reader as registry_reader
 from tools.agent_repo.coordination.enrollment import EnrollmentProjection
 from tools.agent_repo.coordination.github_state import TaskStatusRecord
 from tools.agent_repo.coordination.leases import lease_branch_name
@@ -23,7 +25,12 @@ from tools.github_coordination_disposable_e2e import (
     inspect_disposable_interrupted_cas,
     prepare_disposable_registry_plan,
 )
-from tools.github_coordination_ref_cas import ZERO_OID, CASMutationUnconfirmed
+from tools.github_coordination_ref_cas import (
+    ZERO_OID,
+    CASMutationUnconfirmed,
+    CASReadbackFailed,
+    CASReconciliationRequired,
+)
 
 REPOSITORY = "shuntatsu/trade-rl-coordination-disposable"
 PRODUCTION = "shuntatsu/trade_rl"
@@ -318,6 +325,112 @@ def test_interruption_after_remote_mutation_never_reports_success_or_retries() -
     assert api.oid == B
     assert api.mutation_count == 1
     assert api.calls == ["read", "mutation"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_type", "effect", "expected_calls"),
+    [
+        ("before-object", OSError, 0, []),
+        ("before-graphql", OSError, 0, ["read"]),
+        ("dispatch-interrupted", CASMutationUnconfirmed, 1, ["read", "mutation"]),
+        ("invalid-ack", CASMutationUnconfirmed, 1, ["read", "mutation"]),
+        ("ref-readback", CASReadbackFailed, 1, ["read", "mutation", "read"]),
+        ("payload-readback", CASReadbackFailed, 1, ["read", "mutation", "read"]),
+    ],
+)
+def test_disposable_cli_propagates_failure_phase_without_success_or_retry(
+    monkeypatch, capsys, phase, expected_type, effect, expected_calls
+):
+    """Real CLI/driver with only the external transports substituted."""
+    api, objects = _fixture()
+    fault = OSError("injected interruption")
+    observed = []
+    original_execute = api.execute
+    original_objects = objects.read_registry_bytes
+
+    def execute(document, variables):
+        mutation = "mutation UpdateCoordinationRef" in document
+        observed.append("mutation" if mutation else "read")
+        if not mutation and (
+            phase == "before-graphql"
+            or (phase == "ref-readback" and api.mutation_count)
+        ):
+            raise fault
+        result = original_execute(document, variables)
+        if mutation:
+            if phase == "dispatch-interrupted":
+                raise fault
+            if phase == "invalid-ack":
+                return {"data": {"updateRefs": {"clientMutationId": "wrong"}}}
+        return result
+
+    def read(repository, oid):
+        if phase == "before-object" or (
+            phase == "payload-readback" and api.mutation_count
+        ):
+            raise fault
+        return original_objects(repository, oid)
+
+    def graphql_transport(token, **kwargs):
+        assert token == "synthetic-test-token"
+        assert kwargs == {
+            "repository": REPOSITORY,
+            "ref_name": REF,
+            "expected_oid": A,
+            "after_oid": B,
+            "expected_coordinator_login": COORDINATOR,
+            "allow_disposable_mutation": True,
+        }
+        return api
+
+    def object_transport(*, repository, token):
+        assert repository == REPOSITORY
+        assert token == "synthetic-test-token"
+        return objects
+
+    def reader(transport, *, expected_repository, registry_path):
+        assert transport is objects
+        assert expected_repository == REPOSITORY
+        assert registry_path == "coordination/registry.json"
+        return objects
+
+    monkeypatch.setenv("GH_TOKEN", "synthetic-test-token")
+    monkeypatch.setattr(api, "execute", execute)
+    monkeypatch.setattr(objects, "read_registry_bytes", read)
+    monkeypatch.setattr(disposable, "GitHubGraphQLHttpApi", graphql_transport)
+    monkeypatch.setattr(disposable, "GitHubGitObjectHttpApi", object_transport)
+    monkeypatch.setattr(registry_reader, "GitHubRegistryObjectReader", reader)
+    with pytest.raises(expected_type) as error:
+        disposable.main(
+            [
+                "--repository",
+                REPOSITORY,
+                "--ref-name",
+                REF,
+                "--expected-oid",
+                A,
+                "--after-oid",
+                B,
+                "--expected-coordinator-login",
+                COORDINATOR,
+                "--allow-disposable-mutation",
+            ]
+        )
+    assert type(error.value) is expected_type
+    assert observed == expected_calls
+    assert api.mutation_count == effect
+    assert api.oid == (B if effect else A)
+    assert capsys.readouterr().out == ""
+    if phase.startswith("before-"):
+        assert error.value is fault
+        assert not isinstance(error.value, CASReconciliationRequired)
+    else:
+        assert isinstance(error.value, CASReconciliationRequired)
+        if phase == "invalid-ack":
+            assert type(error.value.__cause__) is ValueError
+            assert "clientMutationId" in str(error.value.__cause__)
+        else:
+            assert error.value.__cause__ is fault
 
 
 def _inspect(

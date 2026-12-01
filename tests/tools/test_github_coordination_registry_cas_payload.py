@@ -193,6 +193,7 @@ def test_post_cas_payload_readback_drift_fails_closed() -> None:
     assert "after registry" in str(error.value.__cause__)
     # Ref may already have changed: never claim rollback or success.
     assert api.oid == B
+    assert api.calls == ["read", "mutation", "read"]
 
 
 def test_stale_remote_oid_fails_even_if_payloads_match() -> None:

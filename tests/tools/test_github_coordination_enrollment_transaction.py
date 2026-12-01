@@ -618,19 +618,23 @@ def test_valid_nonmatching_expected_issue_node_identity_is_not_normalized(
 
 
 @pytest.mark.parametrize(
-    ("phase", "effect", "expected_type"),
+    ("phase", "index", "effect", "expected_type"),
     [
-        ("before", 0, OSError),
-        ("dispatch-before-effect", 0, CASMutationUnconfirmed),
-        ("dispatch-after-effect", 1, CASMutationUnconfirmed),
-        ("invalid-ack", 1, CASMutationUnconfirmed),
-        ("graphql-readback", 1, CASReadbackFailed),
-        ("payload-readback", 1, CASReadbackFailed),
-        ("rest-readback", 1, CASReadbackFailed),
+        ("before-rest", 1, 0, OSError),
+        ("before-graphql", 1, 0, OSError),
+        ("before-graphql", 2, 0, OSError),
+        ("before-object", 1, 0, OSError),
+        ("before-object", 2, 0, OSError),
+        ("dispatch-before-effect", 1, 0, CASMutationUnconfirmed),
+        ("dispatch-after-effect", 1, 1, CASMutationUnconfirmed),
+        ("invalid-ack", 1, 1, CASMutationUnconfirmed),
+        ("graphql-readback", 1, 1, CASReadbackFailed),
+        ("payload-readback", 1, 1, CASReadbackFailed),
+        *(("rest-readback", index, 1, CASReadbackFailed) for index in range(1, 17)),
     ],
 )
 def test_disposable_failure_phase_tracks_cas_boundary(
-    monkeypatch, phase, effect, expected_type
+    monkeypatch, phase, index, effect, expected_type
 ):
     graphql, rest, objects = fixture()
     fault = OSError("injected transport interruption")
@@ -638,9 +642,33 @@ def test_disposable_failure_phase_tracks_cas_boundary(
     original_rest = rest._request_json
     original_objects = objects.read_registry_bytes
     attempts = 0
+    pre_graphql = 0
+    pre_objects = 0
+    post_rest = []
+    source_reads = [
+        "",
+        f"issues/{ISSUE}",
+        "git/ref/heads/main",
+        f"git/ref/heads/{packet_and_lease()[1].lease_branch}",
+    ]
+    ref = f"git/ref/{REGISTRY_REF.removeprefix('refs/')}"
+    # Independent contract: source, immutable snapshot, source again, ref.
+    expected_post_rest = [
+        *source_reads,
+        "",
+        ref,
+        f"git/commits/{AFTER}",
+        f"git/trees/{AFTER_TREE}",
+        f"git/blobs/{blob_oid(rest.after.canonical_bytes())}",
+        ref,
+        "",
+        *source_reads,
+        ref,
+    ]
+    assert len(expected_post_rest) == 16
 
     def execute(document, variables):
-        nonlocal attempts
+        nonlocal attempts, pre_graphql
         if "mutation UpdateCoordinationRef" in document:
             attempts += 1
             if phase == "dispatch-before-effect":
@@ -651,18 +679,33 @@ def test_disposable_failure_phase_tracks_cas_boundary(
             if phase == "invalid-ack":
                 return {"data": {"updateRefs": {"clientMutationId": "different"}}}
             return result
-        if phase == "graphql-readback" and graphql.mutations:
-            raise fault
+        if graphql.mutations:
+            if phase == "graphql-readback":
+                raise fault
+        else:
+            pre_graphql += 1
+            if phase == "before-graphql" and pre_graphql == index:
+                raise fault
         return original_execute(document, variables)
 
     def read(method, suffix, *, query=None):
-        if phase == "before" or (phase == "rest-readback" and graphql.mutations):
+        if phase == "before-rest":
             raise fault
+        if graphql.mutations:
+            post_rest.append(suffix)
+            if phase == "rest-readback" and len(post_rest) == index:
+                raise fault
         return original_rest(method, suffix, query=query)
 
     def read_object(repository, commit_oid):
-        if phase == "payload-readback" and graphql.mutations:
-            raise fault
+        nonlocal pre_objects
+        if graphql.mutations:
+            if phase == "payload-readback":
+                raise fault
+        else:
+            pre_objects += 1
+            if phase == "before-object" and pre_objects == index:
+                raise fault
         return original_objects(repository, commit_oid)
 
     monkeypatch.setattr(graphql, "execute", execute)
@@ -670,12 +713,17 @@ def test_disposable_failure_phase_tracks_cas_boundary(
     monkeypatch.setattr(objects, "read_registry_bytes", read_object)
     with pytest.raises(expected_type) as error:
         run(graphql, rest, objects)
-    assert attempts == (0 if phase == "before" else 1)
+    before = phase.startswith("before-")
+    assert attempts == (0 if before else 1)
     assert graphql.mutations == effect
     assert graphql.oid == (AFTER if effect else BEFORE)
     assert type(error.value) is expected_type
-    assert isinstance(error.value, CASReconciliationRequired) is (phase != "before")
-    if phase == "before":
+    assert isinstance(error.value, CASReconciliationRequired) is not before
+    if phase == "rest-readback":
+        assert post_rest == expected_post_rest[:index]
+    else:
+        assert not post_rest
+    if before:
         assert error.value is fault
     elif phase == "invalid-ack":
         assert type(error.value.__cause__) is ValueError

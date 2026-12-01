@@ -205,6 +205,11 @@ def test_readback_oid_actor_and_repository_drift_are_rejected() -> None:
         _cas(api)
     assert type(error.value.__cause__) is ValueError
     assert "readback OID" in str(error.value.__cause__)
+    assert len(api.calls) == 3
+    assert [
+        "mutation UpdateCoordinationRef" in document for document, _ in api.calls
+    ] == [False, True, False]
+    assert api.oid == B
 
     api = _api()
     api.readback_viewer = "other-user"
@@ -212,6 +217,11 @@ def test_readback_oid_actor_and_repository_drift_are_rejected() -> None:
         _cas(api)
     assert type(error.value.__cause__) is ValueError
     assert "authenticated Coordinator changed" in str(error.value.__cause__)
+    assert len(api.calls) == 3
+    assert [
+        "mutation UpdateCoordinationRef" in document for document, _ in api.calls
+    ] == [False, True, False]
+    assert api.oid == B
 
     api = _api()
     api.readback_repository_id = "R_other"
@@ -219,6 +229,11 @@ def test_readback_oid_actor_and_repository_drift_are_rejected() -> None:
         _cas(api)
     assert type(error.value.__cause__) is ValueError
     assert "repository identity changed" in str(error.value.__cause__)
+    assert len(api.calls) == 3
+    assert [
+        "mutation UpdateCoordinationRef" in document for document, _ in api.calls
+    ] == [False, True, False]
+    assert api.oid == B
 
 
 def test_mutation_error_propagates_without_retry_or_success_claim() -> None:
@@ -238,26 +253,36 @@ def test_graphql_errors_and_bad_mutation_readback_fail_closed() -> None:
             self, document: str, variables: dict[str, object]
         ) -> dict[str, object]:
             if "mutation UpdateCoordinationRef" in document:
+                self.calls.append((document, deepcopy(variables)))
                 return {"errors": [{"message": "denied"}], "data": None}
             return super().execute(document, variables)
 
+    api = ErrorApi()
     with pytest.raises(CASMutationUnconfirmed) as error:
-        _cas(ErrorApi())
+        _cas(api)
     assert type(error.value.__cause__) is RuntimeError
     assert "GraphQL errors" in str(error.value.__cause__)
+    assert api.oid == A
+    assert len(api.calls) == 2
+    assert "mutation UpdateCoordinationRef" in api.calls[1][0]
 
     class BadMutationApi(FakeGraphQL):
         def execute(
             self, document: str, variables: dict[str, object]
         ) -> dict[str, object]:
+            result = super().execute(document, variables)
             if "mutation UpdateCoordinationRef" in document:
                 return {"data": {"updateRefs": {"clientMutationId": "other"}}}
-            return super().execute(document, variables)
+            return result
 
+    api = BadMutationApi()
     with pytest.raises(CASMutationUnconfirmed) as error:
-        _cas(BadMutationApi())
+        _cas(api)
     assert type(error.value.__cause__) is ValueError
     assert "clientMutationId" in str(error.value.__cause__)
+    assert api.oid == B
+    assert len(api.calls) == 2
+    assert "mutation UpdateCoordinationRef" in api.calls[1][0]
 
 
 @pytest.mark.parametrize(

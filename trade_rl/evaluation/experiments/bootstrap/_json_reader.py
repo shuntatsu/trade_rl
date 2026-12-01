@@ -20,10 +20,7 @@ def _read_json_object(
     transaction, a byte budget, or authentication of historical contents.
     """
     invalid_error = invalid_json_message or f"{label} is invalid JSON"
-    try:
-        encoded = read_regular_file_snapshot(path, field=label)
-    except OSError as error:
-        raise ValueError(invalid_error) from error
+    encoded = read_regular_file_snapshot(path, field=label)
 
     try:
         decoded = strict_json_loads(encoded.decode("utf-8"))

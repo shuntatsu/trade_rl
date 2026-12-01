@@ -224,15 +224,21 @@ def read_regular_file_snapshot(path: Path, *, field: str) -> bytes:
     Compare the pre-open stat, descriptor, byte count and visible path before
     returning bytes. Bound concurrent growth to one extra byte. This is not
     an absolute byte budget, external authenticity or a filesystem transaction.
+    Validation, observed mutation and filesystem I/O errors are ValueError,
+    distinct from any decoding error in the caller.
     """
     regular_error = f"{field} must be a regular file"
     changed_error = f"{field} changed during read"
     try:
         inspected = os.stat(path, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(inspected.st_mode)
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            raise ValueError(regular_error)
     except OSError as error:
         raise ValueError(regular_error) from error
-    if not stat.S_ISREG(inspected.st_mode) or path.is_symlink() or not path.is_file():
-        raise ValueError(regular_error)
     expected = _regular_file_identity(inspected)
     try:
         with open_regular_binary(path, field=field) as handle:
@@ -262,6 +268,12 @@ def read_regular_file_snapshot(path: Path, *, field: str) -> bytes:
         raise ValueError(regular_error) from error
     except FileNotFoundError as error:
         raise _RegularFileSnapshotChangedError(changed_error) from error
+    except OSError as error:
+        # Preserve the file boundary independently of JSON syntax. A no-follow
+        # or file-kind rejection is not a decoding error; neither is failed I/O.
+        if error.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            raise ValueError(regular_error) from error
+        raise ValueError(f"{field} could not be read") from error
     return encoded
 
 

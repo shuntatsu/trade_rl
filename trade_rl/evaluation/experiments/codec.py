@@ -142,6 +142,8 @@ def _pretrade_risk_from_payload(
             f"{field}.emergency_turnover_override must be boolean"
         )
     # Preserve native JSON number kinds: this nested config is hashed as written.
+    # PreTradeRiskConfig owns finite/overflow validation, translating an
+    # unrepresentable integer to ValueError; the reader maps that to integrity.
     try:
         return PreTradeRiskConfig(
             max_gross=_as_number(raw["max_gross"], field=f"{field}.max_gross"),

@@ -359,3 +359,26 @@ def test_risk_rejects_comparison_or_class_hook_before_admission(
     else:
         with pytest.raises(ValueError, match=field):
             replace(PreTradeRiskConfig(), **{field: value})
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+@pytest.mark.parametrize("field, native", _RISK_NUMBERS)
+@pytest.mark.parametrize(
+    "value",
+    [10**400, -(10**400), float("inf"), float("-inf"), float("nan")],
+    ids=["overflow-positive", "overflow-negative", "inf", "negative-inf", "nan"],
+)
+def test_nested_risk_reader_rejects_unrepresentable_number(
+    version, field, native, value
+):
+    # Preserve raw JSON number kind in the codec, but validate finiteness at
+    # the shared PreTradeRiskConfig owner before publishing any config.
+    config = replace(_config(version), pretrade_risk_config=PreTradeRiskConfig())
+    payload = config.to_payload()
+    payload["pretrade_risk_config"][field] = value
+    with pytest.raises(
+        ArtifactIntegrityError, match="config.pretrade_risk_config is invalid"
+    ) as caught:
+        _resolved_from_payload(payload, field="config")
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert str(caught.value.__cause__) == f"{field} must be finite"

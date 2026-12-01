@@ -792,8 +792,6 @@ class StudyStore:
             encoded = read_regular_file_snapshot(target, field="Study artifact")
         except ValueError as error:
             raise ArtifactIntegrityError(str(error)) from error
-        except OSError as error:
-            raise ArtifactIntegrityError("Study artifact JSON is malformed") from error
         try:
             raw = strict_json_loads(encoded.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:

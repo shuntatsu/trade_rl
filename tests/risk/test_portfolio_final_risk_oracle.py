@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -110,3 +111,68 @@ def test_true_zero_and_representable_subnormal_liquidity_caps() -> None:
     )
     np.testing.assert_array_equal(result.weights, [0.0, -1e-320])
     assert result.was_constrained
+
+
+_TINY = math.ulp(0.0)
+_NORMAL_MIN = float(np.finfo(np.float64).tiny)
+
+
+@pytest.mark.parametrize(
+    ("liquidity", "capital", "ratio"),
+    [
+        (_TINY, _TINY, 0.75),
+        (3 * _TINY, 3 * _TINY, 0.6),
+        (_TINY, 2 * _TINY, 0.75),
+        (1e-300, 1e-300, 1.4e-23),
+        (_NORMAL_MIN, 1.5, 1.0),
+    ],
+)
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_rounded_subnormal_liquidity_cap_cannot_grant_extra_exposure(
+    liquidity, capital, ratio, sign, mode
+):
+    # Independent exact binary64-input rational oracle. Both the tiny
+    # intermediate multiplication and final division can round upward.
+    exact = Fraction(liquidity) * Fraction(ratio) / Fraction(capital)
+    with np.errstate(all="ignore"):
+        rounded = float(np.array([liquidity])[0] * ratio / capital)
+    assert Fraction(rounded) > exact
+    target = np.array([sign * 2.0])
+    with np.errstate(all=mode), pytest.raises(ValueError, match="liquidity cap"):
+        PortfolioRiskModel(
+            PortfolioRiskConfig(max_position_to_market_notional=ratio)
+        ).constrain(
+            target,
+            portfolio_value=capital,
+            market_notional=np.array([liquidity]),
+        )
+    np.testing.assert_array_equal(target, [sign * 2.0])
+
+
+@pytest.mark.parametrize("mode", ["ignore", "raise"])
+def test_exact_subnormal_intermediate_and_conservative_rounding_remain_usable(mode):
+    # A valid tiny intermediate is not itself evidence of an unsafe cap.
+    target = np.array([2.0, -2.0, 2.0])
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel(
+            PortfolioRiskConfig(max_position_to_market_notional=0.5)
+        ).constrain(
+            target,
+            portfolio_value=2 * _TINY,
+            market_notional=np.array([0.0, 2 * _TINY, 4 * _TINY]),
+        )
+    np.testing.assert_array_equal(result.weights, [0.0, -0.5, 1.0])
+    assert result.reasons == ("liquidity_cap",)
+    np.testing.assert_array_equal(target, [2.0, -2.0, 2.0])
+    with np.errstate(all=mode):
+        result = PortfolioRiskModel(
+            PortfolioRiskConfig(max_position_to_market_notional=1.0)
+        ).constrain(
+            np.array([2.0]),
+            portfolio_value=3.0,
+            market_notional=np.array([_NORMAL_MIN]),
+        )
+    exact = Fraction(_NORMAL_MIN) / 3
+    assert 0 < Fraction(float(result.weights[0])) <= exact
+    assert float(result.weights[0]) == float(exact)

@@ -49,12 +49,12 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "16fc81d89f92e68197f84e1532db46e213497b2a21dc4025efb9756bc1d1eff8"
+      "sha256": "d8f144f8d0f149814c21c0e70efd7fbb624413348e59f98387bc56c01d7706f7"
     },
     {
       "path": "docs/architecture/lean-core.md",
       "heading": "Data contract",
-      "sha256": "ee573249c8a56a1df009695c62ab3f0ac0b595f2f42f29f8127df0340933c9c5"
+      "sha256": "491422dc61f053ed561dd86f267999225adffb96269c853f9a946cac8f795e56"
     },
     {
       "path": "docs/architecture/lean-core.md",

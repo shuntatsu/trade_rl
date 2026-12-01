@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -154,13 +155,30 @@ class PortfolioRiskModel:
             with np.errstate(
                 over="ignore", invalid="ignore", under="ignore", divide="ignore"
             ):
-                caps = liquidity * ratio / portfolio_value
+                numerators = liquidity * ratio
+                caps = numerators / portfolio_value
             # Infinity would silently remove a configured cap. A lost
             # positive cap is not the same as a deliberate zero-liquidity cap.
             if not np.isfinite(caps).all() or (
                 ratio > 0.0 and np.any((liquidity > 0.0) & (caps == 0.0))
             ):
                 raise ValueError("liquidity cap must be finite and representable")
+            # A rounded nonzero subnormal intermediate can become a normal
+            # cap after division, amplifying its rounding error. Check only
+            # this exceptional range against the exact binary64-input ratio;
+            # preserve ordinary arithmetic and conservative/exact tiny caps.
+            normal_min = np.finfo(np.float64).tiny
+            tiny_indices = np.flatnonzero(
+                (caps > 0.0) & ((numerators <= normal_min) | (caps <= normal_min))
+            )
+            if tiny_indices.size:
+                exact_ratio = Fraction(float(ratio))
+                exact_capital = Fraction(float(portfolio_value))
+                for index in tiny_indices:
+                    if Fraction(float(caps[index])) * exact_capital > (
+                        Fraction(float(liquidity[index])) * exact_ratio
+                    ):
+                        raise ValueError("liquidity cap rounds above its exact bound")
             clipped = np.clip(weights, -caps, caps)
             if not np.array_equal(clipped, weights):
                 weights = clipped

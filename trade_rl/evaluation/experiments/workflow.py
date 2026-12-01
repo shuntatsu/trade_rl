@@ -719,6 +719,14 @@ def freeze_study(
             raise InvalidExperimentStateError(
                 "Study contains nonterminal Experiment and cannot freeze"
             )
+        if (
+            outcome is StudyOutcome.WINNER
+            and selected_strategy is not None
+            and type(selected_strategy) is not str
+        ):
+            raise ContractViolationError(
+                "WINNER selected_strategy must be a candidate strategy"
+            )
         if state.plan.is_ppo_holding_duration_study:
             expected_sequences = tuple(range(1, len(PPO_HOLDING_DURATION_HORIZONS) + 1))
             if all_sequences != expected_sequences:

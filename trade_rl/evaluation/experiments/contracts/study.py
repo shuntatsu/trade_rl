@@ -503,7 +503,10 @@ class StudyFreeze:
                 selected_evidence_digest,
                 field="selected_evidence_digest",
             )
-            if selected_strategy not in CANDIDATE_STRATEGY_NAMES:
+            if (
+                type(selected_strategy) is not str
+                or selected_strategy not in CANDIDATE_STRATEGY_NAMES
+            ):
                 raise ContractViolationError(
                     "WINNER selected_strategy must be a candidate strategy"
                 )

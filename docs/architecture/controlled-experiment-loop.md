@@ -241,7 +241,7 @@ Experiment definition・verification・decision・failure・Study freezeの`sche
 `freeze_study` は全Experimentがterminalである場合だけ一度だけ`freeze.json`をpublishする。
 
 - `NO_WINNER`: selected evidence/strategyを持たない。
-- `WINNER`: 過去の`ACCEPT_CANDIDATE`でlineageへ入ったEvidenceSetと、5 candidate strategyの1つだけを選べる。controlsはwinnerにできない。
+- `WINNER`: 過去の`ACCEPT_CANDIDATE`でlineageへ入ったEvidenceSetと、5 candidate strategyの1つだけを選べる。controlsはwinnerにできない。 `selected_strategy`は候補名と一致するネイティブ`str`に限定し、比較動作を上書きする派生型を公開前に拒否する。
 
 freeze artifactはStudy digestと全decision digestをbindする。再構築時にもdecision lineage、terminal状態、WINNERのaccepted lineageを再検証する。freeze後はbaseline/definition/run/verification/comparison/decision/failure/freezeを含む全mutationを`StudyFrozenError`で拒否する。
 

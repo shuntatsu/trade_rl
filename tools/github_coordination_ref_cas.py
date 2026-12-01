@@ -44,6 +44,18 @@ mutation UpdateCoordinationRef($input: UpdateRefsInput!) {
 """.strip()
 
 
+class CASReconciliationRequired(RuntimeError):
+    """A mutation was attempted; do not retry or roll back without reconciliation."""
+
+
+class CASMutationUnconfirmed(CASReconciliationRequired):
+    """The mutation call or its acknowledgement failed; effect is unknown."""
+
+
+class CASReadbackFailed(CASReconciliationRequired):
+    """A matching acknowledgement was observed, but later verification failed."""
+
+
 class GraphQLApi(Protocol):
     def execute(
         self, document: str, variables: dict[str, object]
@@ -194,6 +206,10 @@ def compare_and_swap_coordination_ref(
     have NOT been established. This primitive must not be used as cleanup or Task
     enrollment authority in the production repository. An optional expected
     repository node ID binds the final pre-mutation read to an earlier audit.
+    Pre-dispatch exceptions are unchanged. From mutation invocation onward,
+    CASReconciliationRequired distinguishes unconfirmed acknowledgement from
+    acknowledged mutation with failed verification; neither proves the effect
+    or authorizes retry/rollback. The original exception is chained.
     """
 
     (
@@ -228,38 +244,49 @@ def compare_and_swap_coordination_ref(
         raise ValueError("coordination ref does not match expected OID")
 
     mutation_id = f"coordination-cas:{expected_oid[:12]}:{after_oid[:12]}"
-    mutation_data = _graphql_data(
-        api.execute(
-            _UPDATE_REF_MUTATION,
-            {
-                "input": {
-                    "repositoryId": before.repository_id,
-                    "clientMutationId": mutation_id,
-                    "refUpdates": [
-                        {
-                            "name": ref_name,
-                            "beforeOid": expected_oid,
-                            "afterOid": after_oid,
-                            "force": False,
-                        }
-                    ],
-                }
-            },
-        ),
-        "coordination ref update",
-    )
-    update = _mapping(mutation_data.get("updateRefs"), "updateRefs result")
-    observed_id = update.get("clientMutationId")
-    if type(observed_id) is not str or observed_id != mutation_id:
-        raise ValueError("updateRefs clientMutationId readback differs")
+    # Once execute is invoked, even a transport error cannot prove no effect.
+    try:
+        mutation_data = _graphql_data(
+            api.execute(
+                _UPDATE_REF_MUTATION,
+                {
+                    "input": {
+                        "repositoryId": before.repository_id,
+                        "clientMutationId": mutation_id,
+                        "refUpdates": [
+                            {
+                                "name": ref_name,
+                                "beforeOid": expected_oid,
+                                "afterOid": after_oid,
+                                "force": False,
+                            }
+                        ],
+                    }
+                },
+            ),
+            "coordination ref update",
+        )
+        update = _mapping(mutation_data.get("updateRefs"), "updateRefs result")
+        observed_id = update.get("clientMutationId")
+        if type(observed_id) is not str or observed_id != mutation_id:
+            raise ValueError("updateRefs clientMutationId readback differs")
+    except Exception as exc:
+        raise CASMutationUnconfirmed(
+            "coordination CAS mutation outcome is unconfirmed; reconciliation required"
+        ) from exc
 
-    after = _read_snapshot(api, repository=repository, ref_name=ref_name)
-    if after.viewer_login.casefold() != expected_login.casefold():
-        raise ValueError("authenticated Coordinator changed during transaction")
-    if after.repository_id != before.repository_id:
-        raise ValueError("repository identity changed during transaction")
-    if after.oid != after_oid:
-        raise ValueError("coordination ref readback OID differs from requested OID")
+    try:
+        after = _read_snapshot(api, repository=repository, ref_name=ref_name)
+        if after.viewer_login.casefold() != expected_login.casefold():
+            raise ValueError("authenticated Coordinator changed during transaction")
+        if after.repository_id != before.repository_id:
+            raise ValueError("repository identity changed during transaction")
+        if after.oid != after_oid:
+            raise ValueError("coordination ref readback OID differs from requested OID")
+    except Exception as exc:
+        raise CASReadbackFailed(
+            "coordination CAS acknowledged but ref readback failed; reconciliation required"
+        ) from exc
 
     return {
         "schema": "coordination_ref_cas_test_observation_v1",
@@ -399,7 +426,15 @@ def compare_and_swap_registry_plan(
         allow_unprotected_test_mutation=allow_unprotected_test_mutation,
         expected_repository_id=expected_repository_id,
     )
-    _require_after_payload(plan, objects, repository=repository, after_oid=after_oid)
+    try:
+        _require_after_payload(
+            plan, objects, repository=repository, after_oid=after_oid
+        )
+    except Exception as exc:
+        raise CASReadbackFailed(
+            "coordination CAS acknowledged but payload readback failed; reconciliation required"
+        ) from exc
+
     return {
         **receipt,
         "before_registry_digest": plan.before_digest,
@@ -410,6 +445,9 @@ def compare_and_swap_registry_plan(
 
 __all__ = [
     "ZERO_OID",
+    "CASReconciliationRequired",
+    "CASMutationUnconfirmed",
+    "CASReadbackFailed",
     "compare_and_swap_coordination_ref",
     "compare_and_swap_registry_plan",
 ]

@@ -99,14 +99,19 @@ def _variance_from_mean(values: Iterable[float], center: float, size: int) -> fl
     return math.fsum((value - center) ** 2 for value in values) / float(size)
 
 
-def _mean_and_std(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
+def _mean_and_variance(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
     """Use the same admitted stable native sample for both scalar moments."""
     field = "portable mean input" if mean_first else "portable variance input"
     array = _non_empty(values, field=field)
     items = _float_values(array)
     mean = math.fsum(items) / float(array.size)
     residuals = items if isinstance(items, list) else _float_values(array)
-    return mean, math.sqrt(_variance_from_mean(residuals, mean, array.size))
+    return mean, _variance_from_mean(residuals, mean, array.size)
+
+
+def _mean_and_std(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
+    mean, variance = _mean_and_variance(values, mean_first=mean_first)
+    return mean, math.sqrt(variance)
 
 
 def portable_std(values: np.ndarray | Sequence[float]) -> float:
@@ -150,12 +155,29 @@ def portable_covariance(
     left_array, right_array = _paired_samples(left, right, field="portable covariance")
     left_mean = portable_mean(left_array)
     right_mean = portable_mean(right_array)
+    return _covariance_from_means(left_array, right_array, left_mean, right_mean)
+
+
+def _covariance_from_means(
+    left_array: np.ndarray, right_array: np.ndarray, left_mean: float, right_mean: float
+) -> float:
+    """Reduce two admitted stable samples using their current-window means."""
     return math.fsum(
         (left_value - left_mean) * (right_value - right_mean)
         for left_value, right_value in zip(
             _float_values(left_array), _float_values(right_array), strict=True
         )
     ) / float(left_array.size)
+
+
+def _covariance_with_reference_mean(
+    left: np.ndarray, right: np.ndarray, right_mean: float
+) -> float:
+    """Reuse only the reference mean of a stable owned pair window."""
+    left_array, right_array = _paired_samples(left, right, field="portable covariance")
+    return _covariance_from_means(
+        left_array, right_array, portable_mean(left_array), right_mean
+    )
 
 
 def portable_correlation(
@@ -176,6 +198,8 @@ def _correlation_from_variances(
     right: np.ndarray,
     left_variance: float,
     right_variance: float,
+    *,
+    means: tuple[float, float] | None = None,
 ) -> float:
     """Finish correlation from variances just computed on stable finite windows.
 
@@ -183,13 +207,20 @@ def _correlation_from_variances(
     Check the paired shape, retain the original product-before-sqrt rounding,
     and use the canonical covariance reduction. Do not accept cached moments
     across windows or recompute variance from a rounded standard deviation.
+    Only callers holding an unchanged owned pair window may supply the means
+    from its already validated variance computations.
     """
     if left.shape != right.shape:
         raise ValueError("portable correlation inputs must have identical shape")
     denominator = math.sqrt(left_variance * right_variance)
     if denominator == 0.0:
         raise ValueError("portable correlation requires non-zero variance")
-    return portable_covariance(left, right) / denominator
+    covariance = (
+        portable_covariance(left, right)
+        if means is None
+        else _covariance_from_means(left, right, *means)
+    )
+    return covariance / denominator
 
 
 __all__ = [

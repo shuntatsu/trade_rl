@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import io
+import json
+import urllib.parse
+import urllib.request
+
 import pytest
 
 from tools.branch_hygiene import (
     BranchInfo,
     GitHubApi,
     MergedPullRequestSource,
+    apply_merged_retirement,
     plan_merged_retirement,
 )
 
@@ -146,6 +152,9 @@ def test_apply_rechecks_head_repository_before_transport(
         {"sha": ""},
         {"sha": "0" * 40},
         {"sha": "G" * 40},
+        {"sha": "B" * 40},
+        {"sha": "b" * 39},
+        {"sha": "b" * 41},
         {"sha": None},
     ],
 )
@@ -245,3 +254,170 @@ def test_apply_rechecks_new_local_open_pr(
             reachable_from_main=reachable,
         )
     assert calls == []
+
+
+@pytest.mark.parametrize("name", [_REPO, "SHUNTATSU/Trade_RL"])
+def test_nondefault_base_is_protected_independently_of_fork_head(monkeypatch, name):
+    api = _api(
+        monkeypatch,
+        {"repo": {"full_name": "other/fork"}},
+        base_fields={"ref": _BRANCH, "sha": _SOURCE, "repo": {"full_name": name}},
+    )
+    result = plan_merged_retirement(
+        (BranchInfo("main", _MAIN, False), BranchInfo(_BRANCH, _SOURCE, False)),
+        default_branch="main",
+        open_pull_request_refs=api.open_pull_request_refs(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=frozenset((_MAIN, _SOURCE)),
+        merged_pr_sources=(MergedPullRequestSource(_BRANCH, _SOURCE),),
+    )
+    assert (
+        next(item for item in result if item.branch.name == _BRANCH).reason
+        == "open-pr-ref"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        None,
+        7,
+        "",
+        "shuntatsu//trade_rl",
+        "shuntatsu/trade_rl ",
+        "\u017fhuntatsu/trade_rl",
+        "other/fork",
+    ],
+)
+def test_invalid_base_repository_aborts(monkeypatch, name):
+    api = _api(monkeypatch, {"repo": None}, base_fields={"repo": {"full_name": name}})
+    with pytest.raises(RuntimeError, match="base repository does not match target"):
+        api.open_pull_request_refs()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "local-head",
+        "malformed-head",
+        "mixed-case-base",
+        "foreign-head",
+        "malformed-page",
+    ],
+)
+def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
+    monkeypatch, case
+):
+    """Exercise HTTP pagination and retirement admission with fake I/O only."""
+    api = GitHubApi(
+        repository=_REPO, token="synthetic", api_url="https://api.github.test"
+    )
+    branches = [BranchInfo("main", _MAIN, False), BranchInfo(_BRANCH, _SOURCE, False)]
+    preview = plan_merged_retirement(
+        tuple(branches),
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=frozenset((_MAIN, _SOURCE)),
+        merged_pr_sources=(MergedPullRequestSource(_BRANCH, _SOURCE),),
+    )
+
+    def row(number, *, head_repo="other/fork", base_repo=_REPO, base_ref="main"):
+        return {
+            "number": number,
+            "state": "open",
+            "head": {"ref": _BRANCH, "sha": _SOURCE, "repo": {"full_name": head_repo}},
+            "base": {
+                "ref": base_ref,
+                "sha": _SOURCE if base_ref == _BRANCH else _MAIN,
+                "repo": {"full_name": base_repo},
+            },
+        }
+
+    last = row(101)
+    if case == "local-head":
+        last["head"]["repo"] = {"full_name": "SHUNTATSU/Trade_RL"}
+    elif case == "malformed-head":
+        del last["head"]["repo"]
+    elif case == "mixed-case-base":
+        last = row(101, base_repo="SHUNTATSU/Trade_RL", base_ref=_BRANCH)
+    closed = row(102, head_repo=_REPO)
+    closed.update(state="closed", merged_at="2026-11-01T00:00:00Z")
+    requests = []
+    deletion_calls = []
+
+    def fake_urlopen(request, *, timeout):
+        url = urllib.parse.urlsplit(request.full_url)
+        query = urllib.parse.parse_qs(url.query)
+        assert url.scheme == "https" and url.netloc == "api.github.test"
+        assert request.get_method() == "GET" and timeout == 30
+        assert request.get_header("Authorization") == "Bearer synthetic"
+        assert query["per_page"] == ["100"]
+        page = int(query["page"][0])
+        suffix = url.path.removeprefix(f"/repos/{_REPO}/")
+        requests.append(
+            (suffix, query.get("state", query.get("status", [None]))[0], page)
+        )
+        if suffix == "branches":
+            assert page == 1
+            payload = [
+                {"name": b.name, "commit": {"sha": b.sha}, "protected": b.protected}
+                for b in branches
+            ]
+        elif suffix == "pulls" and query["state"] == ["closed"]:
+            assert page == 1
+            payload = [closed]
+        elif suffix == "pulls" and query["state"] == ["open"]:
+            assert page in (1, 2)
+            payload = (
+                [row(i) for i in range(1, 101)]
+                if page == 1
+                else ([last] if case != "malformed-page" else {"unexpected": "object"})
+            )
+        elif suffix == "actions/runs":
+            assert page == 1
+            payload = {"total_count": 0, "workflow_runs": []}
+        else:
+            pytest.fail(f"unexpected HTTP request: {url.path}")
+        return io.BytesIO(json.dumps(payload).encode())
+
+    def record_deletion(batch):
+        deletion_calls.append(tuple(batch))
+        assert tuple(batch) == (BranchInfo(_BRANCH, _SOURCE, False),)
+        branches.remove(batch[0])
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(api, "delete_branches_with_leases", record_deletion)
+
+    def apply():
+        return apply_merged_retirement(
+            api,
+            preview,
+            default_branch="main",
+            expected_main_sha=_MAIN,
+            reachable_from_main=frozenset((_MAIN, _SOURCE)),
+        )
+
+    if case == "foreign-head":
+        assert apply() == (_BRANCH,)
+        assert deletion_calls == [(BranchInfo(_BRANCH, _SOURCE, False),)]
+        assert branches == [BranchInfo("main", _MAIN, False)]
+        assert requests.count(("branches", None, 1)) == 2
+    else:
+        expected = {
+            "local-head": "PR/workflow/protection changed before retirement",
+            "mixed-case-base": "PR/workflow/protection changed before retirement",
+            "malformed-head": "pull request head repository is missing",
+            "malformed-page": "GitHub API pulls did not return a list",
+        }[case]
+        with pytest.raises(RuntimeError, match=f"^{expected}$"):
+            apply()
+        assert deletion_calls == []
+        assert branches == [
+            BranchInfo("main", _MAIN, False),
+            BranchInfo(_BRANCH, _SOURCE, False),
+        ]
+    assert [item for item in requests if item[1] == "open"] == [
+        ("pulls", "open", 1),
+        ("pulls", "open", 2),
+    ]

@@ -182,7 +182,13 @@ class GitHubApi:
             base_repo = base.get("repo")
             if not isinstance(base_repo, dict):
                 raise RuntimeError("pull request base repository is missing")
-            if base_repo.get("full_name") != self._repository:
+            base_repository = base_repo.get("full_name")
+            if (
+                type(base_repository) is not str
+                or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", base_repository)
+                is None
+                or base_repository.casefold() != self._repository.casefold()
+            ):
                 raise RuntimeError("pull request base repository does not match target")
             base_name = base.get("ref")
             base_sha = base.get("sha")

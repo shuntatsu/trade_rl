@@ -158,9 +158,13 @@ def _load_evidence_node(
     return evidence, analysis
 
 
-def _experiment_dir(sequence: int) -> Path:
-    if isinstance(sequence, bool) or sequence <= 0 or sequence > 9_999:
+def _require_experiment_sequence(sequence: int) -> None:
+    if type(sequence) is not int or sequence <= 0 or sequence > 9_999:
         raise InvalidExperimentStateError("experiment sequence must be in 1..9999")
+
+
+def _experiment_dir(sequence: int) -> Path:
+    _require_experiment_sequence(sequence)
     return Path("experiments") / f"{sequence:04d}"
 
 
@@ -576,6 +580,7 @@ def _reconstruct(store: StudyStore) -> _StudyState:
 
 
 def _experiment_state(state: _StudyState, sequence: int) -> _ExperimentState:
+    _require_experiment_sequence(sequence)
     for experiment in state.experiments:
         if experiment.sequence == sequence:
             return experiment

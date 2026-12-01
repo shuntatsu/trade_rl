@@ -66,7 +66,7 @@ def contract_finite(value: object, *, field: str) -> float:
 
 
 def contract_unique_texts(values: object, *, field: str) -> tuple[str, ...]:
-    if not isinstance(values, tuple) or not values:
+    if type(values) is not tuple or not values:
         raise ContractViolationError(f"{field} must be a non-empty tuple")
     result = tuple(contract_text(value, field=field) for value in values)
     if len(set(result)) != len(result):
@@ -80,7 +80,7 @@ def contract_sha256_tuple(
     field: str,
     allow_empty: bool = True,
 ) -> tuple[str, ...]:
-    if not isinstance(values, tuple):
+    if type(values) is not tuple:
         raise ContractViolationError(f"{field} must be a tuple")
     if not allow_empty and not values:
         raise ContractViolationError(f"{field} must not be empty")
@@ -96,7 +96,7 @@ def contract_non_negative_int_tuple(
     field: str,
     minimum_items: int = 1,
 ) -> tuple[int, ...]:
-    if not isinstance(values, tuple) or len(values) < minimum_items:
+    if type(values) is not tuple or len(values) < minimum_items:
         raise ContractViolationError(
             f"{field} must contain at least {minimum_items} values"
         )
@@ -114,7 +114,7 @@ def contract_unique_enum_tuple(
     field: str,
     expected_type: type,
 ) -> tuple[object, ...]:
-    if not isinstance(values, tuple) or not values:
+    if type(values) is not tuple or not values:
         raise ContractViolationError(f"{field} must be a non-empty tuple")
     if any(not isinstance(value, expected_type) for value in values):
         raise ContractViolationError(f"{field} contains an unsupported value")

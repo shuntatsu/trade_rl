@@ -179,7 +179,7 @@ class StudyPlan:
             field="dataset_artifact_digest",
         )
         symbols = contract_unique_texts(self.symbols, field="symbols")
-        if not isinstance(self.baseline_config, ResolvedRunConfig):
+        if type(self.baseline_config) is not ResolvedRunConfig:
             raise ContractViolationError("baseline_config must be a ResolvedRunConfig")
         if self.baseline_config.supervised_forecast_horizon_hours != 24:
             raise ContractViolationError(

@@ -489,7 +489,7 @@ raw archive bytesと既存Vision cache sidecarのURL / SHA-256 / size / `acquire
 
 ### `risk`
 
-portfolio/pretrade/emergencyのhard safety・feasibilityを持つ。`PortfolioRiskModel` はcovariance投影が有限であることを要求し、実際の二次形式の項の絶対値合計から導いた丸め誤差限界を超える負の分散を拒否する。strategyのalpha判断やevaluationを所有しない。
+portfolio/pretrade/emergencyのhard safety・feasibilityを持つ。`PortfolioRiskModel` はcovariance投影が有限であることを要求し、実際の二次形式の項の絶対値合計から導いた丸め誤差限界を超える負の分散を拒否する。流動性capの浮動小数点計算で非有限値や正のcapの消失が生じた場合は、上限なしや真のゼロcapとして扱わず拒否する。有効なnet上限・beta・stressの非有限投影も拒否する。すべての制約を適用した最終weightからvolatility・beta・stressの診断値を再計算し、途中段階の値を返さない。正常な制約順序と数値計算、真のゼロcap・表現可能なsubnormal capを維持する。strategyのalpha判断やevaluationを所有しない。
 
 ### `simulation`
 

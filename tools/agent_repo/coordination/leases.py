@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from zoneinfo import ZoneInfo
 
 from tools.agent_repo.coordination.model import ExecutionMode, TaskPacket
 
@@ -108,6 +109,93 @@ class LeaseRecord:
             UTC
         ) + timedelta(seconds=self.ttl_seconds):
             raise ValueError("expires_at must match last heartbeat plus TTL")
+
+
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_US_PER_SECOND = 1_000_000
+
+
+def _duration_us(delta: timedelta) -> int:
+    return (delta.days * 86400 + delta.seconds) * _US_PER_SECOND + delta.microseconds
+
+
+_MIN_UTC_US = _duration_us(datetime.min.replace(tzinfo=UTC) - _UTC_EPOCH)
+_MAX_UTC_US = _duration_us(datetime.max.replace(tzinfo=UTC) - _UTC_EPOCH)
+
+
+def _utc_us(value: datetime) -> int:
+    # Persist an exact UTC instant rather than a floating POSIX timestamp.
+    # Reject caller-defined clock/offset hooks at the durable boundary.
+    if type(value) is not datetime or (
+        type(value.tzinfo) is not type(UTC) and type(value.tzinfo) is not ZoneInfo
+    ):
+        raise ValueError("durable lease time must use a native aware datetime")
+    try:
+        return _duration_us(value.astimezone(UTC) - _UTC_EPOCH)
+    except OverflowError as error:
+        raise ValueError("durable lease time is outside the UTC range") from error
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseTiming:
+    """Exact UTC lifetime of the lease already bound by a TaskStatusRecord.
+
+    The TTL is the difference between the two instants. No second float TTL
+    or caller-provided timezone becomes a registry authority.
+    """
+
+    heartbeat_us: int
+    expires_us: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.heartbeat_us) is not int
+            or type(self.expires_us) is not int
+            or not _MIN_UTC_US <= self.heartbeat_us < self.expires_us <= _MAX_UTC_US
+        ):
+            raise ValueError("durable lease timing requires ordered UTC microseconds")
+
+    @classmethod
+    def from_lease(cls, lease: LeaseRecord) -> LeaseTiming:
+        if type(lease) is not LeaseRecord:
+            raise ValueError("durable lease timing requires a LeaseRecord")
+        timing = cls(_utc_us(lease.last_heartbeat_at), _utc_us(lease.expires_at))
+        if (
+            (
+                type(lease.ttl_seconds) is not int
+                and type(lease.ttl_seconds) is not float
+            )
+            or not math.isfinite(lease.ttl_seconds)
+            or lease.ttl_seconds <= 0
+        ):
+            raise ValueError("durable lease TTL must be a finite positive scalar")
+        try:
+            ttl_us = _duration_us(timedelta(seconds=lease.ttl_seconds))
+        except OverflowError as error:
+            raise ValueError(
+                "durable lease TTL is outside the duration range"
+            ) from error
+        if ttl_us != timing.expires_us - timing.heartbeat_us:
+            raise ValueError("durable lease timing differs from TTL")
+        return timing
+
+    def is_current(self, now: datetime) -> bool:
+        observed_us = _utc_us(now)
+        return self.heartbeat_us <= observed_us < self.expires_us
+
+    def require_renewal(self, candidate: LeaseTiming) -> None:
+        if type(candidate) is not LeaseTiming:
+            raise ValueError("durable lease timing is required")
+        if not self.heartbeat_us <= candidate.heartbeat_us < self.expires_us:
+            raise ValueError("durable lease heartbeat regressed or follows expiry")
+        if (
+            candidate.expires_us - candidate.heartbeat_us
+            != self.expires_us - self.heartbeat_us
+        ):
+            raise ValueError("durable lease TTL changed within an epoch")
+
+    def canonical_payload(self) -> dict[str, int]:
+        return {"heartbeat_us": self.heartbeat_us, "expires_us": self.expires_us}
 
 
 @dataclass(frozen=True)
@@ -306,6 +394,7 @@ def heartbeat(
 
 __all__ = [
     "LeaseRecord",
+    "LeaseTiming",
     "LeaseReconciliation",
     "ReconciliationDecision",
     "grant_lease",

@@ -886,6 +886,15 @@ class BookState:
             or targets.shape != self.quantities.shape
         ):
             raise ValueError("execution vectors must match the book")
+        # Restored exact dust is an existing compatibility state. Do not
+        # create or change a nonzero position that valuation would see as flat.
+        if any(
+            change != 0 and exact != 0 and quantity == 0.0
+            for change, exact, quantity in zip(
+                delta, exact_targets, targets, strict=True
+            )
+        ):
+            raise ValueError("nonzero execution quantity cannot be represented")
         if np.any(prices <= 0.0):
             raise ValueError("fill_prices must be strictly positive")
         marks = (

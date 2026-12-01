@@ -121,7 +121,12 @@ def ppo_holding_metrics(
         raise ArtifactIntegrityError(
             "PPO holding-duration protocol requires factor-effect schema v3"
         )
-    if factor_effect.get("seeds") != list(expected_seeds):
+    seeds = factor_effect.get("seeds")
+    if (
+        type(seeds) is not list
+        or any(type(seed) is not int for seed in seeds)
+        or seeds != list(expected_seeds)
+    ):
         raise ArtifactIntegrityError("PPO selection seed roster is incomplete")
     cross_seed = factor_effect.get("cross_seed")
     if not isinstance(cross_seed, Mapping):
@@ -273,7 +278,12 @@ def ppo_shared_cash_holding_metrics(
         raise ArtifactIntegrityError(
             "shared-cash PPO protocol requires factor-effect schema v4"
         )
-    if factor_effect.get("seeds") != list(expected_seeds):
+    seeds = factor_effect.get("seeds")
+    if (
+        type(seeds) is not list
+        or any(type(seed) is not int for seed in seeds)
+        or seeds != list(expected_seeds)
+    ):
         raise ArtifactIntegrityError("shared-cash PPO seed roster is incomplete")
     cross_seed = factor_effect.get("cross_seed")
     if not isinstance(cross_seed, Mapping):

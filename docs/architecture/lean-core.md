@@ -1417,9 +1417,47 @@ Fixed/month/variable-session builders share the Spot Dataset assembly,
 normalization arrays and static rule handling. Variable-session build and
 normalization metadata use distinct v1 schema names, without changing the
 v10 Dataset/v7 artifact contract or old fixed/month identity.
-No nominal duration, inferred bars, provider-calendar acquisition or
-authentication, separate higher-clock feature group, derivative acquisition,
-intrabar funding or economic authority is supplied by this builder.
+For a file-backed calendar, `trade_rl.data.session_calendar.PinnedSessionCalendar`
+and `load_pinned_session_calendar` admit the exact bytes of an independently
+pinned `explicit_utc_session_calendar_v1` receipt (16 MiB maximum, SHA-256
+and exact size, no-follow regular-file read, strict JSON). The six wire fields
+are `schema_version`, `venue`, `calendar_id`, `available_at_ns`, `opens_ns`
+and `closes_ns`. Open/close values are finite whole-second UTC ns integers,
+at least three ordered nonoverlapping rows. The declared receipt is finite
+UTC ns and must be no later than the first open and as-of when used: a single
+later-revised schedule cannot masquerade as an ex-ante calendar. Receipt
+metadata and the exact calendar byte pin are bound to the Dataset by passing
+`session_calendar` to the builder; both full arrays must match. Existing
+array-only calls keep their original identity. Neither hash equality nor a
+caller-supplied receipt proves who published a calendar or when.
+
+`trade_rl.data.native_resampling.resample_complete_session_bars` uses this
+calendar independently of the OHLCV inputs. Each interval must contain
+exactly its full fixed-clock members (including matching phase), and the
+ordered member roster must cover every requested session and no off-session
+row. The existing complete native resampler owns OHLCV aggregation, precise
+volume summation and maximum member publication time; no artificial
+overnight or weekend bars are added. Both resampling paths refuse the
+never-published sentinel even at the maximum representable as-of. The
+resampled arrays can be used to construct strict NativeRawMarketSeries and
+the existing variable-session source pin. An independently established raw
+source pin is still required. The supported calendar acquisition boundary is
+the pinned normalized file/bytes supplied by the caller; network fetching
+and authentication for an arbitrary venue, changing calendars during an
+interval, separate higher-clock session features and derivative acquisition
+are outside this bounded contract.
+
+Multiple funding events across a coarse decision interval are supported on
+the actual finer execution grid via `run_clocked_native_portfolio_replay`
+with `execution_mode="linear_carry"`: each event is bound to its own actual
+fine close and price-rate product, with open fills, borrow, margin and
+terminal settlement on the existing engine. Coarse execution still admits at
+most one declared close event per processing row. Intrabar event ordering
+relative to fills and adverse extrema cannot be inferred from OHLC; multiple
+events within one processing row remain explicitly rejected. Never collapse
+opposing-rate events into one aggregate or manufacture a finer execution
+path. These are supported-model boundaries, not claims of arbitrary venue
+authentication or economic authority.
 
 Variable-session shared-portfolio Gym/training/inference accepts the same
 v10 Dataset only with an explicit `SessionFinancialClockContract` containing

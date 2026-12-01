@@ -8,7 +8,13 @@ from dataclasses import dataclass
 import numpy as np
 
 from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
-from trade_rl.data.native_clock import NativeBarClock, _native_unmasked_array
+from trade_rl.data.native_clock import (
+    NativeBarClock,
+    NativeClockKind,
+    _native_unmasked_array,
+)
+from trade_rl.data.session_calendar import PinnedSessionCalendar
+from trade_rl.data.source import NEVER_PUBLISHED_AT
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +60,10 @@ def resample_complete_native_bars(
     available = _datetime64_values_to_ns_exact(
         _native_unmasked_array(source_available_at, field_name="source availability")
     )
+    if np.any(available == NEVER_PUBLISHED_AT):
+        raise ValueError(
+            "source bars must be published, not never-published placeholders"
+        )
     if not isinstance(as_of, np.datetime64):
         raise ValueError("as_of must be a datetime64 scalar")
     cutoff = _datetime64_values_to_ns_exact(np.asarray(as_of))[()]
@@ -112,3 +122,81 @@ def resample_complete_native_bars(
         )
         publication[i] = np.max(available[lo:hi])
     return NativeResampledBars(target_ends.copy(), publication, result, stop - start)
+
+
+def resample_complete_session_bars(
+    *,
+    calendar: PinnedSessionCalendar,
+    source_clock: NativeBarClock,
+    source_closes: np.ndarray,
+    source_available_at: np.ndarray,
+    source_ohlcv: np.ndarray,
+    as_of: np.datetime64,
+) -> NativeResampledBars:
+    """Aggregate complete fixed members inside an independently pinned schedule.
+
+    Each interval must consist entirely of actual consecutive source bars.
+    Off-session time has no members; extra rows, crossing boundaries and
+    missing rows are errors, not holiday inference or imputation. Reuse the
+    existing native aggregation and publication owner per interval.
+    """
+    if type(calendar) is not PinnedSessionCalendar:
+        raise ValueError("expected a pinned session calendar")
+    if (
+        type(source_clock) is not NativeBarClock
+        or source_clock.kind is not NativeClockKind.FIXED_ELAPSED
+    ):
+        raise ValueError("session resampling requires a fixed source clock")
+    if type(as_of) is not np.datetime64:
+        raise ValueError("as_of must be a datetime64 scalar")
+    cutoff = _datetime64_values_to_ns_exact(np.asarray(as_of))[()]
+    calendar._require_available(int(cutoff.astype(np.int64)))
+    closes = _datetime64_values_to_ns_exact(
+        _native_unmasked_array(source_closes, field_name="source closes")
+    )
+    availability = _datetime64_values_to_ns_exact(
+        _native_unmasked_array(source_available_at, field_name="source availability")
+    )
+    raw = _native_unmasked_array(source_ohlcv, field_name="source OHLCV")
+    if (
+        closes.ndim != 1
+        or availability.shape != closes.shape
+        or raw.shape != (len(closes), 6)
+    ):
+        raise ValueError("session source arrays must share a complete row roster")
+    assert source_clock.fixed_seconds is not None
+    step_ns = source_clock.fixed_seconds * 1_000_000_000
+    counts = []
+    for opened, closed in zip(calendar.opens_ns, calendar.closes_ns, strict=True):
+        count, remainder = divmod(closed - opened, step_ns)
+        if count < 1 or remainder:
+            raise ValueError("session interval must contain complete fixed members")
+        counts.append(count)
+    if sum(counts) != len(closes):
+        raise ValueError("source member count differs from session calendar")
+    starts, ends = calendar.interval_bounds()
+    result = np.empty((len(ends), 6), dtype=np.float64)
+    publication = np.empty_like(ends)
+    cursor = 0
+    for i, count in enumerate(counts):
+        stop = cursor + count
+        target = NativeBarClock(
+            NativeClockKind.FIXED_ELAPSED,
+            count * source_clock.fixed_seconds,
+            starts[i],
+        )
+        bars = resample_complete_native_bars(
+            source_clock=source_clock,
+            source_closes=closes[cursor:stop],
+            source_available_at=availability[cursor:stop],
+            source_ohlcv=raw[cursor:stop],
+            target_clock=target,
+            target_closes=ends[i : i + 1],
+            as_of=as_of,
+        )
+        result[i] = bars.ohlcv[0]
+        publication[i] = bars.available_at[0]
+        cursor = stop
+    return NativeResampledBars(
+        ends, publication, result, np.asarray(counts, dtype=np.int64)
+    )

@@ -174,7 +174,9 @@ class ResolvedRunConfig:
             self.execution_overlay,
             field="execution_overlay",
         )
-        schema_version = contract_text(self.schema_version, field="schema_version")
+        schema_version = self.schema_version
+        if type(schema_version) is not str or not schema_version:
+            raise ContractViolationError("schema_version must be non-empty")
         if schema_version in {_RESOLVED_RUN_CONFIG_V6, _RESOLVED_RUN_CONFIG_V7}:
             try:
                 supervised_forecast_horizon_hours = (
@@ -208,6 +210,18 @@ class ResolvedRunConfig:
             ):
                 raise ContractViolationError(
                     "resolved_run_config_v1 must not define a PPO training layout"
+                )
+            if (
+                type(self.ppo_minimum_hold_bars) is not int
+                or self.ppo_minimum_hold_bars != 0
+                or self.ppo_settle_terminal_position is not False
+            ):
+                raise ContractViolationError(
+                    "resolved_run_config_v1 must not define duration semantics"
+                )
+            if self.pretrade_risk_config is not None:
+                raise ContractViolationError(
+                    "resolved_run_config_v1 must not define pre-trade risk"
                 )
             ppo_observation_schema: str | None = None
             ppo_global_feature_names: tuple[str, ...] = ()
@@ -299,7 +313,11 @@ class ResolvedRunConfig:
                     raise ContractViolationError(
                         "PPO minimum hold requires the age-aware observation"
                     )
-            elif self.ppo_minimum_hold_bars != 0 or self.ppo_settle_terminal_position:
+            elif (
+                type(self.ppo_minimum_hold_bars) is not int
+                or self.ppo_minimum_hold_bars != 0
+                or self.ppo_settle_terminal_position is not False
+            ):
                 raise ContractViolationError(
                     "legacy resolved-run config cannot define duration semantics"
                 )
@@ -328,6 +346,7 @@ class ResolvedRunConfig:
                         raise ContractViolationError(
                             "PPO drawdown stop must not exceed 20%"
                         )
+            # v2-v4 do not encode a pre-trade risk field.
             elif self.pretrade_risk_config is not None:
                 raise ContractViolationError(
                     "legacy resolved-run config cannot define pre-trade risk"

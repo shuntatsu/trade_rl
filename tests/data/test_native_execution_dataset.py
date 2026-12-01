@@ -409,3 +409,155 @@ def test_native_dataset_requires_explicit_required_masks(field):
     values[field] = None
     with pytest.raises(ValueError, match="native.*boolean"):
         MarketDataset(**values)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "root_key",
+        "root_proxy",
+        "root_subclass",
+        "schema",
+        "dataset",
+        "stop",
+        "start",
+        "values_tuple",
+        "values_float_subclass",
+        "values_int",
+        "values_bool",
+        "kind",
+        "clock_proxy",
+        "clock_subclass",
+        "clock_key",
+        "clock_kind",
+        "frequency_proxy",
+        "frequency_subclass",
+        "frequency_key",
+        "frequency_value",
+        "frequency_denominator",
+        "elapsed_value",
+        "elapsed_proxy",
+        "elapsed_subclass",
+        "elapsed_key",
+        "elapsed_numerator",
+        "start_bool",
+        "stop_bool",
+        "frequency_numerator_bool",
+        "frequency_denominator_bool",
+        "elapsed_numerator_bool",
+        "elapsed_denominator_bool",
+        "nan",
+        "positive_inf",
+        "negative_inf",
+    ],
+)
+@pytest.mark.parametrize("days,weekly", [(3, False), (7, False), (7, True)])
+def test_native_fixed_return_payload_rejects_non_native_members(mutation, days, weekly):
+    from types import MappingProxyType
+
+    from trade_rl.evaluation.native_fixed_returns import (
+        load_native_fixed_return_payload,
+        native_fixed_return_payload,
+    )
+
+    class TextAlias(str):
+        pass
+
+    class IntAlias(int):
+        pass
+
+    class FloatAlias(float):
+        pass
+
+    class DictAlias(dict):
+        pass
+
+    dataset = MarketDataset(
+        **native_values(days, weekly=weekly)
+    ).with_content_identity()
+    returns = ReturnSeries((-0.0, 0.125), ReturnKind.BASE_BAR, Fraction(365, days))
+    payload = native_fixed_return_payload(dataset, returns, start_index=1)
+    decoded = load_native_fixed_return_payload(dataset, json.loads(json.dumps(payload)))
+    assert decoded == returns
+    assert np.signbit(decoded.values[0])
+    if mutation == "root_key":
+        payload = {TextAlias(k) if k == "kind" else k: v for k, v in payload.items()}
+    elif mutation == "root_proxy":
+        payload = MappingProxyType(payload)
+    elif mutation == "root_subclass":
+        payload = DictAlias(payload)
+    elif mutation in {"schema", "dataset", "kind"}:
+        key = {"schema": "schema_version", "dataset": "dataset_id", "kind": "kind"}[
+            mutation
+        ]
+        payload[key] = TextAlias(payload[key])
+    elif mutation == "stop":
+        payload["stop_index"] = IntAlias(payload["stop_index"])
+    elif mutation == "start":
+        payload["start_index"] = IntAlias(payload["start_index"])
+    elif mutation == "values_tuple":
+        payload["values"] = tuple(payload["values"])
+    elif mutation == "values_float_subclass":
+        payload["values"][1] = FloatAlias(payload["values"][1])
+    elif mutation == "values_int":
+        payload["values"][0] = 0
+    elif mutation == "values_bool":
+        payload["values"][0] = False
+    elif mutation == "clock_proxy":
+        payload["clock"] = MappingProxyType(payload["clock"])
+    elif mutation == "clock_subclass":
+        payload["clock"] = DictAlias(payload["clock"])
+    elif mutation == "clock_key":
+        payload["clock"] = {TextAlias(k): v for k, v in payload["clock"].items()}
+    elif mutation == "clock_kind":
+        payload["clock"]["kind"] = TextAlias(payload["clock"]["kind"])
+    elif mutation == "frequency_proxy":
+        payload["periods_per_year"] = MappingProxyType(payload["periods_per_year"])
+    elif mutation == "frequency_subclass":
+        payload["periods_per_year"] = DictAlias(payload["periods_per_year"])
+    elif mutation == "frequency_key":
+        payload["periods_per_year"] = {
+            TextAlias(k): v for k, v in payload["periods_per_year"].items()
+        }
+    elif mutation == "frequency_value":
+        payload["periods_per_year"]["numerator"] = IntAlias(365)
+    elif mutation == "frequency_denominator":
+        payload["periods_per_year"]["denominator"] = IntAlias(days)
+    elif mutation == "elapsed_value":
+        payload["elapsed_years"]["denominator"] = IntAlias(
+            payload["elapsed_years"]["denominator"]
+        )
+    elif mutation == "elapsed_proxy":
+        payload["elapsed_years"] = MappingProxyType(payload["elapsed_years"])
+    elif mutation == "elapsed_subclass":
+        payload["elapsed_years"] = DictAlias(payload["elapsed_years"])
+    elif mutation == "elapsed_key":
+        payload["elapsed_years"] = {
+            TextAlias(k): v for k, v in payload["elapsed_years"].items()
+        }
+    elif mutation == "elapsed_numerator":
+        payload["elapsed_years"]["numerator"] = IntAlias(
+            payload["elapsed_years"]["numerator"]
+        )
+    elif mutation in {"start_bool", "stop_bool"}:
+        payload[mutation.removesuffix("_bool") + "_index"] = True
+    elif mutation in {
+        "frequency_numerator_bool",
+        "frequency_denominator_bool",
+        "elapsed_numerator_bool",
+        "elapsed_denominator_bool",
+    }:
+        owner, member, _ = mutation.split("_")
+        payload[{"frequency": "periods_per_year", "elapsed": "elapsed_years"}[owner]][
+            member
+        ] = True
+    elif mutation in {"nan", "positive_inf", "negative_inf"}:
+        payload["values"][0] = {
+            "nan": float("nan"),
+            "positive_inf": float("inf"),
+            "negative_inf": -float("inf"),
+        }[mutation]
+    else:
+        pytest.fail(f"unknown mutation {mutation}")
+    with pytest.raises(ValueError):
+        load_native_fixed_return_payload(dataset, payload)

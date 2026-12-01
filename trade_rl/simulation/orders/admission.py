@@ -15,6 +15,7 @@ from trade_rl.simulation.orders.model import (
     OrderDomainError,
     OrderIntent,
     OrderType,
+    _require_order_symbol,
     _validate_intent_clock,
 )
 from trade_rl.simulation.quantities import (
@@ -226,11 +227,6 @@ class OrderAdmissionError(ValueError):
     """Raised when admission inputs are structurally invalid."""
 
 
-def _require_order_symbol(symbol_index: int, n_symbols: int) -> None:
-    if type(symbol_index) is not int or not 0 <= symbol_index < n_symbols:
-        raise OrderAdmissionError("order symbol is outside the book")
-
-
 @dataclass(frozen=True, slots=True)
 class AdmissionDecision:
     accepted: bool
@@ -313,10 +309,12 @@ class OrderAdmissionPolicy:
             raise OrderAdmissionError(
                 "reference_prices must match book symbols and be finite"
             )
-        _require_order_symbol(intent.symbol_index, quantities.size)
-        if type(processing_index) is not int or processing_index < 0:
-            raise OrderAdmissionError("processing_index must be a non-negative integer")
         try:
+            _require_order_symbol(intent.symbol_index, quantities.size)
+            if type(processing_index) is not int or processing_index < 0:
+                raise OrderDomainError(
+                    "processing_index must be a non-negative integer"
+                )
             _validate_intent_clock(
                 intent.submit_index, intent.eligible_index, intent.expiry_index
             )

@@ -15,7 +15,6 @@ from trade_rl.simulation.accounting import BookState, _require_market_book_contr
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
 from trade_rl.simulation.diagnostics.funding import FundingBoundaryEvidence
 from trade_rl.simulation.liquidity import SymbolCapacityEvidence
-from trade_rl.simulation.orders.admission import _require_order_symbol
 from trade_rl.simulation.orders.model import (
     OrderBookState,
     OrderDomainError,
@@ -26,6 +25,7 @@ from trade_rl.simulation.orders.model import (
     PendingOrder,
     TerminalOrderArchive,
     TimeInForce,
+    _require_order_symbol,
     _validate_intent_clock,
 )
 from trade_rl.simulation.stateful.bar_lifecycle import StatefulBarLifecycle

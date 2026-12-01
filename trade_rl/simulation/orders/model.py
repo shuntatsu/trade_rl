@@ -97,6 +97,12 @@ def _normalize_intent_number(name: str, value: object) -> float:
     return normalized
 
 
+def _require_order_symbol(symbol_index: int, n_symbols: int) -> None:
+    """Validate an order-domain symbol against the current market roster."""
+    if type(symbol_index) is not int or not 0 <= symbol_index < n_symbols:
+        raise OrderDomainError("order symbol is outside the book")
+
+
 def _validate_intent_clock(
     submit_index: int, eligible_index: int, expiry_index: int | None
 ) -> None:

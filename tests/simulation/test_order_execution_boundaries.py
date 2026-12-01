@@ -50,7 +50,7 @@ def test_stateful_refuses_out_of_roster_orders(source: str, symbol: int) -> None
         state = state.add(PendingOrder.from_intent(intent))
         intents = ()
     before = book.clone()
-    with pytest.raises(OrderAdmissionError, match="symbol is outside"):
+    with pytest.raises(OrderDomainError, match="symbol is outside"):
         executor.execute_orders(book, state, intents, start_index=0, bars=1)
     assert book.cash == before.cash
     np.testing.assert_array_equal(book.quantities, before.quantities)
@@ -172,15 +172,29 @@ class _ClockTrap(int):
 
     __le__ = __gt__ = __ge__ = __lt__
 
+    def __index__(self):
+        raise AssertionError("index conversion before native integer validation")
 
-@pytest.mark.parametrize("symbol", [_LyingSymbol(-1), _ClockTrap(0)])
+    def __int__(self):
+        raise AssertionError("int conversion before native integer validation")
+
+    def __bool__(self):
+        raise AssertionError("truth evaluation before native integer validation")
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    [_LyingSymbol(-1), _ClockTrap(0), _ClockTrap(100), True, False, np.int64(0)],
+)
 def test_admission_rejects_nonnative_symbol_before_comparison(symbol: int) -> None:
     intent = replace(_domain_intent(), symbol_index=symbol)
     with pytest.raises(OrderAdmissionError, match="symbol is outside"):
         _evaluate(intent, processing_index=6)
 
 
-@pytest.mark.parametrize("index", [_LyingClock(5), _LyingClock(8), _ClockTrap(6)])
+@pytest.mark.parametrize(
+    "index", [_LyingClock(5), _LyingClock(8), _ClockTrap(6), True, False, np.int64(6)]
+)
 def test_direct_fill_rejects_nonnative_processing_index(index: int) -> None:
     pending = PendingOrder.from_intent(_domain_intent(eligible_index=6, expiry_index=7))
     with pytest.raises(OrderDomainError, match="processing_index"):
@@ -198,6 +212,11 @@ def test_direct_fill_rejects_nonnative_processing_index(index: int) -> None:
         ("submit_index", _ClockTrap(4)),
         ("eligible_index", _ClockTrap(6)),
         ("expiry_index", _ClockTrap(7)),
+        *(
+            (field, v)
+            for field in ("submit_index", "eligible_index", "expiry_index")
+            for v in (True, False, np.int64(6))
+        ),
     ],
 )
 def test_direct_fill_rejects_nonnative_intent_clock(field: str, value: int) -> None:
@@ -209,7 +228,9 @@ def test_direct_fill_rejects_nonnative_intent_clock(field: str, value: int) -> N
     assert pending.evidence_version == 0
 
 
-@pytest.mark.parametrize("index", [_LyingClock(8), _ClockTrap(6)])
+@pytest.mark.parametrize(
+    "index", [_LyingClock(8), _ClockTrap(6), True, False, np.int64(6)]
+)
 def test_direct_fill_rejects_nonnative_previous_index(index: int) -> None:
     pending = replace(
         PendingOrder.from_intent(_domain_intent(eligible_index=6, expiry_index=7)),
@@ -230,6 +251,17 @@ def test_direct_fill_rejects_nonnative_previous_index(index: int) -> None:
         ("submit_index", _ClockTrap(0)),
         ("eligible_index", _LyingClock(1)),
         ("expiry_index", _ClockTrap(2)),
+        ("symbol_index", _ClockTrap(100)),
+        *(
+            (field, v)
+            for field in (
+                "symbol_index",
+                "submit_index",
+                "eligible_index",
+                "expiry_index",
+            )
+            for v in (True, False, np.int64(0))
+        ),
     ],
 )
 def test_stateful_rejects_nonnative_order_clock(
@@ -244,16 +276,21 @@ def test_stateful_rejects_nonnative_order_clock(
     if source == "pending":
         state = state.add(PendingOrder.from_intent(intent))
         intents = ()
+    before = state.active_orders
     with pytest.raises(
-        OrderDomainError if field != "symbol_index" else OrderAdmissionError
+        OrderDomainError,
+        match="symbol is outside" if field == "symbol_index" else field,
     ):
         executor.execute_orders(book, state, intents, start_index=0, bars=1)
     assert book.cash == 1000.0
     assert book.exact_quantities == (0,)
+    assert state.active_orders == before
 
 
 @pytest.mark.parametrize("field", ["last_processed_index", "trigger_index"])
-@pytest.mark.parametrize("value", [_LyingClock(1), _ClockTrap(0)])
+@pytest.mark.parametrize(
+    "value", [_LyingClock(1), _ClockTrap(0), True, False, np.int64(0)]
+)
 def test_stateful_rejects_nonnative_pending_indices(field: str, value: int) -> None:
     data = _market()
     executor = _executor(data)
@@ -269,11 +306,12 @@ def test_stateful_rejects_nonnative_pending_indices(field: str, value: int) -> N
 
 
 @pytest.mark.parametrize("field", ["start_index", "bars"])
-def test_stateful_rejects_nonnative_invocation_clock(field: str) -> None:
+@pytest.mark.parametrize("value", [_ClockTrap(1), True, False, np.int64(1)])
+def test_stateful_rejects_nonnative_invocation_clock(field: str, value: int) -> None:
     data = _market()
     executor = _executor(data)
     args = {"start_index": 0, "bars": 1}
-    args[field] = _ClockTrap(args[field])
+    args[field] = value
     book = _zero_book(data)
     with pytest.raises(ValueError, match=field):
         executor.execute_orders(book, OrderBookState.empty(), (), **args)
@@ -283,10 +321,13 @@ def test_stateful_rejects_nonnative_invocation_clock(field: str) -> None:
 @pytest.mark.parametrize(
     "field", ["symbol_index", "submit_index", "eligible_index", "expiry_index"]
 )
-def test_order_create_rejects_nonnative_index_before_comparison(field: str) -> None:
+@pytest.mark.parametrize("value", [_ClockTrap(6), True, False, np.int64(6)])
+def test_order_create_rejects_nonnative_index_before_comparison(
+    field: str, value: int
+) -> None:
     payload = _domain_intent(eligible_index=6, expiry_index=7).canonical_payload()
     del payload["order_id"]
-    payload[field] = _ClockTrap(int(payload[field]))
+    payload[field] = value
     with pytest.raises(OrderDomainError, match=field):
         OrderIntent.create(**payload)
 
@@ -299,6 +340,16 @@ def test_order_create_rejects_nonnative_index_before_comparison(field: str) -> N
         ("eligible_index", _LyingClock(7)),
         ("expiry_index", _ClockTrap(7)),
         ("submit_index", _ClockTrap(4)),
+        *(
+            (field, v)
+            for field in (
+                "processing_index",
+                "submit_index",
+                "eligible_index",
+                "expiry_index",
+            )
+            for v in (True, False, np.int64(6))
+        ),
     ],
 )
 def test_admission_rejects_nonnative_timing(field: str, value: int) -> None:
@@ -310,3 +361,74 @@ def test_admission_rejects_nonnative_timing(field: str, value: int) -> None:
         intent = replace(intent, **{field: value})
     with pytest.raises(OrderAdmissionError, match=field):
         _evaluate(intent, processing_index=processing)
+
+
+@pytest.mark.parametrize(
+    ("clocks", "field"),
+    [
+        ({"submit_index": 2, "eligible_index": 1}, "eligible_index"),
+        ({"eligible_index": 3, "expiry_index": 2}, "expiry_index"),
+    ],
+)
+@pytest.mark.parametrize("boundary", ["fill", "admission", "new", "pending"])
+def test_forged_native_clock_order_is_rejected(clocks, field, boundary) -> None:
+    if boundary in {"fill", "admission"}:
+        intent = _domain_intent(submit_index=0, eligible_index=1, expiry_index=7)
+        intent = replace(intent, **clocks)
+        if boundary == "fill":
+            pending = PendingOrder.from_intent(intent)
+            with pytest.raises(OrderDomainError, match=field):
+                pending.apply_fill(quantity=1.0, notional=100.0, processing_index=3)
+            assert pending.evidence_version == 0
+        else:
+            with pytest.raises(OrderAdmissionError, match=field):
+                _evaluate(intent, processing_index=3)
+        return
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    intent = replace(_intent(executor, 1.0), **clocks)
+    state = OrderBookState.empty()
+    intents = (intent,)
+    if boundary == "pending":
+        state = state.add(PendingOrder.from_intent(intent))
+        intents = ()
+    before = state.active_orders
+    with pytest.raises(OrderDomainError, match=field):
+        executor.execute_orders(book, state, intents, start_index=2, bars=1)
+    assert state.active_orders == before
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+
+
+@pytest.mark.parametrize("source", ["new", "pending"])
+def test_future_submission_cannot_enter_longer_execution_window(source) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    intent = _intent(executor, 1.0, submit_index=2, eligible_index=2)
+    state = OrderBookState.empty()
+    intents = (intent,)
+    if source == "pending":
+        state = state.add(PendingOrder.from_intent(intent))
+        intents = ()
+    before = state.active_orders
+    with pytest.raises(OrderDomainError, match="submission.*start_index"):
+        executor.execute_orders(book, state, intents, start_index=0, bars=4)
+    assert state.active_orders == before
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+
+
+def test_open_ended_fill_and_monotonic_processing() -> None:
+    pending = PendingOrder.from_intent(
+        _domain_intent(eligible_index=6, expiry_index=None)
+    )
+    first = pending.apply_fill(quantity=4.0, notional=400.0, processing_index=100)
+    with pytest.raises(OrderDomainError, match="monotonic"):
+        first.apply_fill(quantity=1.0, notional=100.0, processing_index=99)
+    assert first.remaining_quantity == 6.0
+    assert first.evidence_version == 1
+    final = first.apply_fill(quantity=6.0, notional=600.0, processing_index=101)
+    assert final.status is OrderStatus.FILLED
+    assert final.remaining_quantity == 0.0

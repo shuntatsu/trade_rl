@@ -70,20 +70,25 @@ def clocked_native_source_digest(
     clock.interval_bounds(raw.timestamps)
     if not np.all(raw.tradable):
         raise ValueError("higher-clock source must contain only complete tradable bars")
-    arrays: list[tuple[str, np.ndarray]] = []
-    for item in fields(RawMarketSeries):
-        value = getattr(raw, item.name)
-        if not isinstance(value, np.ndarray):
-            raise ValueError("native source array is not resolved")
-        arrays.append((item.name, value))
     return content_and_arrays_digest(
         {
             "schema": "clocked_native_raw_source_v1",
             "clock": clock_payload,
             "instrument": contract.canonical_payload(),
         },
-        arrays,
+        _native_source_arrays(raw),
     )
+
+
+def _native_source_arrays(raw: RawMarketSeries) -> list[tuple[str, np.ndarray]]:
+    """Single normalized raw field roster for clock-bound source pins."""
+    arrays: list[tuple[str, np.ndarray]] = []
+    for item in fields(RawMarketSeries):
+        value = getattr(raw, item.name)
+        if not isinstance(value, np.ndarray):
+            raise ValueError("native source array is not resolved")
+        arrays.append((item.name, value))
+    return arrays
 
 
 @dataclass(frozen=True, slots=True)

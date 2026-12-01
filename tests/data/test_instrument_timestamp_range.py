@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -59,48 +60,51 @@ def _feature(timestamps, contract, *, clocked=False):
     return align_native_feature(spec, raw, contract, timestamps, active, timeframe="1h")
 
 
-@pytest.mark.parametrize(
-    "lifetime",
-    [
-        {"listed_at": datetime(2500, 1, 1, tzinfo=UTC)},
-        {"listed_at": datetime(1500, 1, 1, tzinfo=UTC)},
-        {"delisted_at": datetime(2500, 1, 1, tzinfo=UTC)},
-        {"listed_at": datetime(2262, 4, 11, 23, 47, 16, 854776, tzinfo=UTC)},
-        {"listed_at": datetime(1677, 9, 21, 0, 12, 43, 145224, tzinfo=UTC)},
-    ],
+_BAD_INSTANTS = (
+    datetime(2500, 1, 1, tzinfo=UTC),
+    datetime(1500, 1, 1, tzinfo=UTC),
+    datetime(2262, 4, 11, 23, 47, 16, 854776, tzinfo=UTC),
+    datetime(1677, 9, 21, 0, 12, 43, 145224, tzinfo=UTC),
 )
-@pytest.mark.parametrize("path", ["legacy_feature", "clocked_feature", "economic"])
-def test_unrepresentable_instrument_lifetime_is_rejected(lifetime, path):
+
+
+@pytest.mark.parametrize("instant", _BAD_INSTANTS)
+@pytest.mark.parametrize("field", ("listed_at", "delisted_at", "effective_at"))
+def test_unrepresentable_instrument_time_rejected_at_construction(instant, field):
+    with pytest.raises(ValueError, match="finite nanosecond range"):
+        if field == "effective_at":
+            InstrumentExecutionRule(instant, 0.25, 0.125, 50.0)
+        else:
+            InstrumentContract("SYNTH", **{field: instant})
+
+
+@pytest.mark.parametrize("instant", _BAD_INSTANTS)
+@pytest.mark.parametrize("field", ("listed_at", "delisted_at"))
+@pytest.mark.parametrize("path", ("legacy_feature", "clocked_feature", "economic"))
+def test_use_time_rejects_bypassed_invalid_instrument_lifetime(instant, field, path):
+    # Explicit fault injection: constructor validation must not mask the
+    # separate use-time range check. No untrusted object is used in production.
+    contract = InstrumentContract("SYNTH")
+    object.__setattr__(contract, field, instant)
     timestamps = _timestamps()
     with pytest.raises(ValueError, match="finite nanosecond range"):
-        contract = InstrumentContract("SYNTH", **lifetime)
         if path == "economic":
             _economics(timestamps, contract)
         else:
             _feature(timestamps, contract, clocked=path == "clocked_feature")
 
 
-@pytest.mark.parametrize(
-    "instant",
-    [
-        datetime(2500, 1, 1, tzinfo=UTC),
-        datetime(1500, 1, 1, tzinfo=UTC),
-        datetime(2262, 4, 11, 23, 47, 16, 854776, tzinfo=UTC),
-        datetime(1677, 9, 21, 0, 12, 43, 145224, tzinfo=UTC),
-    ],
-)
-@pytest.mark.parametrize("path", ["direct", "economic"])
-def test_unrepresentable_execution_rule_is_rejected_before_resolution(instant, path):
-    timestamps = _timestamps()
+@pytest.mark.parametrize("instant", _BAD_INSTANTS)
+@pytest.mark.parametrize("path", ("direct", "economic"))
+def test_use_time_rejects_bypassed_invalid_rule_time(instant, path):
+    rule = InstrumentExecutionRule(datetime(2020, 1, 1, tzinfo=UTC), 0.25, 0.125, 50.0)
+    contract = InstrumentContract("SYNTH", execution_rules=(rule,))
+    object.__setattr__(rule, "effective_at", instant)
     with pytest.raises(ValueError, match="finite nanosecond range"):
-        contract = InstrumentContract(
-            "SYNTH",
-            execution_rules=(InstrumentExecutionRule(instant, 0.25, 0.125, 50.0),),
-        )
         if path == "direct":
-            contract.execution_rule_arrays(timestamps)
+            contract.execution_rule_arrays(_timestamps())
         else:
-            _economics(timestamps, contract)
+            _economics(_timestamps(), contract)
 
 
 @pytest.mark.parametrize(
@@ -175,12 +179,14 @@ def test_execution_rule_history_orders_by_utc_across_dst_fold():
     # Same ZoneInfo wall-time order is not actual chronological order.
     eastern = ZoneInfo("America/New_York")
     rules = (
-        InstrumentExecutionRule(datetime(2024, 11, 3, 0, 0, tzinfo=eastern), 1, 1, 1),
         InstrumentExecutionRule(
-            datetime(2024, 11, 3, 1, 45, tzinfo=eastern, fold=0), 2, 2, 2
+            datetime(2024, 11, 3, 0, 0, tzinfo=eastern), 1, 0.1, 10
         ),
         InstrumentExecutionRule(
-            datetime(2024, 11, 3, 1, 15, tzinfo=eastern, fold=1), 3, 3, 3
+            datetime(2024, 11, 3, 1, 45, tzinfo=eastern, fold=0), 2, 0.2, 20
+        ),
+        InstrumentExecutionRule(
+            datetime(2024, 11, 3, 1, 15, tzinfo=eastern, fold=1), 3, 0.3, 30
         ),
     )
     clock = np.array(
@@ -203,8 +209,12 @@ def test_execution_rule_history_orders_by_utc_across_dst_fold():
         "2024-11-03T01:45:00-04:00",
         "2024-11-03T01:15:00-05:00",
     ]
-    for array in contract.execution_rule_arrays(clock):
-        np.testing.assert_array_equal(array, [1, 2, 2, 3, 3])
+    for array, expected in zip(
+        contract.execution_rule_arrays(clock),
+        ([1, 2, 2, 3, 3], [0.1, 0.2, 0.2, 0.3, 0.3], [10, 20, 20, 30, 30]),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(array, expected)
     with pytest.raises(ValueError, match="history does not cover all timestamps"):
         contract.execution_rule_arrays(
             np.array(["2024-11-03T03:59"], dtype="datetime64[m]")
@@ -215,15 +225,19 @@ def test_distinct_fold_instants_are_not_duplicate_rules():
     eastern = ZoneInfo("America/New_York")
     earlier = datetime(2024, 11, 3, 1, 30, tzinfo=eastern, fold=0)
     later = datetime(2024, 11, 3, 1, 30, tzinfo=eastern, fold=1)
-    first = InstrumentExecutionRule(earlier, 1, 1, 1)
-    second = InstrumentExecutionRule(later, 2, 2, 2)
+    first = InstrumentExecutionRule(earlier, 1, 0.1, 10)
+    second = InstrumentExecutionRule(later, 2, 0.2, 20)
     contract = InstrumentContract("SYNTH", execution_rules=(second, first))
     clock = np.array(
         ["2024-11-03T05:30", "2024-11-03T06:29", "2024-11-03T06:30"],
         dtype="datetime64[m]",
     )
-    for array in contract.execution_rule_arrays(clock):
-        np.testing.assert_array_equal(array, [1, 1, 2])
+    for array, expected in zip(
+        contract.execution_rule_arrays(clock),
+        ([1, 1, 2], [0.1, 0.1, 0.2], [10, 10, 20]),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(array, expected)
     # Different local representations of the SAME instant are duplicates.
     duplicate = InstrumentExecutionRule(
         datetime(2024, 11, 3, 5, 30, tzinfo=UTC), 3, 3, 3
@@ -253,16 +267,6 @@ def test_instrument_lifetime_is_ordered_by_utc_not_wall_time():
         InstrumentContract("SYNTH", listed_at=delisted, delisted_at=listed)
 
 
-@pytest.mark.parametrize("field", ["listed_at", "delisted_at", "effective_at"])
-def test_unrepresentable_instrument_time_rejected_at_construction(field):
-    invalid = datetime(2500, 1, 1, tzinfo=UTC)
-    with pytest.raises(ValueError, match="finite nanosecond range"):
-        if field == "effective_at":
-            InstrumentExecutionRule(invalid, 1, 1, 1)
-        else:
-            InstrumentContract("SYNTH", **{field: invalid})
-
-
 def test_legacy_decision_clock_rejects_reverse_order_and_masks_delisting():
     clock = _timestamps()
     raw = _source(clock, clock)
@@ -273,7 +277,14 @@ def test_legacy_decision_clock_rejects_reverse_order_and_masks_delisting():
     active = np.ones(len(clock), dtype=bool)
     result = align_native_feature(spec, raw, contract, clock, active, timeframe="1h")
     np.testing.assert_array_equal(result[1], [True, True, False])
-    assert result[0][2] == 0.0
+    np.testing.assert_array_equal(
+        result[0],
+        [
+            math.log(float(raw.close[0] / raw.open[0])),
+            math.log(float(raw.close[1] / raw.open[1])),
+            0.0,
+        ],
+    )
     with pytest.raises(
         ValueError, match="base timestamps must be nonempty and strictly increasing"
     ):
@@ -288,8 +299,8 @@ def test_exact_representable_instrument_datetime_boundaries():
         listed_at=earliest,
         delisted_at=latest,
         execution_rules=(
-            InstrumentExecutionRule(latest, 2, 2, 2),
-            InstrumentExecutionRule(earliest, 1, 1, 1),
+            InstrumentExecutionRule(latest, 2, 0.2, 20),
+            InstrumentExecutionRule(earliest, 1, 0.1, 10),
         ),
     )
     clock = np.array(
@@ -299,8 +310,12 @@ def test_exact_representable_instrument_datetime_boundaries():
     np.testing.assert_array_equal(
         _economics(clock, contract).symbol_active[:, 0], [True, True, False]
     )
-    for array in contract.execution_rule_arrays(clock):
-        np.testing.assert_array_equal(array, [1, 1, 2])
+    for array, expected in zip(
+        contract.execution_rule_arrays(clock),
+        ([1, 1, 2], [0.1, 0.1, 0.2], [10, 10, 20]),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(array, expected)
 
 
 @pytest.mark.parametrize(
@@ -334,3 +349,45 @@ def test_economic_availability_scalar_broadcast_preserves_exact_timestamp():
     )
     assert result.available_at.dtype == np.dtype("datetime64[ns]")
     assert np.all(result.available_at == instant)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_use_time_rejects_bypassed_rule_order_or_duplicate(duplicate):
+    first = InstrumentExecutionRule(datetime(2020, 1, 1, tzinfo=UTC), 1, 0.1, 10)
+    second = InstrumentExecutionRule(datetime(2021, 1, 1, tzinfo=UTC), 2, 0.2, 20)
+    contract = InstrumentContract("SYNTH", execution_rules=(first, second))
+    object.__setattr__(
+        contract, "execution_rules", (first, first) if duplicate else (second, first)
+    )
+    with pytest.raises(
+        ValueError, match="effective_at UTC order must be strictly increasing"
+    ):
+        contract.execution_rule_arrays(_timestamps())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        np.array(["NaT"], dtype="datetime64[ns]"),
+        np.array(["2500-01-01"], dtype="datetime64[D]"),
+        np.array([1], dtype="datetime64[ps]"),
+        np.array([], dtype="datetime64[ns]"),
+    ],
+)
+def test_legacy_alignment_rejects_corrupted_raw_timestamp_storage(bad):
+    # A normally constructed RawMarketSeries rejects these; simulate broken
+    # storage to exercise the legacy regularity guard independently.
+    clock = _timestamps()
+    raw = _source(clock[:1], clock[:1])
+    object.__setattr__(raw, "timestamps", bad)
+    with pytest.raises(
+        ValueError, match="native market timestamps must be finite, nonempty datetime64"
+    ):
+        align_native_feature(
+            FeatureSpec("body", FeatureKind.BODY_RETURN),
+            raw,
+            InstrumentContract("SYNTH"),
+            clock,
+            np.ones(len(clock), dtype=bool),
+            timeframe="1h",
+        )

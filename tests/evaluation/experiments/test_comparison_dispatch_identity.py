@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
+from hashlib import sha256
+from math import prod
+from statistics import mean, median
 from typing import Never, cast
 
 import pytest
 
+from tests.evaluation.experiments.test_analysis import _run
+from tests.evaluation.experiments.test_ppo_cross_seed_aggregation import (
+    _with_shared_cash_portfolio,
+    _with_terminal_settlement,
+)
+from trade_rl.artifacts.canonical import canonical_json_bytes, to_json_value
 from trade_rl.evaluation.experiments import analysis
 from trade_rl.evaluation.experiments.analysis import compare_evidence_sets
 from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
@@ -126,6 +136,98 @@ def test_native_schema_routes_both_rosters_without_comparison(
     assert len(inspected) == 2
     assert inspected[0][0] is baseline
     assert inspected[1][0] is candidate
-    expected_shared = schema == "controlled_evidence_comparison_v4"
+    assert analysis._COMPARISON_SCHEMA == "controlled_evidence_comparison_v2"
+    expected_shared = (
+        schema or analysis._COMPARISON_SCHEMA
+    ) == "controlled_evidence_comparison_v4"
     assert inspected[0][1] is expected_shared
     assert inspected[1][1] is expected_shared
+
+
+@pytest.mark.parametrize("schema", [None, *_SCHEMAS])
+def test_native_schema_completes_unmocked_comparison(schema):
+    """Dispatch through real comparison arithmetic on deterministic synthetic Runs."""
+    seeds = (0, 1, 2)
+    paths = {
+        0: (0.10, -0.20, 0.0, 0.0),
+        1: (0.03, 0.02, 0.0, 0.0),
+        2: (0.01, 0.0, 0.0, 0.0),
+    }
+
+    def make_run(seed, shift, portfolio):
+        run = _with_shared_cash_portfolio(
+            _with_terminal_settlement(_run(seed, candidate_shift=shift)),
+            portfolio,
+        )
+        # v7 is a supported shared-cash result schema with explicit coverage;
+        # v6 is not a shared-cash result schema.
+        summary = to_json_value(run.summary)
+        assert isinstance(summary, dict)
+        summary["schema_version"] = "lean_candidate_result_v7"
+        return replace(run, summary=summary)
+
+    baseline = {seed: make_run(seed, 0.0, (0.0,) * 4) for seed in seeds}
+    candidate = {
+        seed: make_run(seed, 0.002 * (seed + 1), paths[seed]) for seed in seeds
+    }
+    kwargs = {"n_bootstrap": 8, "bootstrap_seed": 13}
+    if schema is None:
+        result = compare_evidence_sets(baseline, candidate, **kwargs)
+    else:
+        result = compare_evidence_sets(
+            baseline, candidate, schema_version=schema, **kwargs
+        )
+
+    expected_schema = schema or "controlled_evidence_comparison_v2"
+    assert type(result["schema_version"]) is str
+    assert result["schema_version"] == expected_schema
+    assert set(result["by_symbol"]) == {"BTCUSDT", "ETHUSDT"}
+    body = {key: value for key, value in result.items() if key != "analysis_digest"}
+    assert result["analysis_digest"] == sha256(canonical_json_bytes(body)).hexdigest()
+
+    # Independent compound-return arithmetic, not the production paired helper.
+    totals = {
+        seed: [
+            prod(
+                1.0 + float(x)
+                for x in candidate[seed].returns[f"symbol_{i}_strategy_7"]
+            )
+            - 1.0
+            for i in (0, 1)
+        ]
+        for seed in seeds
+    }
+    expected = (
+        median(totals[0])
+        if expected_schema == _SCHEMAS[0]
+        else median(median(totals[seed][i] for seed in seeds) for i in (0, 1))
+    )
+    assert result["cross_symbol"]["ppo"][
+        "median_candidate_total_return"
+    ] == pytest.approx(expected)
+
+    if expected_schema in _SCHEMAS[:2]:
+        assert "cross_seed" not in result
+    else:
+        cross_seed = result["cross_seed"]
+        assert cross_seed["ppo"]["median_candidate_total_return"] == pytest.approx(
+            median(mean(totals[seed]) for seed in seeds)
+        )
+        if expected_schema == _SCHEMAS[3]:
+            shared = cross_seed["shared_cash_ppo"]
+            assert shared["seed_count"] == len(seeds)
+            assert shared["by_seed"]["0"]["candidate_total_return"] == pytest.approx(
+                prod(1.0 + x for x in paths[0]) - 1.0
+            )
+            assert shared["worst_candidate_max_drawdown"] == pytest.approx(0.20)
+        else:
+            assert "shared_cash_ppo" not in cross_seed
+
+
+def test_native_schema_checks_candidate_seed_roster_after_valid_baseline():
+    baseline = {seed: _run(seed) for seed in (0, 1)}
+    candidate = {seed: _run(seed) for seed in (0, 2)}
+    with pytest.raises(
+        ArtifactIntegrityError, match="^baseline/candidate PPO seed rosters must match$"
+    ):
+        compare_evidence_sets(baseline, candidate, n_bootstrap=8, bootstrap_seed=13)

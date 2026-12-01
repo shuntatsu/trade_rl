@@ -20,12 +20,13 @@ from trade_rl.data.features.indicators._ichimoku_windows import (
     _rolling_extrema,
 )
 from trade_rl.data.features.numerics import (
-    portable_correlation,
+    _correlation_from_variances,
     portable_dot,
     portable_log,
     portable_mean,
     portable_std,
     portable_sum,
+    portable_variance,
 )
 
 _EPSILON = 1e-12
@@ -928,17 +929,25 @@ def calculate_feature_events(
                     price_returns = np.diff(portable_log(close[start : index + 1]))
                     safe_volume = np.maximum(volume[start : index + 1], _EPSILON)
                     volume_changes = np.diff(portable_log(safe_volume))
-                    if (
-                        portable_std(price_returns) <= _EPSILON
-                        or portable_std(volume_changes) <= _EPSILON
-                    ):
+                    price_variance = portable_variance(price_returns)
+                    if math.sqrt(price_variance) <= _EPSILON:
                         values[index] = 0.0
                     else:
-                        values[index] = float(
-                            np.clip(
-                                portable_correlation(price_returns, volume_changes),
-                                -1.0,
-                                1.0,
+                        volume_variance = portable_variance(volume_changes)
+                        values[index] = (
+                            0.0
+                            if math.sqrt(volume_variance) <= _EPSILON
+                            else float(
+                                np.clip(
+                                    _correlation_from_variances(
+                                        price_returns,
+                                        volume_changes,
+                                        price_variance,
+                                        volume_variance,
+                                    ),
+                                    -1.0,
+                                    1.0,
+                                )
                             )
                         )
                     valid[index] = True

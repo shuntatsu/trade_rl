@@ -146,6 +146,7 @@ def execute_source_bound_disposable_enrollment(
         expected_coordinator_login=expected_coordinator_login,
         allow_unprotected_test_mutation=allow_unprotected_test_mutation,
         expected_repository_id=source.repository[1],
+        observed_at=now,
     )
 
     # Check the *independent REST Git-object source*, not merely the object

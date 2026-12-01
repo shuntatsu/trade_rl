@@ -14,6 +14,7 @@ from tools.agent_repo.coordination.registry import (
 )
 from tools.github_coordination_ref_cas import (
     ZERO_OID,
+    CASReadbackFailed,
     compare_and_swap_registry_plan,
 )
 
@@ -186,10 +187,13 @@ def test_missing_object_fails_before_mutation() -> None:
 def test_post_cas_payload_readback_drift_fails_closed() -> None:
     plan, api, objects = _fixture()
     objects.drift_after_readback = CoordinatorRegistry(REPOSITORY, ()).canonical_bytes()
-    with pytest.raises(ValueError, match="after registry"):
+    with pytest.raises(CASReadbackFailed) as error:
         _cas(plan, api, objects)
+    assert type(error.value.__cause__) is ValueError
+    assert "after registry" in str(error.value.__cause__)
     # Ref may already have changed: never claim rollback or success.
     assert api.oid == B
+    assert api.calls == ["read", "mutation", "read"]
 
 
 def test_stale_remote_oid_fails_even_if_payloads_match() -> None:

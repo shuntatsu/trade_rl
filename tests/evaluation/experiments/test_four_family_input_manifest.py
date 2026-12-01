@@ -8,6 +8,7 @@ import pytest
 
 pytest.importorskip("gymnasium")
 
+from trade_rl.evaluation.experiments.errors import ContractViolationError
 from trade_rl.evaluation.experiments.four_family_input_manifest import (
     ComparisonAttemptSpec,
     DatasetInputPin,
@@ -599,8 +600,76 @@ def test_ridge_cutoff_after_selection_is_rejected(input_manifest) -> None:
 @pytest.mark.parametrize("field", ["training_context_sha256", "transform_digest"])
 def test_ppo_declaration_rejects_digest_subclass(input_manifest, field):
     class DigestAlias(str):
-        pass
+        def __bool__(self):
+            raise AssertionError("digest truthiness inspected")
+
+        def __len__(self):
+            raise AssertionError("digest length inspected")
+
+        def __eq__(self, other):
+            raise AssertionError("digest compared")
+
+        def __ne__(self, other):
+            raise AssertionError("digest compared")
+
+        def __hash__(self):
+            raise AssertionError("digest hashed")
+
+        def lower(self):
+            raise AssertionError("digest lowercased")
+
+        def strip(self, chars=None):
+            raise AssertionError("digest stripped")
 
     declaration = input_manifest.ppo_training
-    with pytest.raises(ValueError, match=rf"ppo\.{field}.*SHA-256"):
+    with pytest.raises(ContractViolationError, match=rf"ppo\.{field}.*SHA-256"):
         replace(declaration, **{field: DigestAlias(getattr(declaration, field))})
+
+
+class _StageAlias(str):
+    def __new__(cls, actual, valid):
+        value = super().__new__(cls, actual)
+        value.valid = valid
+        return value
+
+    def __eq__(self, other):
+        return self.valid == other
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(self.valid)
+
+
+class _StageTripwire(str):
+    def __eq__(self, other):
+        raise AssertionError("stage/scenario compared before type validation")
+
+    def __ne__(self, other):
+        raise AssertionError("stage/scenario compared before type validation")
+
+    def __hash__(self):
+        raise AssertionError("stage/scenario hashed before type validation")
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "valid", "message"),
+    [
+        ("training_window", "stage", "training", "window stage"),
+        ("attempt", "stage", "selection", "comparison attempt stage"),
+        ("attempt", "scenario", "base", "only the base execution scenario"),
+    ],
+)
+@pytest.mark.parametrize("trap", [False, True])
+def test_manifest_stage_scenario_rejects_non_native_text(
+    input_manifest, target, field, valid, message, trap
+):
+    original = (
+        input_manifest.training_window
+        if target == "training_window"
+        else input_manifest.attempts[0]
+    )
+    invalid = _StageTripwire(valid) if trap else _StageAlias("NOT_SUPPORTED", valid)
+    with pytest.raises(ContractViolationError, match=message):
+        replace(original, **{field: invalid})

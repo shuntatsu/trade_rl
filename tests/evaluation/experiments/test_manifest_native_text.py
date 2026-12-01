@@ -14,6 +14,21 @@ class _Alias(str):
 
 
 class _Tripwire(str):
+    def __bool__(self) -> bool:
+        raise AssertionError("non-native text truthiness inspected")
+
+    def __len__(self) -> int:
+        raise AssertionError("non-native text length inspected")
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("non-native text compared")
+
+    def __ne__(self, other: object) -> bool:
+        raise AssertionError("non-native text compared")
+
+    def lower(self) -> str:
+        raise AssertionError("non-native text lowercased")
+
     def strip(self, chars: str | None = None) -> str:
         raise AssertionError("non-native text inspected before validation")
 
@@ -56,3 +71,35 @@ def test_native_dataset_pin_preserves_metadata() -> None:
     assert pin.feature_names == ("signal",)
     assert pin.global_feature_names == ("regime",)
     assert pin.n_bars == 3
+    assert all(
+        type(value) is str
+        for value in (
+            pin.artifact_sha256,
+            pin.dataset_id,
+            pin.schema_version,
+            *pin.symbols,
+            *pin.feature_names,
+            *pin.global_feature_names,
+        )
+    )
+
+
+class _TupleTripwire(tuple):
+    def __iter__(self):
+        raise AssertionError("non-native tuple iterated")
+
+    def __bool__(self):
+        raise AssertionError("non-native tuple truthiness inspected")
+
+
+@pytest.mark.parametrize("field", ["symbols", "feature_names", "global_feature_names"])
+@pytest.mark.parametrize("container", [False, True])
+def test_dataset_pin_rejects_non_native_roster(field, container):
+    pin = _pin()
+    value = (
+        _TupleTripwire(("first", "second"))
+        if container
+        else ("first", _Tripwire("second"))
+    )
+    with pytest.raises(ContractViolationError, match=rf"dataset\.{field}"):
+        replace(pin, **{field: value})

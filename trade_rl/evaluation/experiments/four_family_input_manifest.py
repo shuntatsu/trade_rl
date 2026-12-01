@@ -38,6 +38,10 @@ def _text(value: object, field: str) -> str:
     return value
 
 
+def _supported_literal(value: object, allowed: tuple[str, ...]) -> bool:
+    return type(value) is str and value in allowed
+
+
 def _sha256(value: object, field: str) -> str:
     if type(value) is not str:
         raise ContractViolationError(f"{field} must be a SHA-256 digest")
@@ -162,7 +166,7 @@ class WindowSpec:
     bound: BoundObjectiveClock
 
     def __post_init__(self) -> None:
-        if self.stage not in _WINDOW_STAGES:
+        if not _supported_literal(self.stage, _WINDOW_STAGES):
             raise ContractViolationError("window stage is not supported")
         if (
             type(self.start_index) is not int
@@ -237,9 +241,9 @@ class ComparisonAttemptSpec:
     scenario: Literal["base"] = "base"
 
     def __post_init__(self) -> None:
-        if self.stage not in _ATTEMPT_STAGES:
+        if not _supported_literal(self.stage, _ATTEMPT_STAGES):
             raise ContractViolationError("comparison attempt stage is not supported")
-        if self.scenario != "base":
+        if not _supported_literal(self.scenario, ("base",)):
             raise ContractViolationError(
                 "only the base execution scenario is supported"
             )

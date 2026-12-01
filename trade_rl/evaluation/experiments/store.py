@@ -822,7 +822,10 @@ class StudyStore:
                     opened.st_ctime_ns,
                 ) != inspected_identity:
                     raise ArtifactIntegrityError("Study artifact changed during read")
-                encoded = handle.read()
+                # Read one extra byte to detect growth without buffering an
+                # unbounded concurrent append. The inspected size is not a
+                # global artifact size limit.
+                encoded = handle.read(inspected.st_size + 1)
                 if len(encoded) != inspected.st_size:
                     raise ArtifactIntegrityError("Study artifact changed during read")
                 finished = os.fstat(handle.fileno())

@@ -60,3 +60,40 @@ def test_study_json_read_checks_descriptor_byte_count(
         + {"short": -1, "long": 1, "malformed_short": -1, "complete": 0}[fault]
     ]
     assert target.read_bytes() == original
+
+
+def test_study_json_concurrent_growth_bounds_descriptor_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = StudyStore(tmp_path / "study")
+    target = store.publish_json_once("plan.json", {"value": 1})
+    original = target.read_bytes()
+    appended = b" " * 131072
+    real_open = store_module.open_regular_binary
+    observed: list[tuple[int, int]] = []
+
+    class GrowingRead:
+        def __init__(self, handle: BinaryIO) -> None:
+            self.handle = handle
+
+        def fileno(self) -> int:
+            return self.handle.fileno()
+
+        def read(self, size: int = -1) -> bytes:
+            # Actual regular-file growth after the reader's pre-read fstat.
+            with target.open("ab") as writer:
+                writer.write(appended)
+            data = self.handle.read(size)
+            observed.append((size, len(data)))
+            return data
+
+    @contextmanager
+    def growing_open(path: Path, *, field: str) -> Iterator[GrowingRead]:
+        with real_open(path, field=field) as handle:
+            yield GrowingRead(handle)
+
+    monkeypatch.setattr(store_module, "open_regular_binary", growing_open)
+    with pytest.raises(ArtifactIntegrityError, match="changed during read"):
+        store.read_json("plan.json")
+    assert observed == [(len(original) + 1, len(original) + 1)]
+    assert target.read_bytes() == original + appended

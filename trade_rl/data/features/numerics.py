@@ -92,9 +92,21 @@ def portable_variance(values: np.ndarray | Sequence[float]) -> float:
 
     array = _non_empty(values, field="portable variance input")
     center = portable_mean(array)
-    return math.fsum((value - center) ** 2 for value in _float_values(array)) / float(
-        array.size
-    )
+    return _variance_from_mean(_float_values(array), center, array.size)
+
+
+def _variance_from_mean(values: Iterable[float], center: float, size: int) -> float:
+    return math.fsum((value - center) ** 2 for value in values) / float(size)
+
+
+def _mean_and_std(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
+    """Use the same admitted stable native sample for both scalar moments."""
+    field = "portable mean input" if mean_first else "portable variance input"
+    array = _non_empty(values, field=field)
+    items = _float_values(array)
+    mean = math.fsum(items) / float(array.size)
+    residuals = items if isinstance(items, list) else _float_values(array)
+    return mean, math.sqrt(_variance_from_mean(residuals, mean, array.size))
 
 
 def portable_std(values: np.ndarray | Sequence[float]) -> float:

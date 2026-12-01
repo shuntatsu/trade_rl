@@ -594,3 +594,13 @@ def test_ridge_cutoff_after_selection_is_rejected(input_manifest) -> None:
     )
     with pytest.raises(ValueError, match="Ridge fit cutoff"):
         replace(input_manifest, attempts=(changed_selection, changed_evaluation))
+
+
+@pytest.mark.parametrize("field", ["training_context_sha256", "transform_digest"])
+def test_ppo_declaration_rejects_digest_subclass(input_manifest, field):
+    class DigestAlias(str):
+        pass
+
+    declaration = input_manifest.ppo_training
+    with pytest.raises(ValueError, match=rf"ppo\.{field}.*SHA-256"):
+        replace(declaration, **{field: DigestAlias(getattr(declaration, field))})

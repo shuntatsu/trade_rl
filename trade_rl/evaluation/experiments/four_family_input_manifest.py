@@ -33,13 +33,13 @@ _NANOSECONDS = 1_000_000_000
 
 
 def _text(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value or value.strip() != value:
+    if type(value) is not str or not value or value.strip() != value:
         raise ContractViolationError(f"{field} must be a non-empty canonical string")
     return value
 
 
 def _sha256(value: object, field: str) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise ContractViolationError(f"{field} must be a SHA-256 digest")
     try:
         return require_sha256(value, field=field)

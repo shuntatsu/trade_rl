@@ -28,6 +28,7 @@ from trade_rl.simulation.orders.model import (
     OrderType,
     PendingOrder,
 )
+from trade_rl.simulation.stateful.execution import execute_stateful_orders
 
 
 def _with_symbol(intent: OrderIntent, symbol: int) -> OrderIntent:
@@ -543,3 +544,110 @@ def test_admission_preserves_positive_finite_multiplier(multiplier: float) -> No
     assert decision.accepted
     assert decision.admitted_notional == 100.0 * multiplier
     assert decision.admitted_notional > 0
+
+
+@pytest.mark.parametrize(
+    ("source", "field", "value"),
+    [
+        ("updated", "last_processed_index", 3),
+        ("updated", "last_processed_index", _LyingClock(3)),
+        ("previous", "trigger_index", 3),
+        ("previous", "trigger_index", _ClockTrap(0)),
+        ("previous", "last_processed_index", -1),
+    ],
+)
+def test_reconciliation_cancellation_rejects_unknown_state(
+    source, field, value
+) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    previous = PendingOrder.from_intent(_intent(executor, 1.0))
+    if source == "previous":
+        previous = replace(previous, **{field: value})
+        # Construct a matching cancellation without invoking the suspect
+        # previous clock on the test setup path.
+        updated = replace(
+            previous,
+            status=OrderStatus.CANCELLED,
+            last_processed_index=0,
+            terminal_reason="superseded",
+            evidence_version=previous.evidence_version + 1,
+        )
+    else:
+        updated = replace(
+            previous.cancel(processing_index=0, reason="superseded"), **{field: value}
+        )
+    state = OrderBookState.empty().add(previous).replace(updated)
+    with pytest.raises(OrderDomainError, match="pending.*start_index"):
+        execute_stateful_orders(
+            executor,
+            book,
+            state,
+            (),
+            start_index=0,
+            bars=1,
+            reconciliation_cancellations=((previous, updated),),
+        )
+    assert book.cash == 1000.0
+    assert book.exact_quantities == (0,)
+    assert state.active_orders == ()
+    assert state.terminal_orders[-1] is updated
+
+
+@pytest.mark.parametrize("symbol", [-1, 1])
+def test_reconciliation_cancellation_rejects_out_of_roster_symbol(symbol) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    previous = PendingOrder.from_intent(_with_symbol(_intent(executor, 1.0), symbol))
+    updated = previous.cancel(processing_index=0, reason="superseded")
+    state = OrderBookState.empty().add(previous).replace(updated)
+    with pytest.raises(OrderDomainError, match="symbol is outside"):
+        execute_stateful_orders(
+            executor,
+            book,
+            state,
+            (),
+            start_index=0,
+            bars=1,
+            reconciliation_cancellations=((previous, updated),),
+        )
+    assert book.cash == 1000.0
+
+
+@pytest.mark.parametrize("cancel_index", [0, 1])
+def test_known_reconciliation_cancellation_preserves_event_time(cancel_index) -> None:
+    data = _market()
+    executor = _executor(data)
+    book = _zero_book(data)
+    previous = PendingOrder.from_intent(_intent(executor, 1.0))
+    updated = previous.cancel(processing_index=cancel_index, reason="superseded")
+    state = OrderBookState.empty().add(previous).replace(updated)
+    result = execute_stateful_orders(
+        executor,
+        book,
+        state,
+        (),
+        start_index=1,
+        bars=1,
+        reconciliation_cancellations=((previous, updated),),
+    )
+    assert result.next_index == 2
+    assert result.fill_count == 0
+    assert [(e.event_type, e.processing_index) for e in result.order_events] == [
+        ("cancelled", cancel_index)
+    ]
+    assert result.book.exact_quantities == (0,)
+
+
+@pytest.mark.parametrize("multipliers", [np.array([]), np.array([1.0, 1.0])])
+def test_admission_rejects_mismatched_multiplier_roster(multipliers) -> None:
+    view = SimpleNamespace(
+        quantities=np.array([0.0]),
+        contract_multipliers=multipliers,
+        portfolio_value=1000.0,
+        insolvent=False,
+    )
+    with pytest.raises(OrderAdmissionError, match="contract_multipliers"):
+        _evaluate(book=view)

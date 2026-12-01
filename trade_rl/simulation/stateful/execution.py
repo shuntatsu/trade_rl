@@ -308,16 +308,21 @@ def _execute_stateful_orders_impl(
             "retain_debt execution cannot restart from an already terminated book"
         )
 
-    # All supplied orders belong to the decision-time snapshot. Validate
-    # before submission events, market array indexing or accounting.
-    for intent in (*intents, *(order.intent for order in order_book.active_orders)):
+    # All supplied orders and explicit reconciliation transitions belong to
+    # the decision-time snapshot. Do not rescan the historical terminal archive.
+    reconciliation_cancellations = tuple(reconciliation_cancellations)
+    pending_at_entry = (
+        *order_book.active_orders,
+        *(order for transition in reconciliation_cancellations for order in transition),
+    )
+    for intent in (*intents, *(order.intent for order in pending_at_entry)):
         _require_order_symbol(intent.symbol_index, dataset.n_symbols)
         _validate_intent_clock(
             intent.submit_index, intent.eligible_index, intent.expiry_index
         )
         if intent.submit_index > start_index:
             raise OrderDomainError("order submission must be known at start_index")
-    for order in order_book.active_orders:
+    for order in pending_at_entry:
         for index in (order.last_processed_index, order.trigger_index):
             if index is not None and (
                 type(index) is not int

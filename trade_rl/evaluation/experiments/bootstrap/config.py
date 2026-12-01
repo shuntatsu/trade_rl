@@ -161,7 +161,7 @@ def _string_tuple(
 
 
 def _int_value(value: object, *, field: str, positive: bool = False) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         raise ValueError(f"{field} must be an integer")
     if positive and value <= 0:
         raise ValueError(f"{field} must be positive")

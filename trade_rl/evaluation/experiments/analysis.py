@@ -451,9 +451,16 @@ def compare_evidence_sets(
     bootstrap_seed: int,
     schema_version: str = _COMPARISON_SCHEMA,
 ) -> dict[str, object]:
-    """Compare baseline/candidate EvidenceSets with matched PPO seeds."""
+    """Compare baseline/candidate EvidenceSets with matched PPO seeds.
 
-    if schema_version not in _SUPPORTED_COMPARISON_SCHEMAS:
+    The schema tag must be a native str, not a subclass or a coercible value.
+    The default is the existing v2 comparison contract.
+    """
+
+    if (
+        type(schema_version) is not str
+        or schema_version not in _SUPPORTED_COMPARISON_SCHEMAS
+    ):
         raise ArtifactIntegrityError("unsupported factor-effect comparison schema")
 
     include_shared_cash_ppo = (

@@ -20,6 +20,7 @@ from tools.github_workflow_ref_guard import (
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _TASK_MARKER = "<!-- agent-coordination:"
 _MAX_TASK_ISSUE_COMMENTS = 1000
+_MAX_ALL_ISSUE_PAGES = 100
 
 
 def _mapping(value: Any, name: str) -> dict[str, Any]:
@@ -46,7 +47,9 @@ def _scalar_text(value: Any) -> TypeGuard[str]:
     )
 
 
-def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, int, str]:
+def _issue_identity(
+    value: Any, repository: str, *, include_closed_issues: bool = False
+) -> tuple[int, int, str, str, int, str]:
     """Fix Issue identity, current state and comment count for later readback."""
 
     issue = _mapping(value, "open Issue")
@@ -68,7 +71,7 @@ def _issue_identity(value: Any, repository: str) -> tuple[int, int, str, str, in
         not _scalar_text(node_id)
         or not node_id.strip()
         or type(state) is not str
-        or state != "open"
+        or state not in (("open", "closed") if include_closed_issues else ("open",))
     ):
         raise ValueError("open Issue identity or state is invalid")
     if type(count) is not int or count < 0 or count > _MAX_TASK_ISSUE_COMMENTS:
@@ -199,6 +202,32 @@ class GitHubWorkApi:
     def open_issues(self) -> list[Any]:
         return self._reader._list_pages("issues", state="open")
 
+    def all_issues(self) -> list[Any]:
+        """Bounded state=all listing (including PR rows), not a trusted Task roster."""
+        items: list[Any] = []
+        for page in range(1, _MAX_ALL_ISSUE_PAGES + 2):
+            response = self._reader._request_json(
+                "GET",
+                "issues",
+                query={
+                    "state": "all",
+                    "sort": "created",
+                    "direction": "asc",
+                    "per_page": "100",
+                    "page": str(page),
+                },
+            )
+            if type(response) is not list or len(response) > 100:
+                raise RuntimeError("all Issue page has invalid size or shape")
+            if page > _MAX_ALL_ISSUE_PAGES:
+                if response:
+                    raise RuntimeError("all Issue enumeration exceeds limit")
+                return items
+            items.extend(response)
+            if len(response) < 100:
+                return items
+        raise RuntimeError("all Issue enumeration is incomplete")
+
     def issue_comments(self, issue_number: int) -> list[Any]:
         _number(issue_number, "Issue number")
         items: list[Any] = []
@@ -261,8 +290,11 @@ def build_inventory(
     *,
     compare_prs: bool = False,
     include_workflow_refs: bool = False,
+    include_closed_issues: bool = False,
 ) -> dict[str, Any]:
     """Make a deterministic, non-authoritative snapshot. Never return delete eligibility."""
+    if type(include_closed_issues) is not bool:
+        raise ValueError("include_closed_issues must be a native boolean")
     repository = api.repository
     if not valid_repository_full_name(repository):
         raise ValueError(
@@ -323,16 +355,29 @@ def build_inventory(
     task_branches: set[str] = set()
     task_ids: set[str] = set()
     open_issues = 0
+    closed_issues = 0
+    task_projections: list[dict[str, Any]] = []
+
+    def issue_roster() -> list[Any]:
+        return _native_rows(
+            api.all_issues() if include_closed_issues else api.open_issues(),
+            "all visible Issue roster"
+            if include_closed_issues
+            else "open Issue roster",
+        )
+
     issue_identities: dict[int, tuple[int, int, str, str, int, str]] = {}
     issue_comments: dict[int, tuple[tuple[int, int, str, str], ...]] = {}
     seen_issue_ids: set[int] = set()
     seen_issue_node_ids: set[str] = set()
     seen_comment_ids: set[int] = set()
-    for item in _native_rows(api.open_issues(), "open Issue roster"):
+    for item in issue_roster():
         issue = _mapping(item, "open Issue")
         if "pull_request" in issue:
             continue
-        issue_identity = _issue_identity(issue, repository)
+        issue_identity = _issue_identity(
+            issue, repository, include_closed_issues=include_closed_issues
+        )
         issue_number = issue_identity[0]
         if issue_number in issue_identities:
             raise RuntimeError(f"duplicate open Issue number: {issue_number}")
@@ -344,14 +389,17 @@ def build_inventory(
         seen_issue_ids.add(issue_identity[1])
         seen_issue_node_ids.add(issue_identity[2])
         issue_identities[issue_number] = issue_identity
-        open_issues += 1
+        if issue_identity[3] == "open":
+            open_issues += 1
+        else:
+            closed_issues += 1
         comments = _comment_snapshot(api, issue_number, issue_identity[4])
         for comment_id, _author, _body, _timestamp in comments:
             if comment_id in seen_comment_ids:
                 raise RuntimeError("duplicate Issue comment ID across open Issues")
             seen_comment_ids.add(comment_id)
         issue_comments[issue_number] = comments
-        for _id, _publisher, body, _updated_at in comments:
+        for comment_id, publisher_id, body, _updated_at in comments:
             if _TASK_MARKER not in body:
                 continue
             try:
@@ -363,6 +411,17 @@ def build_inventory(
             if record.task_id in task_ids:
                 raise RuntimeError(f"duplicate Coordinator Task ID: {record.task_id}")
             task_ids.add(record.task_id)
+            if include_closed_issues:
+                task_projections.append(
+                    {
+                        "issue_number": issue_number,
+                        "issue_node_id": issue_identity[2],
+                        "issue_state": issue_identity[3],
+                        "comment_id": comment_id,
+                        "publisher_user_id": publisher_id,
+                        "status": record.canonical_payload(),
+                    }
+                )
             if record.lease_branch is not None:
                 task_branches.add(record.lease_branch)
 
@@ -383,11 +442,10 @@ def build_inventory(
 
     def reread_issue_identities() -> list[tuple[int, int, str, str, int, str]]:
         rows = [
-            _issue_identity(issue, repository)
-            for issue in (
-                _mapping(item, "open Issue")
-                for item in _native_rows(api.open_issues(), "open Issue roster")
+            _issue_identity(
+                issue, repository, include_closed_issues=include_closed_issues
             )
+            for issue in (_mapping(item, "Issue") for item in issue_roster())
             if "pull_request" not in issue
         ]
         if len(rows) != len(set(row[0] for row in rows)):
@@ -489,6 +547,19 @@ def build_inventory(
             "run attempts, jobs, artifacts, closed Task leases and authenticated "
             "registry completeness are still unverified."
         )
+    if include_closed_issues:
+        report["task_scope"] = "all_visible_issue_comments"
+        report["closed_issue_count"] = closed_issues
+        report["task_projections"] = sorted(
+            task_projections, key=lambda row: row["status"]["task_id"]
+        )
+        report["warning"] = (
+            "This is a read-only, non-authoritative projection of visible open "
+            "and closed Issue comments. Unregistered or inaccessible Tasks, "
+            "deleted comments, Coordinator ownership, complete run/attempt/job "
+            "and artifact history, and atomic freshness remain unverified. "
+            "Never use as reassignment, Issue close or deletion authority."
+        )
     return report
 
 
@@ -497,6 +568,7 @@ def main() -> int:
     parser.add_argument("--repository", default="shuntatsu/trade_rl")
     parser.add_argument("--compare-prs", action="store_true")
     parser.add_argument("--include-workflow-refs", action="store_true")
+    parser.add_argument("--include-closed-issues", action="store_true")
     args = parser.parse_args()
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if not token:
@@ -508,6 +580,7 @@ def main() -> int:
                 api,
                 compare_prs=args.compare_prs,
                 include_workflow_refs=args.include_workflow_refs,
+                include_closed_issues=args.include_closed_issues,
             ),
             indent=2,
             sort_keys=True,

@@ -97,6 +97,20 @@ def _normalize_intent_number(name: str, value: object) -> float:
     return normalized
 
 
+def _validate_intent_clock(
+    submit_index: int, eligible_index: int, expiry_index: int | None
+) -> None:
+    """Reject non-native clock operands before comparing order chronology."""
+    if type(submit_index) is not int or submit_index < 0:
+        raise OrderDomainError("submit_index must be a non-negative integer")
+    if type(eligible_index) is not int or eligible_index < submit_index:
+        raise OrderDomainError("eligible_index must not precede submit_index")
+    if expiry_index is not None and (
+        type(expiry_index) is not int or expiry_index < eligible_index
+    ):
+        raise OrderDomainError("expiry_index must not precede eligible_index")
+
+
 def _validate_digest(name: str, value: str) -> None:
     try:
         require_sha256(value, field=name)
@@ -180,35 +194,14 @@ class OrderIntent:
             limit_price = _normalize_intent_number("limit_price", limit_price)
         if stop_price is not None:
             stop_price = _normalize_intent_number("stop_price", stop_price)
-        if (
-            isinstance(symbol_index, bool)
-            or not isinstance(symbol_index, int)
-            or symbol_index < 0
-        ):
+        if type(symbol_index) is not int or symbol_index < 0:
             raise OrderDomainError("symbol_index must be a non-negative integer")
         if (
             not _is_finite(requested_quantity)
             or abs(requested_quantity) <= _QUANTITY_TOLERANCE
         ):
             raise OrderDomainError("requested_quantity must be finite and non-zero")
-        if (
-            isinstance(submit_index, bool)
-            or not isinstance(submit_index, int)
-            or submit_index < 0
-        ):
-            raise OrderDomainError("submit_index must be a non-negative integer")
-        if (
-            isinstance(eligible_index, bool)
-            or not isinstance(eligible_index, int)
-            or eligible_index < submit_index
-        ):
-            raise OrderDomainError("eligible_index must not precede submit_index")
-        if expiry_index is not None and (
-            isinstance(expiry_index, bool)
-            or not isinstance(expiry_index, int)
-            or expiry_index < eligible_index
-        ):
-            raise OrderDomainError("expiry_index must not precede eligible_index")
+        _validate_intent_clock(submit_index, eligible_index, expiry_index)
         if time_in_force is TimeInForce.DAY and expiry_index is None:
             raise OrderDomainError("day orders require an expiry_index")
         _validate_positive("submission_reference_price", submission_reference_price)
@@ -537,8 +530,18 @@ class PendingOrder:
             raise OrderDomainError("terminal order state cannot be mutated")
 
     def _validate_processing_index(self, processing_index: int) -> None:
-        if isinstance(processing_index, bool) or not isinstance(processing_index, int):
+        if type(processing_index) is not int:
             raise OrderDomainError("processing_index must be an integer")
+        _validate_intent_clock(
+            self.intent.submit_index,
+            self.intent.eligible_index,
+            self.intent.expiry_index,
+        )
+        if (
+            self.last_processed_index is not None
+            and type(self.last_processed_index) is not int
+        ):
+            raise OrderDomainError("last_processed_index must be an integer or null")
         if processing_index < self.intent.submit_index:
             raise OrderDomainError("processing_index precedes order submission")
         if (
@@ -582,6 +585,7 @@ class PendingOrder:
         )
 
     def mark_eligible(self, *, processing_index: int) -> PendingOrder:
+        self._validate_processing_index(processing_index)
         if processing_index < self.intent.eligible_index:
             raise OrderDomainError("order is not eligible at this processing_index")
         if self.status not in {

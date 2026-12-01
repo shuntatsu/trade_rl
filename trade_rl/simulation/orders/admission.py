@@ -11,7 +11,12 @@ from typing import Protocol
 import numpy as np
 
 from trade_rl.simulation.accounting import BookState
-from trade_rl.simulation.orders.model import OrderIntent, OrderType
+from trade_rl.simulation.orders.model import (
+    OrderDomainError,
+    OrderIntent,
+    OrderType,
+    _validate_intent_clock,
+)
 from trade_rl.simulation.quantities import (
     accepted_fill_quantity,
     exact_quantity,
@@ -222,11 +227,7 @@ class OrderAdmissionError(ValueError):
 
 
 def _require_order_symbol(symbol_index: int, n_symbols: int) -> None:
-    if (
-        isinstance(symbol_index, bool)
-        or not isinstance(symbol_index, int)
-        or not 0 <= symbol_index < n_symbols
-    ):
+    if type(symbol_index) is not int or not 0 <= symbol_index < n_symbols:
         raise OrderAdmissionError("order symbol is outside the book")
 
 
@@ -313,12 +314,14 @@ class OrderAdmissionPolicy:
                 "reference_prices must match book symbols and be finite"
             )
         _require_order_symbol(intent.symbol_index, quantities.size)
-        if (
-            isinstance(processing_index, bool)
-            or not isinstance(processing_index, int)
-            or processing_index < 0
-        ):
+        if type(processing_index) is not int or processing_index < 0:
             raise OrderAdmissionError("processing_index must be a non-negative integer")
+        try:
+            _validate_intent_clock(
+                intent.submit_index, intent.eligible_index, intent.expiry_index
+            )
+        except OrderDomainError as error:
+            raise OrderAdmissionError(str(error)) from error
         if intent.dataset_id != self.expected_dataset_id or (
             intent.execution_policy_digest != self.expected_execution_policy_digest
         ):

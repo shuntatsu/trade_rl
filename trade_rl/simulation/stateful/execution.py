@@ -26,6 +26,7 @@ from trade_rl.simulation.orders.model import (
     PendingOrder,
     TerminalOrderArchive,
     TimeInForce,
+    _validate_intent_clock,
 )
 from trade_rl.simulation.stateful.bar_lifecycle import StatefulBarLifecycle
 from trade_rl.simulation.stateful.order_transitions import (
@@ -291,8 +292,10 @@ def _execute_stateful_orders_impl(
     reconciliation_cancellations: Sequence[tuple[PendingOrder, PendingOrder]] = (),
 ) -> StatefulExecutionResult:
     dataset = executor.dataset
-    if bars <= 0:
+    if type(bars) is not int or bars <= 0:
         raise ValueError("bars must be positive")
+    if type(start_index) is not int:
+        raise ValueError("start_index must be an integer")
     if start_index < 0 or start_index + bars >= dataset.n_bars:
         raise ValueError("execution interval is outside the dataset")
     _require_market_book_contract(
@@ -309,17 +312,15 @@ def _execute_stateful_orders_impl(
     # before submission events, market array indexing or accounting.
     for intent in (*intents, *(order.intent for order in order_book.active_orders)):
         _require_order_symbol(intent.symbol_index, dataset.n_symbols)
-        if (
-            isinstance(intent.submit_index, bool)
-            or not isinstance(intent.submit_index, int)
-            or not 0 <= intent.submit_index <= start_index
-        ):
+        _validate_intent_clock(
+            intent.submit_index, intent.eligible_index, intent.expiry_index
+        )
+        if intent.submit_index > start_index:
             raise OrderDomainError("order submission must be known at start_index")
     for order in order_book.active_orders:
         for index in (order.last_processed_index, order.trigger_index):
             if index is not None and (
-                isinstance(index, bool)
-                or not isinstance(index, int)
+                type(index) is not int
                 or not order.intent.submit_index <= index <= start_index
             ):
                 raise OrderDomainError(

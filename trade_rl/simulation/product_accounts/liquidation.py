@@ -4,8 +4,8 @@ One caller-observed mark and one contract per event. The caller supplies an
 adverse executable price and capacity; this module does not discover fills,
 choose a venue liquidation priority or reconstruct an intrabar event path.
 All wallet changes go through FuturesAccount.fill and maintenance uses the
-existing product-margin owner. The current contract has uniform rates; tier
-schedule integration must re-establish the minimum-lot selection proof.
+existing product-margin owner. Uniform or progressive nondecreasing rates
+make the maintenance surplus concave in the count of closed lots.
 """
 
 from __future__ import annotations
@@ -133,9 +133,13 @@ class LiquidationResult:
         return content_digest(self.payload())
 
 
-def _healthy(state: FuturesMarginAccount) -> bool:
+def _surplus(state: FuturesMarginAccount) -> Fraction:
     margin = state.margin
-    return margin.equity_quote > margin.maintenance_quote
+    return margin.equity_quote - margin.maintenance_quote
+
+
+def _healthy(state: FuturesMarginAccount) -> bool:
+    return _surplus(state) > 0
 
 
 def liquidate_futures(
@@ -155,6 +159,10 @@ def liquidate_futures(
     """
     if type(state) is not FuturesMarginAccount or type(rule) is not LiquidationRule:
         raise ValueError("liquidation requires native account and rule")
+    if state.hyperliquid_rules is not None:
+        raise ValueError(
+            "Hyperliquid requires its venue-specific liquidation target, not generic minimum-lot liquidation"
+        )
     if revision(processing_index) != state.mark_index:
         raise ValueError("liquidation must use current observed mark index")
     if (
@@ -227,13 +235,26 @@ def liquidate_futures(
 
     maximum = candidate(lots)
     chosen = maximum
-    if lots and _healthy(maximum[0]):
-        # With a fixed uniform maintenance rate and constant execution price
-        # and fees, surplus is affine in the number of closed lots. Starting
-        # from a breach, a healthy endpoint proves a positive slope. Binary
-        # search the first strictly positive surplus using the actual account
-        # transition, not a separate rounded P&L formula.
+    upper = lots
+    if lots and state.margin_schedule is not None and not _healthy(maximum[0]):
+        # Progressive nondecreasing marginal maintenance slopes make the
+        # remaining-notional requirement convex in the closed lot count.
+        # Equity at the fixed execution price and fee rate is affine, so
+        # surplus is concave. The positive region can be interior even
+        # when full liquidation would leave debt. Find the first maximum
+        # by the sign of the exact discrete slope; at most logarithmic work.
         low, high = 0, lots
+        while low < high:
+            middle = (low + high) // 2
+            if _surplus(candidate(middle)[0]) < _surplus(candidate(middle + 1)[0]):
+                low = middle + 1
+            else:
+                high = middle
+        upper = low
+    if upper and _healthy(candidate(upper)[0]):
+        # Concavity guarantees one contiguous positive region. From the
+        # breached start to this positive endpoint find its first lot.
+        low, high = 0, upper
         while low + 1 < high:
             middle = (low + high) // 2
             if _healthy(candidate(middle)[0]):
@@ -327,4 +348,200 @@ def verify_liquidation_receipt(
         require_payload(result.payload(), payload, expected_digest)
     except ValueError as error:
         raise ValueError("liquidation receipt verification failed") from error
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class HyperliquidBookLiquidationResult:
+    """One local book-capacity model receipt; never a real order or vault transfer."""
+
+    before_digest: str
+    symbol: str
+    execution_price: Fraction
+    max_executable_quantity: Fraction
+    taker_fee_rate: Fraction
+    requested_quantity: Fraction
+    filled_quantity: Fraction
+    ordinary_fee_quote: Fraction
+    cancelled_order_ids: tuple[str, ...]
+    after: FuturesMarginAccount
+    status: LiquidationStatus
+    residual_debt_quote: Fraction
+    backstop_threshold_crossed: bool
+    clearance_fee_quote: Fraction = ZERO
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "hyperliquid_local_book_liquidation_v1",
+            "before_digest": self.before_digest,
+            "after_digest": self.after.digest,
+            "policy_digest": self.after.policy_digest,
+            "symbol": self.symbol,
+            "execution_price": str(self.execution_price),
+            "max_executable_quantity": str(self.max_executable_quantity),
+            "taker_fee_rate": str(self.taker_fee_rate),
+            "requested_quantity": str(self.requested_quantity),
+            "filled_quantity": str(self.filled_quantity),
+            "ordinary_fee_quote": str(self.ordinary_fee_quote),
+            "clearance_fee_quote": str(self.clearance_fee_quote),
+            "cancelled_order_ids": list(self.cancelled_order_ids),
+            "status": self.status,
+            "residual_debt_quote": str(self.residual_debt_quote),
+            "backstop_threshold_crossed": self.backstop_threshold_crossed,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
+def simulate_hyperliquid_book_liquidation(
+    state: FuturesMarginAccount,
+    name: str,
+    *,
+    execution_price: Fraction,
+    max_executable_quantity: Fraction,
+    taker_fee_rate: Fraction,
+) -> HyperliquidBookLiquidationResult:
+    """Apply one conservative local capacity model at the observed event.
+
+    Caller supplies causal simulated price, executable capacity and normal
+    fee rate; no order-book or venue fill is inferred. Cancel all pending
+    orders, round capacity down to lots, and record one attempt even if no
+    fill occurs. Only an actual reduction leaving inventory starts cooldown.
+    Vault transfer and exact venue multi-symbol/block ordering are excluded.
+    """
+    if type(state) is not FuturesMarginAccount or state.hyperliquid_rules is None:
+        raise ValueError("local book liquidation requires Hyperliquid rules")
+    amount(execution_price, "local liquidation execution price", positive=True)
+    amount(max_executable_quantity, "local liquidation capacity", nonnegative=True)
+    amount(taker_fee_rate, "local liquidation ordinary fee rate", nonnegative=True)
+    if taker_fee_rate > 1:
+        raise ValueError("local liquidation ordinary fee rate exceeds one")
+    target = state.hyperliquid_liquidation_target(name)
+    if not target.requested_quantity:
+        raise ValueError("local liquidation requires a maintenance breach")
+    position = state.account.positions[state.account._index(name)]
+    lot = state.hyperliquid_rules.asset(name).lot_size
+    units = min(abs(target.requested_quantity), max_executable_quantity) // lot
+    if units > _MAX_LOTS:
+        raise ValueError("local liquidation lot count exceeds bound")
+    quantity = amount(
+        (-1 if position.quantity > 0 else 1) * units * lot, "local liquidation fill"
+    )
+    fee = amount(
+        abs(quantity) * execution_price * taker_fee_rate,
+        "local liquidation ordinary fee",
+        nonnegative=True,
+    )
+    book = state.order_book
+    cancelled = tuple(order.order_id for order in book.active_orders)
+    for order in book.active_orders:
+        book = book.replace(
+            order.cancel(
+                processing_index=state.mark_index, reason="liquidation_cancelled"
+            )
+        )
+    account = state.account
+    if quantity:
+        account = account.fill(name, quantity, execution_price, fee)
+    assert state.mark_time_ns is not None
+    block_ms = state.mark_time_ns // 1_000_000
+    partial_ms = state.hyperliquid_last_partial_ms
+    if quantity and position.quantity + quantity:
+        partial_ms = block_ms
+    after = replace(
+        state,
+        account=account,
+        order_book=book,
+        reservations=(),
+        hyperliquid_last_attempt_ms=block_ms,
+        hyperliquid_last_partial_ms=partial_ms,
+    )
+    margin = after.margin
+    flat = not margin.gross_notional_quote
+    debt = max(-account.wallet_quote, ZERO) if flat else ZERO
+    status: LiquidationStatus
+    if flat:
+        status = "default" if debt else "flat"
+    else:
+        status = "still_breached" if margin.maintenance_breached else "restored"
+    return HyperliquidBookLiquidationResult(
+        before_digest=state.digest,
+        symbol=name,
+        execution_price=execution_price,
+        max_executable_quantity=max_executable_quantity,
+        taker_fee_rate=taker_fee_rate,
+        requested_quantity=target.requested_quantity,
+        filled_quantity=quantity,
+        ordinary_fee_quote=fee,
+        cancelled_order_ids=cancelled,
+        after=after,
+        status=status,
+        residual_debt_quote=debt,
+        backstop_threshold_crossed=not flat
+        and 3 * margin.equity_quote < 2 * margin.maintenance_quote,
+    )
+
+
+def verify_hyperliquid_book_liquidation_receipt(
+    before: FuturesMarginAccount, payload: object, *, expected_digest: str
+) -> HyperliquidBookLiquidationResult:
+    """Recompute the local capacity-model event from its pinned prior snapshot."""
+    p = record(
+        payload,
+        {
+            "schema",
+            "before_digest",
+            "after_digest",
+            "policy_digest",
+            "symbol",
+            "execution_price",
+            "max_executable_quantity",
+            "taker_fee_rate",
+            "requested_quantity",
+            "filled_quantity",
+            "ordinary_fee_quote",
+            "clearance_fee_quote",
+            "cancelled_order_ids",
+            "status",
+            "residual_debt_quote",
+            "backstop_threshold_crossed",
+        },
+        field="Hyperliquid liquidation receipt",
+    )
+    text_fields = set(p) - {"cancelled_order_ids", "backstop_threshold_crossed"}
+    if (
+        any(type(p[name]) is not str for name in text_fields)
+        or type(p["backstop_threshold_crossed"]) is not bool
+        or type(p["cancelled_order_ids"]) is not list
+        or any(type(v) is not str for v in p["cancelled_order_ids"])
+        or type(expected_digest) is not str
+        or p["schema"] != "hyperliquid_local_book_liquidation_v1"
+        or type(before) is not FuturesMarginAccount
+        or p["before_digest"] != before.digest
+        or p["policy_digest"] != before.policy_digest
+    ):
+        raise ValueError(
+            "Hyperliquid liquidation receipt identity or native fields differ"
+        )
+    try:
+        result = simulate_hyperliquid_book_liquidation(
+            before,
+            p["symbol"],
+            execution_price=fraction(
+                p["execution_price"], "liquidation execution price"
+            ),
+            max_executable_quantity=fraction(
+                p["max_executable_quantity"], "liquidation capacity"
+            ),
+            taker_fee_rate=fraction(
+                p["taker_fee_rate"], "liquidation ordinary fee rate"
+            ),
+        )
+        require_payload(result.payload(), payload, expected_digest)
+    except ValueError as error:
+        raise ValueError(
+            "Hyperliquid liquidation receipt verification failed"
+        ) from error
     return result

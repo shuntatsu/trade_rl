@@ -150,6 +150,7 @@ class PortfolioPolicySampleJournal:
         transform_digest: str,
         policy_version: str,
         policy_version_semantics: str,
+        expected_action_counts: tuple[int, ...] | None = None,
     ) -> None:
         import gymnasium as gym
         import numpy as np
@@ -197,8 +198,22 @@ class PortfolioPolicySampleJournal:
         start = np.asarray(action_space.start)
         if nvec.ndim != 1 or nvec.shape != (len(symbols),):
             raise ValueError("MultiDiscrete action dimensions must match symbols")
-        if not np.array_equal(nvec, np.full(len(symbols), 4, dtype=nvec.dtype)):
-            raise ValueError("each symbol must have exactly four action codes")
+        counts = (
+            (4,) * len(symbols)
+            if expected_action_counts is None
+            else expected_action_counts
+        )
+        if (
+            type(counts) is not tuple
+            or len(counts) != len(symbols)
+            or any(type(n) is not int or not 4 <= n <= 66 for n in counts)
+        ):
+            raise ValueError("invalid declared action counts")
+        if not np.array_equal(nvec, np.asarray(counts, dtype=nvec.dtype)):
+            if expected_action_counts is None:
+                raise ValueError("each symbol must have exactly four action codes")
+            raise ValueError("policy action space differs from declared action counts")
+        self._action_counts = counts
         if not np.array_equal(start, np.zeros(len(symbols), dtype=start.dtype)):
             raise ValueError("MultiDiscrete action codes must start at zero")
 
@@ -490,9 +505,11 @@ class PortfolioPolicySampleJournal:
             ):
                 raise ValueError("each sampled action row must match the symbol roster")
             action_codes: list[int] = []
-            for code in row_actions:
-                if type(code) is not int or not 0 <= code < 4:
-                    raise ValueError("sampled action codes must be integers in [0, 4)")
+            for code, count in zip(row_actions, self._action_counts, strict=True):
+                if type(code) is not int or not 0 <= code < count:
+                    raise ValueError(
+                        "sampled action code is outside its declared symbol range"
+                    )
                 action_codes.append(code)
             row_value = value_values[batch_index]
             if not isinstance(row_value, list) or len(row_value) != 1:

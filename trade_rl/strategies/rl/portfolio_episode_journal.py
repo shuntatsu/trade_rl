@@ -106,7 +106,7 @@ def _strict_finite(value: object, *, field: str) -> float:
 
 def _environment_context(env: SharedPortfolioGymEnv) -> dict[str, object]:
     profile = env.market_order_profile
-    return {
+    payload: dict[str, object] = {
         "observation_schema": env.observation_schema,
         "dataset_id": env.dataset.dataset_id,
         "symbols": list(env.dataset.symbols),
@@ -119,6 +119,12 @@ def _environment_context(env: SharedPortfolioGymEnv) -> dict[str, object]:
         "risk_config": to_json_value(env.risk_config),
         "market_order_profile_digest": None if profile is None else profile.digest,
     }
+    if env.exposure_action_grid is not None:
+        payload["exposure_action_grid"] = env.exposure_action_grid.payload()
+    if env.margin_schedule is not None:
+        payload["margin_schedule"] = env.margin_schedule.payload()
+        payload["margin_schedule_digest"] = env.margin_schedule.digest
+    return payload
 
 
 class PortfolioEpisodeJournalWrapper(

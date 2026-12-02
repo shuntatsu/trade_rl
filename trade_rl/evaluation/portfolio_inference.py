@@ -22,10 +22,12 @@ from trade_rl.evaluation.replay import (
 from trade_rl.evaluation.session_returns import run_session_elapsed_portfolio_replay
 from trade_rl.risk.pretrade import PreTradeRisk, PreTradeRiskConfig
 from trade_rl.simulation.execution import ExecutionCostConfig
+from trade_rl.simulation.margin import FixedMarginSchedule
 from trade_rl.simulation.objectives.binding import BoundObjectiveClock
 from trade_rl.simulation.objectives.clock import SessionFinancialClockContract
 
 if TYPE_CHECKING:
+    from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
     from trade_rl.strategies.rl.portfolio_env import SharedPortfolioGymEnv
 
 
@@ -51,6 +53,8 @@ def run_published_portfolio_inference_replay(
     native_fixed_linear_carry: bool = False,
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
+    exposure_action_grid: ExposureActionGrid | None = None,
+    margin_schedule: FixedMarginSchedule | None = None,
 ) -> tuple[PublishedDatasetArtifact, SharedCashPortfolioReplayResult]:
     """Load one verified Dataset, validate one policy shell, and replay once.
 
@@ -112,6 +116,8 @@ def run_published_portfolio_inference_replay(
         stop_index=stop_index,
         bound=bound,
         target_abs_weights=target_abs_weights,
+        exposure_action_grid=exposure_action_grid,
+        margin_schedule=margin_schedule,
         execution_cost=execution_cost,
         risk_config=risk_config,
         market_order_profile=market_order_profile,
@@ -140,6 +146,7 @@ def run_published_portfolio_inference_replay(
             initial_capital=resolved_capital,
             execution_cost=execution_cost,
             risk=PreTradeRisk(risk_config),
+            margin_schedule=margin_schedule,
             native_session_linear_carry=native_session_linear_carry,
         )
         return artifact, (
@@ -155,6 +162,7 @@ def run_published_portfolio_inference_replay(
         initial_capital=resolved_capital,
         execution_cost=execution_cost,
         risk=PreTradeRisk(risk_config),
+        margin_schedule=margin_schedule,
         market_order_profile=market_order_profile,
         settle_terminal_position=True,
         capture_ledger_evidence=capture_ledger_evidence,

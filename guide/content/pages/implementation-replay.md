@@ -148,6 +148,9 @@ target_weight
 
 ## 同時portfolio policyのopt-in経路
 
+明示的な `ExposureActionGrid` を `SharedPortfolioGymEnv` に渡すと、PPOは銘柄ごとに異なる符号付き目標建玉比率を選べます。例えば `(-1.0, -0.5, 0.0, 0.5, 1.5)` に対し、code 0は数量維持、code 1〜5は順番に指定した目標です。取引所のレバレッジ設定を変更する操作ではなく、現在資産に対する目標エクスポージャーです。hard riskと実約定の証拠金制約は従来どおり最終判断を行います。学習・sample journal・bundle読込みで同じ候補値をversion付き契約へ固定し、同じ行動数でも値が異なるモデルを拒否します。既存4行動と観測schemaは維持します。 `margin_schedule=FixedMarginSchedule(...)` を併用すれば、銘柄・方向・建玉段階別の証拠金表を学習から凍結モデルの再読込み・実リプレイまで固定できます。証拠金表の全内容とdigest、有効期間、Dataset identity、目的の通貨を検証します。観測変換のexecution contextにもdigestを含めるため、同じ行動空間でも異なる証拠金表のモデルを混用できません。新しい商品別先物ウォレット・信用負債へのGym接続とscenario-v2対応は未完了です。
+
+
 Task18の人工native経路は、凍結した単純リターン予測・費用・実snapshotを照合して各独立口座の数値targetを作ります。明示的な72区間の終端予約（latency+1以上）を指定し、risk適用後の全重みが現在と完全一致する場合の数量HOLDと債務保持をopt-inにできます。既存の既定値は変更しません。完了は全6,599 native区間、厳密flat、未約定なし、および台帳・実費用・Funding・判断の照合を要求します。保存済みの人工完了armは外部pinから読み直し、再実行せず同じsource oracleで確認できます。停止後に別runでpending armを実行する場合は、先行handoff digestを保存し、RUNNINGからartifact再検証後にのみCOMPLETEDへ進めます。共通replayの任意通知は実native advanceの観測を診断処理前に返します。後継runは初回・64区間ごと・最終・非正equity時に保存し、例外時は最新実観測をFAILEDへ、初回観測前のみunknownにします。強制停止は最後の保存地点だけを証明します。完成receiptの照合時には途中観測のequity/drawdownが同じindexのledgerと一致することも確認します。複数回の再回復では、全祖先handoffとlineage v2を外部pinで検証し、各世代の完成済みarmを累積してから次のpendingを決めます。別世代のreceiptを現在のrunへ書き換えません。Task18のscalar allocatorはexact Fractionの傾き閾値で旧endpointの最適解と同値規則を維持し、独立oracleは元の候補比較を残します。全48-armの人工検証では単一親が明示batchを登録し、最大4 workerが重複しないarmを実native実行・保存・読み戻しします。48-armの市場実行や認可を示すものではありません。
 
 `run_shared_portfolio_replay`はsimulation-ownedな

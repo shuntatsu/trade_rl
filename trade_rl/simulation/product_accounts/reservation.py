@@ -10,12 +10,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import cast
+from typing import Literal, cast
 
 from trade_rl._validation import require_sha256
 from trade_rl.artifacts.canonical import to_json_value
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.simulation.margin import _position_margin_requirements
+from trade_rl.simulation.margin import (
+    FixedMarginSchedule,
+    _position_margin_requirements,
+)
 from trade_rl.simulation.orders.model import (
     OrderBookState,
     OrderIntent,
@@ -35,6 +38,12 @@ from trade_rl.simulation.product_accounts._values import (
     rows,
 )
 from trade_rl.simulation.product_accounts.futures import FuturesAccount, FuturesPosition
+from trade_rl.simulation.product_accounts.hyperliquid import (
+    HOUR_NS,
+    HyperliquidFundingEvent,
+    HyperliquidLiquidationTarget,
+    HyperliquidRules,
+)
 from trade_rl.simulation.quantities import (
     accepted_fill_quantity,
     exact_quantity,
@@ -42,7 +51,22 @@ from trade_rl.simulation.quantities import (
 )
 
 _SCHEMA = "linear_futures_margin_account_v1"
+_TIERED_SCHEMA = "linear_futures_margin_account_tiered_v1"
+_HYPERLIQUID_SCHEMA = "hyperliquid_local_margin_account_v1"
 _MAX_HISTORY = 100_000
+
+
+AdmissionCode = Literal[
+    "maintenance", "tier_leverage", "reservation_ceiling", "initial_margin", "hard_risk"
+]
+
+
+class FuturesAdmissionError(ValueError):
+    """Economic refusal, distinct from malformed input or broken invariants."""
+
+    def __init__(self, code: AdmissionCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +115,11 @@ class FuturesMarginSnapshot:
     maintenance_quote: Fraction
     reserved_initial_quote: Fraction
     reserved_fee_quote: Fraction
+    strict_below_maintenance: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.strict_below_maintenance) is not bool:
+            raise ValueError("maintenance boundary flag must be boolean")
         amount(self.equity_quote, "margin equity")
         for name in (
             "gross_notional_quote",
@@ -135,9 +162,10 @@ class FuturesMarginSnapshot:
 
     @property
     def maintenance_breached(self) -> bool:
-        return (
-            self.gross_notional_quote > 0
-            and self.equity_quote <= self.maintenance_quote
+        return self.gross_notional_quote > 0 and (
+            self.equity_quote < self.maintenance_quote
+            if self.strict_below_maintenance
+            else self.equity_quote <= self.maintenance_quote
         )
 
     @property
@@ -179,6 +207,12 @@ class FuturesMarginAccount:
     order_book: OrderBookState
     reservations: tuple[MarginReservation, ...]
     funded_symbols: tuple[str, ...] = ()
+    margin_schedule: FixedMarginSchedule | None = None
+    mark_time_ns: int | None = None
+    hyperliquid_rules: HyperliquidRules | None = None
+    funding_event_digests: tuple[str, ...] = ()
+    hyperliquid_last_attempt_ms: int | None = None
+    hyperliquid_last_partial_ms: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -190,6 +224,7 @@ class FuturesMarginAccount:
             raise ValueError("dataset ID must be native")
         require_sha256(self.dataset_id, field="dataset ID")
         revision(self.mark_index)
+        self._require_schedule()
         if (
             type(self.funded_symbols) is not tuple
             or any(type(name) is not str for name in self.funded_symbols)
@@ -198,6 +233,7 @@ class FuturesMarginAccount:
             <= {p.contract.symbol for p in self.account.positions}
         ):
             raise ValueError("invalid funding event roster")
+        self._require_hyperliquid()
         roster(self.reservations, MarginReservation, field="reservations", empty=True)
         active = self.order_book.active_orders
         if (
@@ -282,23 +318,232 @@ class FuturesMarginAccount:
                 raise ValueError("reservation ceiling below submission reference")
         _ = self.margin
 
+    def _require_schedule(self) -> None:
+        schedule = self.margin_schedule
+        if schedule is None:
+            if self.mark_time_ns is not None and self.hyperliquid_rules is None:
+                raise ValueError("legacy product margin has no schedule timestamp")
+            return
+        if self.hyperliquid_rules is not None:
+            raise ValueError(
+                "generic and Hyperliquid margin rules are mutually exclusive"
+            )
+        if type(schedule) is not FixedMarginSchedule:
+            raise ValueError("product margin requires a native fixed schedule")
+        stamp = self.mark_time_ns
+        if type(stamp) is not int or not -(2**63) < stamp < 2**63:
+            raise ValueError("product margin schedule requires exact UTC nanoseconds")
+        schedule.require_dataset(
+            dataset_id=self.dataset_id,
+            symbols=tuple(p.contract.symbol for p in self.account.positions),
+            first_ns=stamp,
+            last_ns=stamp,
+        )
+        if schedule.quote_currency != self.account.quote_currency:
+            raise ValueError(
+                "product margin schedule quote currency differs from account"
+            )
+        for p, row in zip(self.account.positions, schedule.symbols, strict=True):
+            c = p.contract
+            for brackets, leverage in (
+                (row.long, c.long_leverage),
+                (row.short, c.short_leverage),
+            ):
+                if len(brackets) > 1024:
+                    raise ValueError(
+                        "product margin bracket roster exceeds persisted bound"
+                    )
+                for bracket in brackets:
+                    if Fraction.from_float(bracket.initial_margin_rate) * leverage < 1:
+                        raise ValueError(
+                            "product margin schedule exceeds contract leverage"
+                        )
+                    if (
+                        Fraction.from_float(bracket.maintenance_margin_rate)
+                        < c.maintenance_rate
+                    ):
+                        raise ValueError(
+                            "product margin schedule below contract maintenance floor"
+                        )
+
+    def _require_hyperliquid(self) -> None:
+        rules = self.hyperliquid_rules
+        if type(self.funding_event_digests) is not tuple:
+            raise ValueError("funding event digests must be a native tuple")
+        if rules is None:
+            if (
+                self.funding_event_digests
+                or self.hyperliquid_last_attempt_ms is not None
+                or self.hyperliquid_last_partial_ms is not None
+            ):
+                raise ValueError("Hyperliquid event receipts require Hyperliquid rules")
+            return
+        if type(rules) is not HyperliquidRules:
+            raise ValueError("Hyperliquid rules must be native")
+        stamp = self.mark_time_ns
+        if type(stamp) is not int:
+            raise ValueError("Hyperliquid mark timestamp must be native UTC ns")
+        rules._require_time(stamp)
+        attempt = self.hyperliquid_last_attempt_ms
+        partial = self.hyperliquid_last_partial_ms
+        if attempt is not None:
+            revision(attempt)
+            if (
+                attempt * 1_000_000 > stamp
+                or attempt * 1_000_000 < rules.observed_at_ns
+            ):
+                raise ValueError(
+                    "Hyperliquid liquidation attempt outside observed state time"
+                )
+        if partial is not None:
+            revision(partial)
+            if (
+                attempt is None
+                or partial > attempt
+                or partial * 1_000_000 < rules.observed_at_ns
+            ):
+                raise ValueError(
+                    "Hyperliquid partial liquidation history is inconsistent"
+                )
+        if self.account.quote_currency != "USDC":
+            raise ValueError("Hyperliquid local account requires USDC")
+        names = tuple(p.contract.symbol for p in self.account.positions)
+        if names != tuple(asset.name for asset in rules.assets):
+            raise ValueError("Hyperliquid account and rule rosters differ")
+        for p, asset in zip(self.account.positions, rules.assets, strict=True):
+            c = p.contract
+            if (
+                c.multiplier != 1
+                or c.long_leverage != c.short_leverage
+                or c.long_leverage.denominator != 1
+                or not 1 <= c.long_leverage <= asset.tiers[0].max_leverage
+                or c.maintenance_rate != Fraction(1, 2 * asset.tiers[0].max_leverage)
+            ):
+                raise ValueError(
+                    "Hyperliquid contract multiplier, selected leverage or base maintenance differs from rules"
+                )
+            if (p.quantity / asset.lot_size).denominator != 1:
+                raise ValueError("Hyperliquid position must be lot aligned")
+        if self.funded_symbols or self.funding_event_digests:
+            for digest in self.funding_event_digests:
+                if type(digest) is not str or digest == "0" * 64:
+                    raise ValueError("invalid hourly funding receipt digest")
+                require_sha256(digest, field="hourly funding receipt")
+            if (
+                stamp % HOUR_NS
+                or self.funded_symbols != names
+                or len(self.funding_event_digests) != len(names)
+                or len(set(self.funding_event_digests)) != len(names)
+            ):
+                raise ValueError(
+                    "Hyperliquid funding requires a complete hourly receipt roster"
+                )
+
+    def _require_hyperliquid_opening(
+        self, index: int, delta: Fraction, price: Fraction
+    ) -> None:
+        rules = self.hyperliquid_rules
+        if rules is None:
+            return
+        p = self.account.positions[index]
+        if _is_reduction(p.quantity, delta):
+            return
+        assert self.mark_time_ns is not None
+        projected = (p.quantity + delta) * max(p.mark_price, price)
+        snapshot = rules.margin(
+            p.contract.symbol,
+            signed_notional=projected,
+            selected_leverage=int(p.contract.long_leverage),
+            at_ns=self.mark_time_ns,
+        )
+        if not snapshot.leverage_permitted:
+            raise FuturesAdmissionError(
+                "tier_leverage",
+                "Hyperliquid tier leverage cap refuses exposure increase",
+            )
+
     @classmethod
     def open(
-        cls, account: FuturesAccount, *, dataset_id: str, mark_index: int = 0
+        cls,
+        account: FuturesAccount,
+        *,
+        dataset_id: str,
+        mark_index: int = 0,
+        margin_schedule: FixedMarginSchedule | None = None,
+        mark_time_ns: int | None = None,
+        hyperliquid_rules: HyperliquidRules | None = None,
     ) -> FuturesMarginAccount:
-        return cls(account, dataset_id, mark_index, OrderBookState.empty(), ())
+        return cls(
+            account,
+            dataset_id,
+            mark_index,
+            OrderBookState.empty(),
+            (),
+            margin_schedule=margin_schedule,
+            mark_time_ns=mark_time_ns,
+            hyperliquid_rules=hyperliquid_rules,
+        )
 
     @property
     def policy_digest(self) -> str:
-        return content_digest(
-            {
-                "schema": "linear_futures_reservation_policy_v1",
-                "quote_currency": self.account.quote_currency,
-                "contracts": [p.contract.payload() for p in self.account.positions],
-                "order_semantics": "one_market_order_per_symbol_exact_remaining",
-                "reservation_semantics": "full_opening_notional_plus_fee_no_unfilled_close_credit",
-                "fill_mark_semantics": "current_explicit_mark_and_actual_price",
-            }
+        payload: dict[str, object] = {
+            "schema": "linear_futures_reservation_policy_v1",
+            "quote_currency": self.account.quote_currency,
+            "contracts": [p.contract.payload() for p in self.account.positions],
+            "order_semantics": "one_market_order_per_symbol_exact_remaining",
+            "reservation_semantics": "full_opening_notional_plus_fee_no_unfilled_close_credit",
+            "fill_mark_semantics": "current_explicit_mark_and_actual_price",
+        }
+        if self.hyperliquid_rules is not None:
+            return content_digest(
+                {
+                    "schema": "hyperliquid_local_reservation_policy_v1",
+                    "base_policy_digest": content_digest(payload),
+                    "hyperliquid_rules_digest": self.hyperliquid_rules.digest,
+                    "clock": "mark_prior_order_fills_hourly_funding_then_decision",
+                    "margin": "selected_leverage_initial_strict_below_maintenance",
+                    "liquidation": "one_local_book_attempt_per_mark_cancel_all_round_down_capacity_ordinary_fee",
+                }
+            )
+        if self.margin_schedule is not None:
+            payload.update(
+                schema="linear_futures_reservation_policy_tiered_v1",
+                margin_schedule_digest=self.margin_schedule.digest,
+                reservation_semantics="progressive_marginal_opening_notional_plus_fee_no_unfilled_close_credit",
+                fill_mark_semantics="current_explicit_mark_time_and_actual_price",
+            )
+        return content_digest(payload)
+
+    def _position_requirements(
+        self, index: int, signed_notional: Fraction
+    ) -> tuple[Fraction, Fraction]:
+        if self.hyperliquid_rules is not None:
+            assert self.mark_time_ns is not None
+            p = self.account.positions[index]
+            snapshot = self.hyperliquid_rules.margin(
+                p.contract.symbol,
+                signed_notional=signed_notional,
+                selected_leverage=int(p.contract.long_leverage),
+                at_ns=self.mark_time_ns,
+            )
+            return snapshot.initial_usdc, snapshot.maintenance_usdc
+        if self.margin_schedule is None:
+            return _requirements(self.account.positions[index], signed_notional)
+        return self.margin_schedule._position_requirements(index, signed_notional)
+
+    def _reserved_requirement(
+        self, index: int, signed_notional: Fraction, effective_price: Fraction
+    ) -> Fraction:
+        p = self.account.positions[index]
+        if self.margin_schedule is None or p.quantity * signed_notional <= 0:
+            return self._position_requirements(index, signed_notional)[0]
+        # Use the same marginal schedule above the same-side held inventory,
+        # valued at the reservation ceiling. A fresh first-band calculation
+        # would underreserve an add-on to an already higher-tier position.
+        base = p.quantity * p.contract.multiplier * effective_price
+        return (
+            self._position_requirements(index, base + signed_notional)[0]
+            - self._position_requirements(index, base)[0]
         )
 
     def _validate_intent(self, intent: OrderIntent) -> None:
@@ -316,6 +561,10 @@ class FuturesMarginAccount:
             or intent.order_type is not OrderType.MARKET
         ):
             raise ValueError("unsupported futures order or symbol")
+        if self.hyperliquid_rules is not None:
+            lot = self.hyperliquid_rules.assets[intent.symbol_index].lot_size
+            if (exact_quantity(intent.requested_quantity) / lot).denominator != 1:
+                raise ValueError("Hyperliquid order quantity must be lot aligned")
         if intent.time_in_force not in (TimeInForce.GTC, TimeInForce.IOC):
             raise ValueError("futures reservations support GTC and IOC only")
         if intent.eligible_index <= intent.submit_index:
@@ -328,27 +577,34 @@ class FuturesMarginAccount:
     @property
     def margin(self) -> FuturesMarginSnapshot:
         initial = maintenance = gross = reserved = fees = ZERO
-        for p in self.account.positions:
+        for index, p in enumerate(self.account.positions):
             notional = p.mark_notional
             gross += abs(notional)
-            i, m = _requirements(p, notional)
+            i, m = self._position_requirements(index, notional)
             initial += i
             maintenance += m
         for order, reservation in zip(
             self.order_book.active_orders, self.reservations, strict=True
         ):
-            p = self.account.positions[order.intent.symbol_index]
+            index = order.intent.symbol_index
+            p = self.account.positions[index]
+            effective_price = max(p.mark_price, reservation.price_ceiling)
             signed_notional = (
-                _remaining(order)
-                * p.contract.multiplier
-                * max(p.mark_price, reservation.price_ceiling)
+                _remaining(order) * p.contract.multiplier * effective_price
             )
             if not order.intent.reduce_only:
-                i, _ = _requirements(p, signed_notional)
-                reserved += i
+                reserved += self._reserved_requirement(
+                    index, signed_notional, effective_price
+                )
             fees += abs(signed_notional) * reservation.fee_rate_ceiling
         return FuturesMarginSnapshot(
-            self.account.equity_quote, gross, initial, maintenance, reserved, fees
+            self.account.equity_quote,
+            gross,
+            initial,
+            maintenance,
+            reserved,
+            fees,
+            strict_below_maintenance=self.hyperliquid_rules is not None,
         )
 
     def reserve(
@@ -361,6 +617,10 @@ class FuturesMarginAccount:
         self._validate_intent(intent)
         if intent.submit_index != self.mark_index:
             raise ValueError("reservation must use current observed mark index")
+        if self.hyperliquid_rules is not None:
+            assert self.mark_time_ns is not None
+            if self.mark_time_ns % HOUR_NS == 0 and not self.funded_symbols:
+                raise ValueError("hourly funding must finish before the next decision")
         if intent.submission_reference_price != float(
             self.account.positions[intent.symbol_index].mark_price
         ) or intent.decision_equity != float(self.account.equity_quote):
@@ -374,14 +634,21 @@ class FuturesMarginAccount:
         )
         if price_ceiling < self.account.positions[intent.symbol_index].mark_price:
             raise ValueError("reservation price ceiling below current mark")
+        if not intent.reduce_only:
+            self._require_hyperliquid_opening(
+                intent.symbol_index,
+                exact_quantity(intent.requested_quantity),
+                price_ceiling,
+            )
         result = replace(
             self,
             order_book=self.order_book.add(PendingOrder.from_intent(intent)),
             reservations=(*self.reservations, reservation),
         )
         if not intent.reduce_only and not result.margin.can_increase:
-            raise ValueError(
-                "insufficient initial margin including pending reservations"
+            raise FuturesAdmissionError(
+                "initial_margin",
+                "insufficient initial margin including pending reservations",
             )
         return result
 
@@ -418,10 +685,34 @@ class FuturesMarginAccount:
         )
 
     def mark(
-        self, marks: tuple[Fraction, ...], *, processing_index: int
+        self,
+        marks: tuple[Fraction, ...],
+        *,
+        processing_index: int,
+        mark_time_ns: int | None = None,
     ) -> FuturesMarginAccount:
         if revision(processing_index) <= self.mark_index:
             raise ValueError("new mark index must advance")
+        if self.margin_schedule is not None and (
+            type(mark_time_ns) is not int
+            or self.mark_time_ns is None
+            or mark_time_ns <= self.mark_time_ns
+        ):
+            raise ValueError("tiered margin mark timestamp must strictly advance")
+        if self.hyperliquid_rules is not None:
+            if processing_index != self.mark_index + 1:
+                raise ValueError("Hyperliquid requires the next observed event index")
+            current = self.mark_time_ns
+            if (
+                type(mark_time_ns) is not int
+                or current is None
+                or mark_time_ns <= current
+            ):
+                raise ValueError("Hyperliquid mark timestamp must strictly advance")
+            if current % HOUR_NS == 0 and not self.funded_symbols:
+                raise ValueError("missing hourly funding before mark advance")
+            if mark_time_ns > (current // HOUR_NS + 1) * HOUR_NS:
+                raise ValueError("cannot skip an hourly funding boundary")
         account = self.account.mark(marks)
         book = self.order_book
         expired = set()
@@ -442,7 +733,9 @@ class FuturesMarginAccount:
             self,
             account=account,
             mark_index=processing_index,
+            mark_time_ns=mark_time_ns,
             funded_symbols=(),
+            funding_event_digests=(),
             order_book=book,
             reservations=tuple(
                 r for r in self.reservations if r.order_id not in expired
@@ -452,6 +745,10 @@ class FuturesMarginAccount:
     def fund(
         self, name: str, event_price: Fraction, rate: Fraction, *, processing_index: int
     ) -> FuturesMarginAccount:
+        if self.hyperliquid_rules is not None:
+            raise ValueError(
+                "Hyperliquid requires the complete hourly funding event roster"
+            )
         if revision(processing_index) != self.mark_index:
             raise ValueError("funding must use current observed mark index")
         if name in self.funded_symbols:
@@ -460,6 +757,66 @@ class FuturesMarginAccount:
             self,
             account=self.account.fund(name, event_price, rate),
             funded_symbols=(*self.funded_symbols, name),
+        )
+
+    def fund_hyperliquid_hour(
+        self, events: tuple[HyperliquidFundingEvent, ...]
+    ) -> FuturesMarginAccount:
+        """Book observed hourly oracle-price funding, once per full roster."""
+        if (
+            self.hyperliquid_rules is None
+            or self.mark_time_ns is None
+            or self.mark_time_ns % HOUR_NS
+        ):
+            raise ValueError("Hyperliquid funding requires a current hourly mark")
+        if self.funded_symbols:
+            raise ValueError("hourly funding already applied")
+        names = tuple(p.contract.symbol for p in self.account.positions)
+        if (
+            type(events) is not tuple
+            or any(type(e) is not HyperliquidFundingEvent for e in events)
+            or tuple(e.symbol for e in events) != names
+        ):
+            raise ValueError("hourly funding must match the complete ordered roster")
+        if any(
+            e.dataset_id != self.dataset_id or e.timestamp_ns != self.mark_time_ns
+            for e in events
+        ):
+            raise ValueError("hourly funding dataset or timestamp mismatch")
+        account = self.account
+        for event in events:
+            account = account.fund(event.symbol, event.oracle_price, event.hourly_rate)
+        return replace(
+            self,
+            account=account,
+            funded_symbols=names,
+            funding_event_digests=tuple(event.digest for event in events),
+        )
+
+    def hyperliquid_liquidation_target(self, name: str) -> HyperliquidLiquidationTarget:
+        """Use local marked equity/maintenance, never caller-substituted totals."""
+        if self.hyperliquid_rules is None or self.mark_time_ns is None:
+            raise ValueError("liquidation target requires Hyperliquid rules")
+        if self.mark_time_ns % HOUR_NS == 0 and not self.funded_symbols:
+            raise ValueError("hourly funding must finish before liquidation decision")
+        if self.mark_time_ns % 1_000_000:
+            raise ValueError(
+                "Hyperliquid liquidation requires an explicit ms-aligned event time"
+            )
+        if self.hyperliquid_last_attempt_ms == self.mark_time_ns // 1_000_000:
+            raise ValueError(
+                "Hyperliquid liquidation attempt already consumed at this event"
+            )
+        p = self.account.positions[self.account._index(name)]
+        margin = self.margin
+        return self.hyperliquid_rules.market_liquidation_target(
+            name,
+            signed_quantity=p.quantity,
+            mark_price=p.mark_price,
+            cross_equity_usdc=margin.equity_quote,
+            cross_maintenance_usdc=margin.maintenance_quote,
+            observed_block_ms=self.mark_time_ns // 1_000_000,
+            prior_partial_block_ms=self.hyperliquid_last_partial_ms,
         )
 
     def fill(
@@ -496,7 +853,9 @@ class FuturesMarginAccount:
         if not order.intent.reduce_only and (
             self.margin.maintenance_breached or self.account.equity_quote <= 0
         ):
-            raise ValueError("maintenance breach refuses exposure increase")
+            raise FuturesAdmissionError(
+                "maintenance", "maintenance breach refuses exposure increase"
+            )
         if (
             order.last_processed_index == processing_index
             and order.status is OrderStatus.PARTIALLY_FILLED
@@ -521,6 +880,14 @@ class FuturesMarginAccount:
         p = self.account.positions[order.intent.symbol_index]
         if order.intent.reduce_only and not _is_reduction(p.quantity, accepted):
             raise ValueError("reduce-only fill exceeds exact position")
+        if self.hyperliquid_rules is not None:
+            lot = self.hyperliquid_rules.assets[order.intent.symbol_index].lot_size
+            if (accepted / lot).denominator != 1:
+                raise ValueError("Hyperliquid fill quantity must be lot aligned")
+            if not order.intent.reduce_only:
+                self._require_hyperliquid_opening(
+                    order.intent.symbol_index, accepted, price
+                )
         notional = amount(
             abs(accepted) * p.contract.multiplier * price,
             "actual fill notional",
@@ -530,7 +897,9 @@ class FuturesMarginAccount:
             price > max(p.mark_price, reservation.price_ceiling)
             or fee_quote > notional * reservation.fee_rate_ceiling
         ):
-            raise ValueError("actual price or fee exceeds reservation ceiling")
+            raise FuturesAdmissionError(
+                "reservation_ceiling", "actual price or fee exceeds reservation ceiling"
+            )
         if order.status in (OrderStatus.SUBMITTED, OrderStatus.LATENCY_WAIT):
             order = order.mark_eligible(processing_index=processing_index)
         updated = order.apply_fill(
@@ -553,14 +922,17 @@ class FuturesMarginAccount:
         account = self.account.fill(p.contract.symbol, accepted, price, fee_quote)
         result = self._replace_order(updated, account=account)
         if not order.intent.reduce_only and not result.margin.can_increase:
-            raise ValueError(
-                "insufficient actual initial margin including remaining reservations"
+            raise FuturesAdmissionError(
+                "initial_margin",
+                "insufficient actual initial margin including remaining reservations",
             )
         return result
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": _SCHEMA,
+        payload: dict[str, object] = {
+            "schema": _HYPERLIQUID_SCHEMA
+            if self.hyperliquid_rules is not None
+            else (_SCHEMA if self.margin_schedule is None else _TIERED_SCHEMA),
             "dataset_id": self.dataset_id,
             "policy_digest": self.policy_digest,
             "mark_index": self.mark_index,
@@ -572,6 +944,17 @@ class FuturesMarginAccount:
             ],
             "reservations": [r.payload() for r in self.reservations],
         }
+        if self.margin_schedule is not None:
+            payload["margin_schedule"] = self.margin_schedule.payload()
+            payload["margin_schedule_digest"] = self.margin_schedule.digest
+            payload["mark_time_ns"] = self.mark_time_ns
+        if self.hyperliquid_rules is not None:
+            payload["hyperliquid_rules_digest"] = self.hyperliquid_rules.digest
+            payload["mark_time_ns"] = self.mark_time_ns
+            payload["funding_event_digests"] = list(self.funding_event_digests)
+            payload["hyperliquid_last_attempt_ms"] = self.hyperliquid_last_attempt_ms
+            payload["hyperliquid_last_partial_ms"] = self.hyperliquid_last_partial_ms
+        return payload
 
     @property
     def digest(self) -> str:
@@ -579,29 +962,65 @@ class FuturesMarginAccount:
 
     @classmethod
     def from_payload(
-        cls, value: object, *, expected_digest: str
+        cls,
+        value: object,
+        *,
+        expected_digest: str,
+        hyperliquid_rules: HyperliquidRules | None = None,
     ) -> FuturesMarginAccount:
-        p = record(
-            value,
-            {
-                "schema",
-                "dataset_id",
-                "policy_digest",
-                "mark_index",
-                "funded_symbols",
-                "account",
-                "active_orders",
-                "terminal_orders",
-                "reservations",
-            },
-            field="futures margin account",
-        )
-        if (
-            type(p["schema"]) is not str
-            or p["schema"] != _SCHEMA
-            or type(p["dataset_id"]) is not str
+        if type(value) is not dict or any(type(key) is not str for key in value):
+            raise ValueError("invalid native futures margin payload")
+        schema = value.get("schema")
+        if type(schema) is not str or schema not in (
+            _SCHEMA,
+            _TIERED_SCHEMA,
+            _HYPERLIQUID_SCHEMA,
         ):
             raise ValueError("unsupported futures margin account schema")
+        keys = {
+            "schema",
+            "dataset_id",
+            "policy_digest",
+            "mark_index",
+            "funded_symbols",
+            "account",
+            "active_orders",
+            "terminal_orders",
+            "reservations",
+        }
+        tiered = schema == _TIERED_SCHEMA
+        if tiered:
+            keys.update({"margin_schedule", "margin_schedule_digest", "mark_time_ns"})
+        hyperliquid = schema == _HYPERLIQUID_SCHEMA
+        if hyperliquid:
+            keys.update(
+                {
+                    "hyperliquid_rules_digest",
+                    "mark_time_ns",
+                    "funding_event_digests",
+                    "hyperliquid_last_attempt_ms",
+                    "hyperliquid_last_partial_ms",
+                }
+            )
+        p = record(value, keys, field="futures margin account")
+        if hyperliquid:
+            if (
+                type(hyperliquid_rules) is not HyperliquidRules
+                or type(p["hyperliquid_rules_digest"]) is not str
+                or p["hyperliquid_rules_digest"] != hyperliquid_rules.digest
+            ):
+                raise ValueError("Hyperliquid restore requires exact pinned rules")
+        elif hyperliquid_rules is not None:
+            raise ValueError("legacy restore cannot attach Hyperliquid rules")
+        if type(p["dataset_id"]) is not str:
+            raise ValueError("unsupported futures margin account schema")
+        margin_schedule = (
+            FixedMarginSchedule.from_payload(
+                p["margin_schedule"], expected_digest=p["margin_schedule_digest"]
+            )
+            if tiered
+            else None
+        )
 
         def decode_order(row: object) -> PendingOrder:
             if type(row) is not dict:
@@ -637,6 +1056,25 @@ class FuturesMarginAccount:
                     p["funded_symbols"], field="funded symbols", empty=True
                 )
             ),
+            margin_schedule=margin_schedule,
+            mark_time_ns=p["mark_time_ns"] if tiered or hyperliquid else None,
+            hyperliquid_rules=hyperliquid_rules,
+            hyperliquid_last_attempt_ms=p["hyperliquid_last_attempt_ms"]
+            if hyperliquid
+            else None,
+            hyperliquid_last_partial_ms=p["hyperliquid_last_partial_ms"]
+            if hyperliquid
+            else None,
+            funding_event_digests=tuple(
+                cast(str, v)
+                for v in rows(
+                    p["funding_event_digests"],
+                    field="hourly funding receipts",
+                    empty=True,
+                )
+            )
+            if hyperliquid
+            else (),
         )
         for order in session.order_book.terminal_orders:
             session._validate_intent(order.intent)

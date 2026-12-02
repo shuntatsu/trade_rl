@@ -8,6 +8,7 @@ binary64 amounts; diagnostics are rounded only after decisions are made.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -15,6 +16,7 @@ import numpy as np
 
 from trade_rl._array_snapshot import checked_array_input
 from trade_rl._validation import require_sha256
+from trade_rl.artifacts.canonical import canonical_json_bytes, to_json_value
 from trade_rl.artifacts.hashing import content_digest
 
 STRICT_CROSS_MARGIN = "cross_strict"
@@ -116,23 +118,39 @@ def _validate_brackets(brackets: tuple[MarginBracket, ...]) -> None:
         maintenance = bracket.maintenance_margin_rate
 
 
-def _bracket_requirements(
-    notional: Fraction, brackets: tuple[MarginBracket, ...]
+def _progressive_margin_requirements(
+    notional: Fraction,
+    bands: Iterable[tuple[Fraction | None, Fraction, Fraction]],
 ) -> tuple[Fraction, Fraction]:
+    """Integrate admitted exact marginal bands; the final band is unbounded."""
     lower = initial = maintenance = Fraction(0)
-    for bracket in brackets:
-        upper = (
-            notional
-            if bracket.upper_notional is None
-            else min(notional, Fraction.from_float(bracket.upper_notional))
-        )
+    for limit, initial_rate, maintenance_rate in bands:
+        upper = notional if limit is None else min(notional, limit)
         width = upper - lower
-        initial += width * Fraction.from_float(bracket.initial_margin_rate)
-        maintenance += width * Fraction.from_float(bracket.maintenance_margin_rate)
+        initial += width * initial_rate
+        maintenance += width * maintenance_rate
         if upper == notional:
             break
         lower = upper
     return initial, maintenance
+
+
+def _bracket_requirements(
+    notional: Fraction, brackets: tuple[MarginBracket, ...]
+) -> tuple[Fraction, Fraction]:
+    return _progressive_margin_requirements(
+        notional,
+        (
+            (
+                None
+                if bracket.upper_notional is None
+                else Fraction.from_float(bracket.upper_notional),
+                Fraction.from_float(bracket.initial_margin_rate),
+                Fraction.from_float(bracket.maintenance_margin_rate),
+            )
+            for bracket in brackets
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,14 +218,109 @@ class FixedMarginSchedule:
         if len({row.symbol for row in self.symbols}) != len(self.symbols):
             raise ValueError("margin schedule symbol roster contains duplicates")
 
+    def payload(self) -> dict[str, object]:
+        """Retain the exact existing schedule digest preimage."""
+        return {
+            "schema_version": "fixed_progressive_margin_schedule_v1",
+            "schedule": to_json_value(self),
+        }
+
     @property
     def digest(self) -> str:
-        return content_digest(
-            {
-                "schema_version": "fixed_progressive_margin_schedule_v1",
-                "schedule": self,
-            }
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(
+        cls, value: object, *, expected_digest: str
+    ) -> FixedMarginSchedule:
+        """Validate the canonical wire roster before restoring its native types."""
+        if (
+            type(value) is not dict
+            or any(type(key) is not str for key in value)
+            or set(value) != {"schema_version", "schedule"}
+            or type(value["schema_version"]) is not str
+            or value["schema_version"] != "fixed_progressive_margin_schedule_v1"
+        ):
+            raise ValueError("invalid margin schedule payload")
+        row = value["schedule"]
+        fields = {
+            "dataset_id",
+            "quote_currency",
+            "source_sha256",
+            "known_at_ns",
+            "effective_from_ns",
+            "valid_until_ns",
+            "symbols",
+        }
+        if (
+            type(row) is not dict
+            or any(type(key) is not str for key in row)
+            or set(row) != fields
+            or type(row["symbols"]) is not list
+            or not 1 <= len(row["symbols"]) <= 1024
+        ):
+            raise ValueError("invalid margin schedule field roster")
+
+        def brackets(values: object) -> tuple[MarginBracket, ...]:
+            if type(values) is not list or not 1 <= len(values) <= 1024:
+                raise ValueError("invalid margin bracket wire roster")
+            result = []
+            for item in values:
+                if (
+                    type(item) is not dict
+                    or any(type(key) is not str for key in item)
+                    or set(item)
+                    != {
+                        "upper_notional",
+                        "initial_margin_rate",
+                        "maintenance_margin_rate",
+                    }
+                    or (
+                        item["upper_notional"] is not None
+                        and type(item["upper_notional"]) is not float
+                    )
+                    or type(item["initial_margin_rate"]) is not float
+                    or type(item["maintenance_margin_rate"]) is not float
+                ):
+                    raise ValueError("invalid margin bracket wire fields")
+                result.append(
+                    MarginBracket(
+                        item["upper_notional"],
+                        item["initial_margin_rate"],
+                        item["maintenance_margin_rate"],
+                    )
+                )
+            return tuple(result)
+
+        symbols = []
+        for item in row["symbols"]:
+            if (
+                type(item) is not dict
+                or any(type(key) is not str for key in item)
+                or set(item) != {"symbol", "long", "short"}
+            ):
+                raise ValueError("invalid margin schedule symbol fields")
+            symbols.append(
+                SymbolMarginBrackets(
+                    item["symbol"], brackets(item["long"]), brackets(item["short"])
+                )
+            )
+        schedule = cls(
+            row["dataset_id"],
+            row["quote_currency"],
+            row["source_sha256"],
+            row["known_at_ns"],
+            row["effective_from_ns"],
+            row["valid_until_ns"],
+            tuple(symbols),
         )
+        if (
+            type(expected_digest) is not str
+            or schedule.digest != expected_digest
+            or canonical_json_bytes(schedule.payload()) != canonical_json_bytes(value)
+        ):
+            raise ValueError("margin schedule payload or digest differs")
+        return schedule
 
     def require_dataset(
         self, *, dataset_id: str, symbols: tuple[str, ...], first_ns: int, last_ns: int
@@ -244,13 +357,19 @@ class FixedMarginSchedule:
                 "margin schedule requires the complete ordered position vector"
             )
         initial = maintenance = Fraction(0)
-        for value, row in zip(values, self.symbols, strict=True):
-            i, m = _bracket_requirements(
-                abs(value), row.long if value >= 0 else row.short
-            )
+        for index, value in enumerate(values):
+            i, m = self._position_requirements(index, value)
             initial += i
             maintenance += m
         return initial, maintenance
+
+    def _position_requirements(
+        self, index: int, signed_notional: Fraction
+    ) -> tuple[Fraction, Fraction]:
+        row = self.symbols[index]
+        return _bracket_requirements(
+            abs(signed_notional), row.long if signed_notional >= 0 else row.short
+        )
 
 
 @dataclass(frozen=True, slots=True)

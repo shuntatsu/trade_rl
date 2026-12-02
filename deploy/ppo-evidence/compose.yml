@@ -1,0 +1,23 @@
+# Independent local PostgreSQL service for PPO training evidence.
+name: trade-rl-ppo-evidence
+services:
+  postgres:
+    image: postgres:16.16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ppo_evidence
+      POSTGRES_PASSWORD: ${PPO_EVIDENCE_PASSWORD:?set PPO_EVIDENCE_PASSWORD in deploy/ppo-evidence/.env}
+      POSTGRES_DB: ppo_evidence
+    ports:
+      - "127.0.0.1:${PPO_EVIDENCE_PORT:-55433}:5432"
+    volumes:
+      - ppo_evidence_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ppo_evidence -d ppo_evidence"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+volumes:
+  ppo_evidence_data:
+    name: trade_rl_ppo_evidence_data

@@ -26,12 +26,12 @@ from trade_rl.evaluation.experiments.contracts._common import (
 )
 from trade_rl.evaluation.experiments.contracts.research import StudyResearchContext
 from trade_rl.evaluation.experiments.store import StudyStore, _pinned_publication_parent
+from trade_rl.evaluation.runs import build_candidate_run_provenance
 from trade_rl.evaluation.runs.hyperliquid_published import (
     HyperliquidComparisonPlan,
     build_published_hyperliquid_env,
     run_published_hyperliquid_comparison,
 )
-from trade_rl.evaluation.runs.provenance import build_candidate_run_provenance
 from trade_rl.simulation.product_accounts._values import amount, fraction
 from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
 from trade_rl.strategies.rl.hyperliquid_bundle import (

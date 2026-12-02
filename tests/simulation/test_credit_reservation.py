@@ -396,3 +396,14 @@ def test_affordable_ioc_search_exact_independent_oracle(mark, capacity, fee_rate
     assert result.after.credit.account.balance("AAA").debt == expected
     assert result.after.credit.account.equity_quote == 1000 - expected * mark * fee_rate
     assert not result.after.reservations
+
+
+def test_non_native_ioc_enum_cannot_bypass_expiry():
+    s = _open()
+    intent = _intent(s, 5, tif=TimeInForce.IOC)
+    # StrEnum equality makes this look canonical to a dataclass comparison,
+    # but identity-based IOC transitions would treat it as GTC.
+    forged = replace(intent, time_in_force=TimeInForce.IOC.value)
+    assert forged == intent and type(forged.time_in_force) is str
+    with pytest.raises(ValueError, match="native|intent"):
+        s.reserve(forged, price_bound=F(100), fee_rate_ceiling=F(0))

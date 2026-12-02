@@ -227,6 +227,25 @@ class CreditOrderAccount:
     def _validate_intent(self, intent: OrderIntent) -> None:
         if (
             type(intent) is not OrderIntent
+            or type(intent.time_in_force) is not TimeInForce
+            or type(intent.symbol_index) is not int
+            or any(
+                type(getattr(intent, field)) is not str
+                for field in (
+                    "order_id",
+                    "dataset_id",
+                    "target_identity",
+                    "execution_policy_digest",
+                )
+            )
+            or any(
+                type(getattr(intent, field)) is not float
+                for field in (
+                    "requested_quantity",
+                    "submission_reference_price",
+                    "decision_equity",
+                )
+            )
             or intent != OrderIntent.from_mapping(intent.canonical_payload())
             or intent.dataset_id != self.dataset_id
             or intent.execution_policy_digest != self.policy_digest

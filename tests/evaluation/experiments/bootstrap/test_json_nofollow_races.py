@@ -314,8 +314,10 @@ def test_bootstrap_descriptor_byte_count_precedes_json_decode(
             return data
 
     @contextmanager
-    def faulty_open(path: Path, *, field: str) -> Iterator[FaultRead]:
-        with real_open(path, field=field) as handle:
+    def faulty_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[FaultRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield FaultRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", faulty_open)
@@ -388,8 +390,10 @@ def test_bootstrap_read_rejects_late_growth_or_early_truncation(
             return data
 
     @contextmanager
-    def mutating_open(path: Path, *, field: str) -> Iterator[MutatingRead]:
-        with real_open(path, field=field) as handle:
+    def mutating_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[MutatingRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield MutatingRead(handle)
 
     def reject_decode(_text: str) -> object:

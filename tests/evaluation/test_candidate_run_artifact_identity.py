@@ -382,10 +382,10 @@ def test_candidate_oversized_metadata_refused_before_open_or_npz(
         handle.truncate(64 * 1024 * 1024 + 1)
     real_open = verified_file.open_regular_binary
 
-    def checked_open(path, *, field):
+    def checked_open(path, *, field, buffering=-1):
         if path in {target, root / "returns.npz"}:
             pytest.fail(f"oversized metadata reached forbidden open: {path.name}")
-        return real_open(path, field=field)
+        return real_open(path, field=field, buffering=buffering)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", checked_open)
     with pytest.raises(ValueError, match="byte limit"):
@@ -455,8 +455,8 @@ def test_candidate_snapshot_refuses_growth_during_first_read(
             return data
 
     @contextmanager
-    def injected_open(path, *, field):
-        with original_open(path, field=field) as handle:
+    def injected_open(path, *, field, buffering=-1):
+        with original_open(path, field=field, buffering=buffering) as handle:
             yield GrowingRead(handle) if path == target else handle
 
     monkeypatch.setattr(verified_file, "open_regular_binary", injected_open)

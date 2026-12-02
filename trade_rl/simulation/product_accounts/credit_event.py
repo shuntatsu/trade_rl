@@ -34,6 +34,7 @@ from trade_rl.simulation.product_accounts.credit_liquidation import (
 )
 from trade_rl.simulation.product_accounts.credit_reservation import (
     CreditCapacityFillResult,
+    CreditFillLimits,
     CreditOrderAccount,
     _remaining,
 )
@@ -407,10 +408,13 @@ class CreditEventResult:
     remaining_capacity: tuple[Fraction, ...]
     net_equity_delta_quote: Fraction
     after: CreditEventState
+    fill_limits: CreditFillLimits | None = None
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "local_credit_event_receipt_v1",
+        payload: dict[str, object] = {
+            "schema": "local_credit_event_receipt_v1"
+            if self.fill_limits is None
+            else "local_credit_event_risk_receipt_v1",
             "before_digest": self.before_digest,
             "event_digest": self.event_digest,
             "after_digest": self.after.digest,
@@ -424,6 +428,9 @@ class CreditEventResult:
             "remaining_capacity": [str(q) for q in self.remaining_capacity],
             "net_equity_delta_quote": str(self.net_equity_delta_quote),
         }
+        if self.fill_limits is not None:
+            payload["fill_limits"] = self.fill_limits.payload()
+        return payload
 
     @property
     def digest(self) -> str:
@@ -471,8 +478,11 @@ def advance_credit_event(
     event: CreditMarketEvent,
     *,
     expected_event_digest: str,
+    fill_limits: CreditFillLimits | None = None,
 ) -> CreditEventResult:
     """One pure observed transition, with interest and maintenance before orders."""
+    if fill_limits is not None and type(fill_limits) is not CreditFillLimits:
+        raise ValueError("credit fill risk limits must be native")
     _pin(expected_event_digest, "credit market event")
     if type(before) is not CreditEventState or type(event) is not CreditMarketEvent:
         raise ValueError("credit event requires native state and observation")
@@ -536,6 +546,7 @@ def advance_credit_event(
             lot_size=rule.lot_size,
             max_executable_quantity=capacity[i],
             processing_index=event.index,
+            fill_limits=fill_limits,
         )
         fills.append(fill)
         capacity[i] -= abs(fill.filled_quantity)
@@ -573,6 +584,7 @@ def advance_credit_event(
         tuple(capacity),
         delta,
         after,
+        fill_limits,
     )
 
 
@@ -583,9 +595,13 @@ def verify_credit_event(
     *,
     expected_event_digest: str,
     expected_digest: str,
+    fill_limits: CreditFillLimits | None = None,
 ) -> CreditEventResult:
     result = advance_credit_event(
-        before, event, expected_event_digest=expected_event_digest
+        before,
+        event,
+        expected_event_digest=expected_event_digest,
+        fill_limits=fill_limits,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

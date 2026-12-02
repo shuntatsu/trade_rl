@@ -52,6 +52,7 @@ EXPECTED_PACKAGE_FILES = {
         "portfolio_session.py",
         "hyperliquid_session.py",
         "credit_session.py",
+        "credit_risk.py",
     },
     "targets": {"__init__.py", "execution.py"},
     "diagnostics": {

@@ -35,6 +35,7 @@ EXPECTED_PACKAGE_FILES = {
         "credit_reservation.py",
         "credit_liquidation.py",
         "credit_event.py",
+        "credit_tape.py",
         "reservation.py",
         "liquidation.py",
         "hyperliquid.py",
@@ -50,6 +51,7 @@ EXPECTED_PACKAGE_FILES = {
         "symbol_fills.py",
         "portfolio_session.py",
         "hyperliquid_session.py",
+        "credit_session.py",
     },
     "targets": {"__init__.py", "execution.py"},
     "diagnostics": {
@@ -211,6 +213,7 @@ def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> Non
         "credit_reservation.py",
         "credit_liquidation.py",
         "credit_event.py",
+        "credit_tape.py",
         "reservation.py",
         "liquidation.py",
         "hyperliquid.py",

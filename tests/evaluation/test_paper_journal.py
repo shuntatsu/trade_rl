@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -262,3 +263,97 @@ def test_verified_event_iterator_holds_one_read_snapshot_until_closed(tmp_path):
     third = journal.append("three", "observation", {}, expected_parent=second["sha256"])
     assert list(stream) == [second]
     assert journal.events() == [first, second, third]
+
+
+def _nested_journal(tmp_path, member, nested):
+    root, digest, _ = initialized(tmp_path)
+    if member == "protocol":
+        raw = (
+            b'{"protocol":{"nested":'
+            + nested
+            + b'},"schema":"paper_journal_protocol_v1"}'
+        )
+        path = root / "protocol.json"
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+    else:
+        raw = (
+            b'{"key":"one","kind":"observation","parent":"'
+            + digest.encode()
+            + b'","payload":{"nested":'
+            + nested
+            + b'},"schema":"paper_journal_event_v1","sequence":0}'
+        )
+        path = root / "journal.sqlite"
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "INSERT INTO events VALUES(0,?,?,?)",
+                ("one", hashlib.sha256(raw).hexdigest(), raw),
+            )
+    return root, digest, path
+
+
+@pytest.mark.parametrize("member", ["protocol", "event"])
+@pytest.mark.parametrize("opening,closing", [(b"[", b"]"), (b'{"x":', b"}")])
+def test_nested_journal_decoder_error_is_classified(tmp_path, member, opening, closing):
+    nested = opening * 10000 + b"0" + closing * 10000
+    root, digest, path = _nested_journal(tmp_path, member, nested)
+    before = path.read_bytes()
+    with pytest.raises(
+        ValueError, match=f"paper {member} exceeds JSON recursion limit"
+    ) as caught:
+        PaperJournal(root, expected_protocol_sha256=digest, read_only=True)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("member", ["protocol", "event"])
+def test_nested_journal_canonical_error_is_classified(tmp_path, member):
+    nested = b'{"x":' * 300 + b"0" + b"}" * 300
+    root, digest, path = _nested_journal(tmp_path, member, nested)
+    before = path.read_bytes()
+    code = """
+import json, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[4])
+from trade_rl.artifacts import canonical_json_bytes
+from trade_rl.evaluation.paper.store import PaperJournal
+root, digest, member = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if member == "protocol":
+    raw = (root / "protocol.json").read_bytes()
+else:
+    with sqlite3.connect(root / "journal.sqlite") as db:
+        raw = db.execute("SELECT body FROM events").fetchone()[0]
+sys.setrecursionlimit(500)
+decoded = json.loads(raw)
+try:
+    canonical_json_bytes(decoded)
+except RecursionError:
+    pass
+else:
+    raise AssertionError("canonical recursion precondition absent")
+try:
+    PaperJournal(root, expected_protocol_sha256=digest, read_only=True)
+except ValueError as error:
+    assert str(error) == f"paper {member} exceeds JSON recursion limit"
+    assert isinstance(error.__cause__, RecursionError)
+else:
+    raise AssertionError("malformed journal accepted")
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(root),
+            digest,
+            member,
+            str(Path(__file__).resolve().parents[2]),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == before

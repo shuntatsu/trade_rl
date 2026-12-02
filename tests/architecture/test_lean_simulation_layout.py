@@ -36,6 +36,7 @@ EXPECTED_PACKAGE_FILES = {
         "liquidation.py",
         "hyperliquid.py",
         "event.py",
+        "event_tape.py",
     },
     "stateful": {
         "__init__.py",
@@ -45,6 +46,7 @@ EXPECTED_PACKAGE_FILES = {
         "order_transitions.py",
         "symbol_fills.py",
         "portfolio_session.py",
+        "hyperliquid_session.py",
     },
     "targets": {"__init__.py", "execution.py"},
     "diagnostics": {
@@ -207,6 +209,7 @@ def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> Non
         "liquidation.py",
         "hyperliquid.py",
         "event.py",
+        "event_tape.py",
     ):
         imports = _imported_modules(SIMULATION / "product_accounts" / name)
         assert not any(

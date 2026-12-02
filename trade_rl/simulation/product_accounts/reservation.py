@@ -57,7 +57,7 @@ _MAX_HISTORY = 100_000
 
 
 AdmissionCode = Literal[
-    "maintenance", "tier_leverage", "reservation_ceiling", "initial_margin"
+    "maintenance", "tier_leverage", "reservation_ceiling", "initial_margin", "hard_risk"
 ]
 
 
@@ -646,8 +646,9 @@ class FuturesMarginAccount:
             reservations=(*self.reservations, reservation),
         )
         if not intent.reduce_only and not result.margin.can_increase:
-            raise ValueError(
-                "insufficient initial margin including pending reservations"
+            raise FuturesAdmissionError(
+                "initial_margin",
+                "insufficient initial margin including pending reservations",
             )
         return result
 

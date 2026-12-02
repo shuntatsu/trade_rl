@@ -450,3 +450,40 @@ def test_public_equity_statistics_are_read_only_study_independent() -> None:
     ):
         assert path.is_file()
         assert not collect_trade_rl_imports(path)
+
+
+def test_product_gym_reuses_the_numeric_session_without_legacy_wallet_or_runtime():
+    session = PACKAGE / "simulation" / "stateful" / "hyperliquid_session.py"
+    env = PACKAGE / "strategies" / "rl" / "hyperliquid_env.py"
+    imports = collect_imports(session)
+    assert "trade_rl.simulation.product_accounts.event" in imports
+    assert "trade_rl.risk.pretrade" in imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "gymnasium",
+            "torch",
+            "stable_baselines3",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.strategies",
+            "trade_rl.evaluation",
+            "trade_rl.integrations",
+        )
+    )
+    imports = collect_imports(env)
+    assert "trade_rl.simulation.stateful.hyperliquid_session" in imports
+    assert "trade_rl.strategies.portfolio_policy_codec" in imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "torch",
+            "stable_baselines3",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.evaluation",
+            "trade_rl.integrations",
+        )
+    )

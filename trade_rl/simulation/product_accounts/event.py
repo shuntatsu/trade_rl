@@ -223,6 +223,38 @@ class HyperliquidMarketEvent:
         return event
 
 
+@dataclass(frozen=True, slots=True)
+class HyperliquidFillLimits:
+    """Exact decision-bound risk ceilings, rechecked against actual post-fill equity."""
+
+    max_gross: Fraction
+    max_abs_weight: Fraction
+
+    def __post_init__(self) -> None:
+        amount(self.max_gross, "fill gross ceiling", nonnegative=True)
+        amount(self.max_abs_weight, "fill symbol ceiling", nonnegative=True)
+        if not self.max_abs_weight <= self.max_gross <= 10:
+            raise ValueError("invalid fill risk limits")
+
+    def require(self, state: FuturesMarginAccount) -> None:
+        equity = state.account.equity_quote
+        notionals = tuple(abs(p.mark_notional) for p in state.account.positions)
+        if (
+            equity <= 0
+            or sum(notionals, ZERO) > equity * self.max_gross
+            or any(n > equity * self.max_abs_weight for n in notionals)
+        ):
+            raise FuturesAdmissionError(
+                "hard_risk", "actual fill exceeds hard exposure risk limits"
+            )
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "max_gross": str(self.max_gross),
+            "max_abs_weight": str(self.max_abs_weight),
+        }
+
+
 FillOutcome = Literal["filled", "no_capacity"] | AdmissionCode
 
 
@@ -256,6 +288,7 @@ class HyperliquidEventResult:
     remaining_capacity: tuple[Fraction, ...]
     liquidation: HyperliquidBookLiquidationResult | None
     net_equity_delta_quote: Fraction
+    fill_limits: HyperliquidFillLimits | None = None
 
     @property
     def reward(self) -> Fraction:
@@ -266,8 +299,10 @@ class HyperliquidEventResult:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "hyperliquid_local_event_receipt_v1",
+        payload: dict[str, object] = {
+            "schema": "hyperliquid_local_event_receipt_v1"
+            if self.fill_limits is None
+            else "hyperliquid_local_event_risk_receipt_v1",
             "before_digest": self.before_digest,
             "event_digest": self.event_digest,
             "after_digest": self.after.digest,
@@ -280,6 +315,9 @@ class HyperliquidEventResult:
             "net_equity_delta_quote": str(self.net_equity_delta_quote),
             "reward": str(self.reward),
         }
+        if self.fill_limits is not None:
+            payload["fill_limits"] = self.fill_limits.payload()
+        return payload
 
     @property
     def digest(self) -> str:
@@ -291,6 +329,7 @@ def advance_hyperliquid_event(
     event: HyperliquidMarketEvent,
     *,
     expected_event_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> HyperliquidEventResult:
     """Mark, settle prior orders, fund, and attempt one forced reduction.
 
@@ -305,6 +344,8 @@ def advance_hyperliquid_event(
         raise ValueError("event requires a native market event")
     if type(expected_event_digest) is not str or event.digest != expected_event_digest:
         raise ValueError("pinned event digest mismatch")
+    if fill_limits is not None and type(fill_limits) is not HyperliquidFillLimits:
+        raise ValueError("fill risk limits must be native")
     rules = before.hyperliquid_rules
     if event.dataset_id != before.dataset_id or event.rules_digest != rules.digest:
         raise ValueError("event dataset or rule binding mismatch")
@@ -346,7 +387,7 @@ def advance_hyperliquid_event(
         outcome: FillOutcome = "no_capacity"
         if quantity:
             try:
-                state = state.fill(
+                candidate = state.fill(
                     order.order_id,
                     quantity=project_quantity(quantity),
                     price=price,
@@ -355,12 +396,15 @@ def advance_hyperliquid_event(
                     lot_size=float(lot),
                     lot_count=count,
                 )
+                if fill_limits is not None and not order.intent.reduce_only:
+                    fill_limits.require(candidate)
             except FuturesAdmissionError as error:
                 # Only explicitly classified admission refusals are economic outcomes.
                 state = state.cancel(order.order_id, processing_index=event.index)
                 outcome = error.code
                 quantity = fee = ZERO
             else:
+                state = candidate
                 outcome = "filled"
                 capacities[index] -= abs(quantity)
                 if order.intent.time_in_force is TimeInForce.IOC and abs(
@@ -409,6 +453,7 @@ def advance_hyperliquid_event(
             state.account.equity_quote - before.account.equity_quote,
             "net equity increment",
         ),
+        fill_limits,
     )
     _ = result.reward
     return result
@@ -421,10 +466,14 @@ def verify_hyperliquid_event_receipt(
     *,
     expected_event_digest: str,
     expected_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> HyperliquidEventResult:
     """Verify event and receipt by replaying the very same transition."""
     result = advance_hyperliquid_event(
-        before, event, expected_event_digest=expected_event_digest
+        before,
+        event,
+        expected_event_digest=expected_event_digest,
+        fill_limits=fill_limits,
     )
     require_payload(result.payload(), payload, expected_digest)
     return result

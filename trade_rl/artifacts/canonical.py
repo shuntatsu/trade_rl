@@ -45,6 +45,10 @@ def _dataclass_value(value: object) -> dict[str, JsonValue]:
 def to_json_value(value: object) -> JsonValue:
     """Convert a supported object into a deterministic JSON value tree."""
 
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("canonical JSON floats must be finite")
+        return value
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):

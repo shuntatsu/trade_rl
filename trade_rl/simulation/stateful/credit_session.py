@@ -1,16 +1,17 @@
 """Exact-unit target session over the observed local credit lifecycle.
 
-Targets are caller-supplied signed net base units, not weights or a leverage
-policy. The underlying ledger and credit admissions remain authoritative.
+Targets are signed net base units, or opt-in risk-projected exposure weights.
+The underlying ledger and credit admissions remain authoritative.
 No execution quote, next interest rate or future capacity sizes an order.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
 from trade_rl.artifacts.hashing import content_digest
+from trade_rl.risk.pretrade import PreTradeRiskConfig
 from trade_rl.simulation.orders.model import OrderIntent, OrderType, TimeInForce
 from trade_rl.simulation.product_accounts._values import ONE, ZERO, amount
 from trade_rl.simulation.product_accounts.credit_event import (
@@ -25,9 +26,17 @@ from trade_rl.simulation.product_accounts.credit_margin import (
     CreditAdmissionError,
     CreditLimitPolicy,
 )
-from trade_rl.simulation.product_accounts.credit_reservation import _MAX_SEARCH_LOTS
+from trade_rl.simulation.product_accounts.credit_reservation import (
+    _MAX_SEARCH_LOTS,
+    CreditFillLimits,
+)
 from trade_rl.simulation.product_accounts.credit_tape import CreditEventTape
 from trade_rl.simulation.quantities import exact_quantity
+from trade_rl.simulation.stateful.credit_risk import (
+    CreditWeightDecision,
+    WeightTargets,
+    project_credit_weights,
+)
 
 Targets = tuple[Fraction | None, ...]
 Repayments = tuple[tuple[str, Fraction], ...]
@@ -45,6 +54,7 @@ class CreditTargetSessionConfig:
     fee_rate_ceiling: Fraction
     terminal_reserve_events: int
     max_order_lots: int
+    risk_config: PreTradeRiskConfig | None = None
 
     def __post_init__(self) -> None:
         amount(self.initial_quote, "initial quote", positive=True)
@@ -58,12 +68,18 @@ class CreditTargetSessionConfig:
             or self.terminal_reserve_events < 1
             or type(self.max_order_lots) is not int
             or not 1 <= self.max_order_lots <= _MAX_SEARCH_LOTS
+            or (
+                self.risk_config is not None
+                and type(self.risk_config) is not PreTradeRiskConfig
+            )
         ):
             raise ValueError("invalid credit target session configuration")
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "local_credit_target_session_config_v1",
+        payload: dict[str, object] = {
+            "schema": "local_credit_target_session_config_v1"
+            if self.risk_config is None
+            else "local_credit_weight_session_config_v1",
             "initial_quote": str(self.initial_quote),
             "allow_borrow": self.allow_borrow,
             "price_buffer_rate": str(self.price_buffer_rate),
@@ -71,6 +87,9 @@ class CreditTargetSessionConfig:
             "terminal_reserve_events": self.terminal_reserve_events,
             "max_order_lots": self.max_order_lots,
         }
+        if self.risk_config is not None:
+            payload["risk_config"] = asdict(self.risk_config)
+        return payload
 
     @property
     def digest(self) -> str:
@@ -137,10 +156,15 @@ class CreditTargetStep:
     terminated: bool
     settlement_complete: bool
     objective_endpoint_valid: bool
+    weight_decision: CreditWeightDecision | None = None
+    peak_equity: Fraction | None = None
+    max_drawdown: Fraction | None = None
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "local_credit_target_step_v1",
+        payload: dict[str, object] = {
+            "schema": "local_credit_target_step_v1"
+            if self.weight_decision is None
+            else "local_credit_weight_step_v1",
             "session_digest": self.session_digest,
             "requested_targets": _target_payload(self.requested_targets),
             "transitions": [t.payload() for t in self.transitions],
@@ -150,6 +174,11 @@ class CreditTargetStep:
             "settlement_complete": self.settlement_complete,
             "objective_endpoint_valid": self.objective_endpoint_valid,
         }
+        if self.weight_decision is not None:
+            payload["weight_decision"] = self.weight_decision.payload()
+            payload["peak_equity"] = str(self.peak_equity)
+            payload["max_drawdown"] = str(self.max_drawdown)
+        return payload
 
     @property
     def digest(self) -> str:
@@ -192,11 +221,15 @@ class CreditTargetSession:
         self._offset = 0
         self._agent_stop = len(tape.events) - 1 - config.terminal_reserve_events
         self._terminated = False
+        self._peak = config.initial_quote
+        self._drawdown = ZERO
         self._session_digest = content_digest(self.context_payload())
 
     def context_payload(self) -> dict[str, object]:
         return {
-            "schema": "local_credit_target_session_v1",
+            "schema": "local_credit_target_session_v1"
+            if self._config.risk_config is None
+            else "local_credit_weight_session_v1",
             "tape_digest": self._tape.digest,
             "event_policy_digest": self._state.policy.digest,
             "credit_limit_policy_digest": self._state.account.credit.policy.digest,
@@ -219,6 +252,16 @@ class CreditTargetSession:
             or content_digest(self.context_payload()) != self._session_digest
         ):
             raise ValueError("credit target session context drift")
+        if self._config.risk_config is not None:
+            amount(self._peak, "credit peak equity", positive=True)
+            amount(self._drawdown, "credit drawdown", nonnegative=True)
+            equity = self._state.account.credit.account.equity_quote
+            if (
+                self._peak < max(self._config.initial_quote, equity)
+                or self._drawdown > ONE
+                or self._drawdown < min(ONE, (self._peak - equity) / self._peak)
+            ):
+                raise ValueError("credit weight risk state drift")
         event = self._tape.events[self._offset]
         if (
             self._state.account.dataset_id != event.dataset_id
@@ -259,6 +302,7 @@ class CreditTargetSession:
         targets: Targets,
         *,
         terminal: bool,
+        fill_limits: CreditFillLimits | None = None,
     ) -> tuple[CreditTargetTransition, CreditEventState]:
         if state.account.order_book.active_orders:
             raise RuntimeError("credit target session retained IOC orders")
@@ -272,16 +316,19 @@ class CreditTargetSession:
         deltas: list[Fraction] = []
         submitted: list[str] = []
         refused: list[tuple[int, str]] = []
-        target_id = content_digest(
-            {
-                "schema": "local_credit_target_intent_v1",
-                "before_digest": before,
-                "observed_event": self._tape.event_digests[offset],
-                "config_digest": self._config.digest,
-                "targets": _target_payload(targets),
-                "terminal": terminal,
-            }
-        )
+        intent_context: dict[str, object] = {
+            "schema": "local_credit_target_intent_v1"
+            if fill_limits is None
+            else "local_credit_weight_intent_v1",
+            "before_digest": before,
+            "observed_event": self._tape.event_digests[offset],
+            "config_digest": self._config.digest,
+            "targets": _target_payload(targets),
+            "terminal": terminal,
+        }
+        if fill_limits is not None:
+            intent_context["fill_limits"] = fill_limits.payload()
+        target_id = content_digest(intent_context)
         for i, (balance, rule, target) in enumerate(
             zip(ledger.balances[1:], state.policy.rules, targets, strict=True)
         ):
@@ -347,6 +394,7 @@ class CreditTargetSession:
             state,
             self._tape.events[offset + 1],
             expected_event_digest=self._tape.event_digests[offset + 1],
+            fill_limits=fill_limits,
         )
         after = result.after
         if after.account.order_book.active_orders:
@@ -366,10 +414,32 @@ class CreditTargetSession:
             after.digest,
         ), after
 
-    def step(self, targets: Targets) -> CreditTargetStep:
+    def _require_actor(self) -> None:
         self._require_context()
         if self._terminated or self._offset >= self._agent_stop:
             raise RuntimeError("credit target session is not accepting actor actions")
+
+    def step(self, targets: Targets) -> CreditTargetStep:
+        self._require_actor()
+        if self._config.risk_config is not None:
+            raise ValueError("configured credit weight session requires step_weights")
+        return self._step(targets)
+
+    def step_weights(self, targets: WeightTargets) -> CreditTargetStep:
+        self._require_actor()
+        config = self._config.risk_config
+        if config is None:
+            raise ValueError("credit weight targets require an explicit risk config")
+        units, decision = project_credit_weights(
+            self._state, config, targets, drawdown=self._drawdown
+        )
+        return self._step(units, weight_decision=decision)
+
+    def _step(
+        self, targets: Targets, *, weight_decision: CreditWeightDecision | None = None
+    ) -> CreditTargetStep:
+        if (self._config.risk_config is None) != (weight_decision is None):
+            raise ValueError("credit target decision mode differs from pinned config")
         if type(targets) is not tuple or len(targets) != len(self._state.policy.rules):
             raise ValueError("credit targets must match the ordered base asset roster")
         for target, rule in zip(targets, self._state.policy.rules, strict=True):
@@ -380,6 +450,7 @@ class CreditTargetSession:
         state, offset = self._state, self._offset
         initial_equity = state.account.credit.account.equity_quote
         transitions = []
+        peak, drawdown = self._peak, self._drawdown
         terminal = initial_equity <= ZERO
         while offset < len(self._tape.events) - 1:
             transition, state = self._advance_one(
@@ -387,9 +458,21 @@ class CreditTargetSession:
                 offset,
                 (ZERO,) * len(targets) if terminal else targets,
                 terminal=terminal,
+                fill_limits=None
+                if weight_decision is None
+                else (
+                    CreditFillLimits(ZERO, ZERO)
+                    if terminal
+                    else weight_decision.fill_limits
+                ),
             )
             transitions.append(transition)
             offset += 1
+            if weight_decision is not None:
+                equity = state.account.credit.account.equity_quote
+                peak = max(peak, equity)
+                drawdown = max(drawdown, min(ONE, (peak - equity) / peak))
+                amount(drawdown, "credit maximum drawdown", nonnegative=True)
             if (
                 offset >= self._agent_stop
                 or state.account.credit.account.equity_quote <= ZERO
@@ -413,7 +496,11 @@ class CreditTargetSession:
             done,
             complete,
             complete,
+            weight_decision,
+            peak if weight_decision is not None else None,
+            drawdown if weight_decision is not None else None,
         )
         _ = result.digest
         self._state, self._offset, self._terminated = state, offset, done
+        self._peak, self._drawdown = peak, drawdown
         return result

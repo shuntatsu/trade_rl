@@ -606,3 +606,28 @@ def test_credit_target_session_reuses_only_product_event_and_native_order_author
             "trade_rl.data",
         )
     )
+
+
+def test_credit_weight_projection_reuses_shared_risk_and_credit_event():
+    path = PACKAGE / "simulation" / "stateful" / "credit_risk.py"
+    imports = collect_imports(path)
+    assert {
+        "trade_rl.risk.pretrade",
+        "trade_rl.simulation.product_accounts.credit_event",
+        "trade_rl.simulation.product_accounts.credit_reservation",
+    } <= imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "gymnasium",
+            "torch",
+            "stable_baselines3",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.strategies",
+            "trade_rl.evaluation",
+            "trade_rl.integrations",
+            "trade_rl.data",
+        )
+    )

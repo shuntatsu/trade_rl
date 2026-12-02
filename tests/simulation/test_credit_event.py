@@ -430,3 +430,80 @@ def test_restored_partial_order_requires_original_native_lot_alignment():
     # remainder but must not be admitted as a native-lot event order.
     with pytest.raises(ValueError, match="lot"):
         _state(a)
+
+
+def test_actual_fill_risk_uses_fee_adjusted_equity_and_replays_exactly():
+    from trade_rl.simulation.product_accounts.credit_reservation import CreditFillLimits
+
+    account = _reserve(_open(), 5, fee=F(1, 100), auto_borrow=True)
+    s = _state(account)
+    event = _event(s, rows=(_row("AAA", 100, fee=F(1, 100)), _row("BBB", 50)))
+    limits = CreditFillLimits(F(1, 2), F(1, 2))
+    ordinary = _advance(s, event)
+    assert ordinary.fills[0].filled_quantity == 5
+    actual = advance_credit_event(
+        s, event, expected_event_digest=event.digest, fill_limits=limits
+    )
+    assert actual.fills[0].filled_quantity == 4
+    assert actual.fills[0].fee_quote == 4
+    assert actual.after.account.credit.account.equity_quote == 996
+    assert actual.remaining_capacity == (6, 10)
+    assert (
+        verify_credit_event(
+            s,
+            event,
+            actual.payload(),
+            expected_event_digest=event.digest,
+            expected_digest=actual.digest,
+            fill_limits=limits,
+        )
+        == actual
+    )
+    for changed in (None, CreditFillLimits(F(1), F(1))):
+        with pytest.raises(ValueError):
+            verify_credit_event(
+                s,
+                event,
+                actual.payload(),
+                expected_event_digest=event.digest,
+                expected_digest=actual.digest,
+                fill_limits=changed,
+            )
+    assert ordinary.payload()["schema"] == "local_credit_event_receipt_v1"
+    assert "fill_limits" not in ordinary.payload()
+
+
+def test_actual_fill_risk_is_portfolio_wide_and_retains_capacity_on_refusal():
+    from trade_rl.simulation.product_accounts.credit_reservation import CreditFillLimits
+
+    a = _reserve(_open(), 5)
+    a = _reserve(a, 5, symbol_index=1, price=F(50))
+    s = _state(a)
+    event = _event(s)
+    r = advance_credit_event(
+        s,
+        event,
+        expected_event_digest=event.digest,
+        fill_limits=CreditFillLimits(F(1, 2), F(1, 2)),
+    )
+    assert [f.filled_quantity for f in r.fills] == [5, 0]
+    assert r.fills[1].outcome == "unaffordable"
+    assert r.remaining_capacity == (5, 10)
+    assert r.after.account.credit.account.balance("BBB").free == 0
+    assert r.after.account.credit.account.equity_quote == 1000
+
+
+def test_actual_fill_risk_allows_reduction_not_reversal_at_zero_limit():
+    from trade_rl.simulation.product_accounts.credit_reservation import CreditFillLimits
+
+    a = _reserve(_short(), 6, auto_repay=True)
+    s = _state(a)
+    e = _event(s)
+    r = advance_credit_event(
+        s, e, expected_event_digest=e.digest, fill_limits=CreditFillLimits(F(0), F(0))
+    )
+    assert r.fills[0].filled_quantity == 5
+    b = r.after.account.credit.account.balance("AAA")
+    assert b.free == b.debt == 0
+    assert r.after.account.credit.account.equity_quote == 1000
+    assert r.remaining_capacity == (5, 10)

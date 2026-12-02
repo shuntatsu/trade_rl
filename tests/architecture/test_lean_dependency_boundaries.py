@@ -742,3 +742,27 @@ def test_credit_seed_study_reuses_store_and_verified_comparison():
                 "trade_rl.evaluation.experiments.hyperliquid_study",
             )
         )
+
+
+def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    imports = collect_imports(directory / "credit_borrowing.py")
+    assert not any(
+        within_module(module, prefix)
+        for module in imports
+        for prefix in (
+            "trade_rl.simulation.product_accounts.credit",
+            "trade_rl.simulation.product_accounts.credit_margin",
+            "trade_rl.simulation.product_accounts.credit_reservation",
+            "trade_rl.simulation.product_accounts.credit_event",
+            "trade_rl.data",
+            "trade_rl.evaluation",
+            "trade_rl.strategies",
+            "trade_rl.integrations",
+        )
+    )
+    for name in ("credit_margin.py", "credit_event.py", "credit_reservation.py"):
+        assert (
+            "trade_rl.simulation.product_accounts.credit_borrowing"
+            in collect_imports(directory / name)
+        )

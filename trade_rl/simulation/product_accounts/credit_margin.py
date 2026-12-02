@@ -1,6 +1,7 @@
 """Explicit local credit limits around the existing exact cash-credit ledger.
 
-Borrowing authority is a static, caller-pinned policy, not a venue approval.
+Borrowing authority is a caller-pinned static policy with optional current
+observed lending constraints, not a venue approval.
 The ledger remains the sole owner of assets, liabilities, fees and interest.
 Marks/accrual may expose a breach; only voluntary admissions are gated.
 """
@@ -23,6 +24,9 @@ from trade_rl.simulation.product_accounts._values import (
     symbol,
 )
 from trade_rl.simulation.product_accounts.credit import CreditAccount
+from trade_rl.simulation.product_accounts.credit_borrowing import (
+    CreditBorrowingObservation,
+)
 
 _POLICY_SCHEMA = "local_cash_credit_limits_v1"
 _STATE_SCHEMA = "local_cash_credit_margin_account_v1"
@@ -56,9 +60,12 @@ class CreditLimitPolicy:
     limits: tuple[CreditAssetLimit, ...]  # same ordered roster as the ledger
     max_debt_to_equity: Fraction
     source_digest: str
+    dynamic_borrowing: bool = False
 
     def __post_init__(self) -> None:
         symbol(self.quote_currency)
+        if type(self.dynamic_borrowing) is not bool:
+            raise ValueError("credit borrowing mode must be native bool")
         roster(self.limits, CreditAssetLimit, field="credit limits")
         if (
             len(self.limits) < 2
@@ -72,13 +79,17 @@ class CreditLimitPolicy:
         require_sha256(self.source_digest, field="credit limit source digest")
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": _POLICY_SCHEMA,
             "quote_currency": self.quote_currency,
             "limits": [row.payload() for row in self.limits],
             "max_debt_to_equity": str(self.max_debt_to_equity),
             "source_digest": self.source_digest,
         }
+        if self.dynamic_borrowing:
+            payload["schema"] = "local_cash_credit_dynamic_limits_v1"
+            payload["dynamic_borrowing"] = True
+        return payload
 
     @property
     def digest(self) -> str:
@@ -86,6 +97,10 @@ class CreditLimitPolicy:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> CreditLimitPolicy:
+        dynamic = (
+            type(value) is dict
+            and value.get("schema") == "local_cash_credit_dynamic_limits_v1"
+        )
         p = record(
             value,
             {
@@ -94,10 +109,13 @@ class CreditLimitPolicy:
                 "limits",
                 "max_debt_to_equity",
                 "source_digest",
-            },
+            }
+            | ({"dynamic_borrowing"} if dynamic else set()),
             field="credit limit policy",
         )
-        if type(p["schema"]) is not str or p["schema"] != _POLICY_SCHEMA:
+        if (dynamic and p["dynamic_borrowing"] is not True) or (
+            not dynamic and p["schema"] != _POLICY_SCHEMA
+        ):
             raise ValueError("unsupported credit limit policy schema")
         policy = cls(
             symbol(p["quote_currency"]),
@@ -107,6 +125,7 @@ class CreditLimitPolicy:
             ),
             fraction(p["max_debt_to_equity"], "debt/equity limit"),
             p["source_digest"],
+            dynamic,
         )
         require_payload(policy.payload(), value, expected_digest)
         return policy
@@ -116,6 +135,7 @@ class CreditLimitPolicy:
 class CreditMarginAccount:
     account: CreditAccount
     policy: CreditLimitPolicy
+    borrowing: CreditBorrowingObservation | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -127,14 +147,25 @@ class CreditMarginAccount:
             b.asset for b in self.account.balances
         ) != tuple(row.asset for row in self.policy.limits):
             raise ValueError("credit policy asset roster differs from account")
+        if self.policy.dynamic_borrowing != (self.borrowing is not None):
+            raise ValueError("credit observed borrowing mode differs from policy")
+        if self.borrowing is not None and (
+            type(self.borrowing) is not CreditBorrowingObservation
+            or self.borrowing.assets != tuple(b.asset for b in self.account.balances)
+        ):
+            raise ValueError("credit borrowing observation roster differs")
         # Breached states are valid observations and must survive restore.
         _ = self._deficits()
 
     @classmethod
     def open(
-        cls, account: CreditAccount, *, policy: CreditLimitPolicy
+        cls,
+        account: CreditAccount,
+        *,
+        policy: CreditLimitPolicy,
+        borrowing: CreditBorrowingObservation | None = None,
     ) -> CreditMarginAccount:
-        state = cls(account, policy)
+        state = cls(account, policy, borrowing)
         if not state.within_limits:
             raise ValueError("opening account exceeds credit limits")
         return state
@@ -187,7 +218,31 @@ class CreditMarginAccount:
             return after
         raise CreditAdmissionError("transition exceeds credit limits")
 
+    @property
+    def borrow_headroom_units(self) -> tuple[Fraction, ...]:
+        """Gross native debt headroom; aggregate admission still applies."""
+        static = tuple(row.max_debt_units for row in self.policy.limits)
+        caps = (
+            static
+            if self.borrowing is None
+            else tuple(
+                min(a, b)
+                for a, b in zip(static, self.borrowing.max_debt_units, strict=True)
+            )
+        )
+        return tuple(
+            amount(max(ZERO, cap - b.debt), "credit debt headroom", nonnegative=True)
+            for cap, b in zip(caps, self.account.balances, strict=True)
+        )
+
+    def borrowing_allowed(self, asset: str, quantity: Fraction) -> bool:
+        return self.borrowing is None or self.borrowing.allows(asset, quantity)
+
     def borrow(self, asset: str, quantity: Fraction) -> CreditMarginAccount:
+        if self.borrowing is not None:
+            raise CreditAdmissionError(
+                "dynamic borrowing requires an attributed actual trade"
+            )
         return self._admit(self.account.borrow(asset, quantity), borrowed=True)
 
     def repay(self, asset: str, quantity: Fraction) -> CreditMarginAccount:
@@ -200,8 +255,21 @@ class CreditMarginAccount:
             self, account=self.account.accrue(asset, annual_rate, elapsed_years)
         )
 
-    def mark(self, marks: tuple[Fraction, ...]) -> CreditMarginAccount:
-        return replace(self, account=self.account.mark(marks))
+    def mark(
+        self,
+        marks: tuple[Fraction, ...],
+        *,
+        borrowing: CreditBorrowingObservation | None = None,
+    ) -> CreditMarginAccount:
+        if self.policy.dynamic_borrowing != (borrowing is not None):
+            raise ValueError("new credit mark requires the declared borrowing mode")
+        if borrowing is not None and (
+            type(borrowing) is not CreditBorrowingObservation
+            or self.borrowing is None
+            or borrowing.index <= self.borrowing.index
+        ):
+            raise ValueError("borrowing observation must advance with the mark")
+        return replace(self, account=self.account.mark(marks), borrowing=borrowing)
 
     def trade(
         self,
@@ -233,6 +301,17 @@ class CreditMarginAccount:
         quote_shortfall = max(ZERO, -quote_change - quote.free)
         if not auto_borrow and (base_shortfall or quote_shortfall):
             raise CreditAdmissionError("insufficient asset balance for credit trade")
+        if self.borrowing is not None and (base_shortfall or quote_shortfall):
+            if not self.borrowing_allowed(base_asset, quantity):
+                raise CreditAdmissionError(
+                    "new borrowing disabled for credit trade direction"
+                )
+            headroom = self.borrow_headroom_units
+            base_index = self.borrowing.assets.index(base_asset)
+            if base_shortfall > headroom[base_index] or quote_shortfall > headroom[0]:
+                raise CreditAdmissionError(
+                    "new borrowing exceeds observed debt headroom"
+                )
         candidate = self.account
         borrowed = False
         if auto_borrow:
@@ -257,13 +336,18 @@ class CreditMarginAccount:
         return self._admit(candidate, borrowed=borrowed)
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": _STATE_SCHEMA,
             "policy": self.policy.payload(),
             "policy_digest": self.policy.digest,
             "account": self.account.payload(),
             "account_digest": self.account.digest,
         }
+        if self.borrowing is not None:
+            payload["schema"] = "local_cash_credit_dynamic_margin_account_v1"
+            payload["borrowing"] = self.borrowing.payload()
+            payload["borrowing_digest"] = self.borrowing.digest
+        return payload
 
     @property
     def digest(self) -> str:
@@ -273,12 +357,17 @@ class CreditMarginAccount:
     def from_payload(
         cls, value: object, *, expected_digest: str, expected_policy_digest: str
     ) -> CreditMarginAccount:
+        dynamic = (
+            type(value) is dict
+            and value.get("schema") == "local_cash_credit_dynamic_margin_account_v1"
+        )
         p = record(
             value,
-            {"schema", "policy", "policy_digest", "account", "account_digest"},
+            {"schema", "policy", "policy_digest", "account", "account_digest"}
+            | ({"borrowing", "borrowing_digest"} if dynamic else set()),
             field="credit margin account",
         )
-        if type(p["schema"]) is not str or p["schema"] != _STATE_SCHEMA:
+        if not dynamic and p["schema"] != _STATE_SCHEMA:
             raise ValueError("unsupported credit margin account schema")
         if (
             type(expected_policy_digest) is not str
@@ -292,6 +381,13 @@ class CreditMarginAccount:
         account = CreditAccount.from_payload(
             p["account"], expected_digest=p["account_digest"]
         )
-        state = cls(account, policy)
+        observation = (
+            CreditBorrowingObservation.from_payload(
+                p["borrowing"], expected_digest=p["borrowing_digest"]
+            )
+            if dynamic
+            else None
+        )
+        state = cls(account, policy, observation)
         require_payload(state.payload(), value, expected_digest)
         return state

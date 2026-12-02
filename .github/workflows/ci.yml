@@ -327,7 +327,7 @@ jobs:
         run: uv sync --extra dev --extra train-sb3 --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
 
       - name: Require actual dedicated PostgreSQL PPO tests
         shell: bash
@@ -359,6 +359,10 @@ jobs:
           assert len(credit_study) == 1, "credit Study actual PPO test missing"
           assert not any(credit_study[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit Study actual PPO test did not pass"
           print("Credit seed Study: passed, no skips")
+          dynamic_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_dynamic_published" and case.attrib.get("name") == "test_real_dynamic_credit_published_ppo_bundle_and_replay"]
+          assert len(dynamic_credit) == 1, "dynamic credit actual PPO test missing"
+          assert not any(dynamic_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "dynamic credit actual PPO test did not pass"
+          print("Dynamic credit PPO: passed, no skips")
           PY
 
 

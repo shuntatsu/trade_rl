@@ -1,0 +1,345 @@
+"""Exact single-quote linear futures wallet; one net position per contract.
+
+No sale proceeds enter the wallet on opening a short. The account is immutable
+and receives proposed realized fill/funding/mark events explicitly. This owner
+does not infer exchange admission, data availability or liquidation execution.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from fractions import Fraction
+
+from trade_rl.artifacts.hashing import content_digest
+from trade_rl.simulation.product_accounts._values import (
+    ONE,
+    ZERO,
+    amount,
+    fraction,
+    record,
+    require_payload,
+    revision,
+    roster,
+    rows,
+    symbol,
+)
+
+_SCHEMA = "linear_futures_account_v1"
+
+
+@dataclass(frozen=True, slots=True)
+class LinearContract:
+    symbol: str
+    multiplier: Fraction  # base units per contract
+    long_leverage: Fraction
+    short_leverage: Fraction
+    maintenance_rate: Fraction
+
+    def __post_init__(self) -> None:
+        symbol(self.symbol)
+        amount(self.multiplier, "contract multiplier", positive=True)
+        for leverage in (self.long_leverage, self.short_leverage):
+            amount(leverage, "leverage", positive=True)
+            if leverage > 10:
+                raise ValueError("leverage must not exceed 10")
+        amount(self.maintenance_rate, "maintenance rate", nonnegative=True)
+        if (
+            self.maintenance_rate > ONE
+            or self.maintenance_rate * max(self.long_leverage, self.short_leverage)
+            > ONE
+        ):
+            raise ValueError("maintenance requirement exceeds initial margin")
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "symbol": self.symbol,
+            "multiplier": str(self.multiplier),
+            "long_leverage": str(self.long_leverage),
+            "short_leverage": str(self.short_leverage),
+            "maintenance_rate": str(self.maintenance_rate),
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> LinearContract:
+        p = record(
+            value,
+            {
+                "symbol",
+                "multiplier",
+                "long_leverage",
+                "short_leverage",
+                "maintenance_rate",
+            },
+            field="linear contract",
+        )
+        return cls(
+            symbol(p["symbol"]),
+            *(
+                fraction(p[key], key)
+                for key in (
+                    "multiplier",
+                    "long_leverage",
+                    "short_leverage",
+                    "maintenance_rate",
+                )
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FuturesPosition:
+    contract: LinearContract
+    quantity: Fraction  # signed contracts
+    entry_price: Fraction | None  # quote per base unit
+    mark_price: Fraction
+    realized_pnl_quote: Fraction = ZERO
+
+    def __post_init__(self) -> None:
+        if type(self.contract) is not LinearContract:
+            raise ValueError("position requires a native linear contract")
+        amount(self.quantity, "position quantity")
+        amount(self.mark_price, "mark price", positive=True)
+        amount(self.realized_pnl_quote, "realized P&L")
+        if self.quantity == 0:
+            if self.entry_price is not None:
+                raise ValueError("flat position must have no entry price")
+        elif self.entry_price is None:
+            raise ValueError("nonflat position requires entry price")
+        else:
+            amount(self.entry_price, "entry price", positive=True)
+        _ = self.mark_notional
+        _ = self.unrealized_pnl_quote
+
+    @property
+    def mark_notional(self) -> Fraction:
+        return amount(
+            self.quantity * self.contract.multiplier * self.mark_price,
+            "marked position notional",
+        )
+
+    @property
+    def unrealized_pnl_quote(self) -> Fraction:
+        if self.entry_price is None:
+            return ZERO
+        return amount(
+            self.quantity
+            * self.contract.multiplier
+            * (self.mark_price - self.entry_price),
+            "unrealized P&L",
+        )
+
+    def _fill(self, quantity: Fraction, price: Fraction) -> FuturesPosition:
+        amount(quantity, "fill quantity")
+        amount(price, "fill price", positive=True)
+        if not quantity:
+            raise ValueError("fill quantity must not be zero")
+        old = self.quantity
+        new = old + quantity
+        realized = self.realized_pnl_quote
+        if old == 0:
+            entry: Fraction | None = price
+        elif old * quantity > 0:
+            assert self.entry_price is not None
+            entry = (abs(old) * self.entry_price + abs(quantity) * price) / abs(new)
+        else:
+            assert self.entry_price is not None
+            closed = min(abs(old), abs(quantity))
+            realized += (
+                (1 if old > 0 else -1)
+                * closed
+                * self.contract.multiplier
+                * (price - self.entry_price)
+            )
+            entry = None if new == 0 else (self.entry_price if old * new > 0 else price)
+        return replace(
+            self, quantity=new, entry_price=entry, realized_pnl_quote=realized
+        )
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "contract": self.contract.payload(),
+            "quantity": str(self.quantity),
+            "entry_price": None if self.entry_price is None else str(self.entry_price),
+            "mark_price": str(self.mark_price),
+            "realized_pnl_quote": str(self.realized_pnl_quote),
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> FuturesPosition:
+        p = record(
+            value,
+            {"contract", "quantity", "entry_price", "mark_price", "realized_pnl_quote"},
+            field="futures position",
+        )
+        return cls(
+            LinearContract.from_payload(p["contract"]),
+            fraction(p["quantity"], "quantity"),
+            None
+            if p["entry_price"] is None
+            else fraction(p["entry_price"], "entry price"),
+            fraction(p["mark_price"], "mark price"),
+            fraction(p["realized_pnl_quote"], "realized P&L"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class FuturesAccount:
+    quote_currency: str
+    initial_wallet_quote: Fraction
+    positions: tuple[FuturesPosition, ...]
+    fees_quote: Fraction = ZERO
+    funding_pnl_quote: Fraction = ZERO
+    revision: int = 0
+
+    def __post_init__(self) -> None:
+        symbol(self.quote_currency)
+        amount(self.initial_wallet_quote, "initial wallet", positive=True)
+        roster(self.positions, FuturesPosition, field="futures positions")
+        if len({p.contract.symbol for p in self.positions}) != len(self.positions):
+            raise ValueError("duplicate futures contract")
+        amount(self.fees_quote, "fees", nonnegative=True)
+        amount(self.funding_pnl_quote, "funding P&L")
+        revision(self.revision)
+        _ = self.wallet_quote
+        _ = self.equity_quote
+
+    @classmethod
+    def open(
+        cls,
+        quote_currency: str,
+        initial_wallet_quote: Fraction,
+        contracts: tuple[LinearContract, ...],
+        marks: tuple[Fraction, ...],
+    ) -> FuturesAccount:
+        roster(contracts, LinearContract, field="contracts")
+        if type(marks) is not tuple or len(marks) != len(contracts):
+            raise ValueError("marks must align with contracts")
+        return cls(
+            quote_currency,
+            initial_wallet_quote,
+            tuple(
+                FuturesPosition(contract, ZERO, None, mark)
+                for contract, mark in zip(contracts, marks, strict=True)
+            ),
+        )
+
+    @property
+    def realized_pnl_quote(self) -> Fraction:
+        return amount(
+            sum((p.realized_pnl_quote for p in self.positions), ZERO),
+            "account realized P&L",
+        )
+
+    @property
+    def unrealized_pnl_quote(self) -> Fraction:
+        return amount(
+            sum((p.unrealized_pnl_quote for p in self.positions), ZERO),
+            "account unrealized P&L",
+        )
+
+    @property
+    def wallet_quote(self) -> Fraction:
+        return amount(
+            self.initial_wallet_quote
+            + self.realized_pnl_quote
+            + self.funding_pnl_quote
+            - self.fees_quote,
+            "wallet",
+        )
+
+    @property
+    def equity_quote(self) -> Fraction:
+        return amount(self.wallet_quote + self.unrealized_pnl_quote, "equity")
+
+    def _index(self, name: str) -> int:
+        symbol(name)
+        for i, p in enumerate(self.positions):
+            if p.contract.symbol == name:
+                return i
+        raise ValueError("unknown futures contract")
+
+    def fill(
+        self, name: str, quantity: Fraction, price: Fraction, fee_quote: Fraction
+    ) -> FuturesAccount:
+        """Book one explicit fill with quote fee, not a proposed order."""
+        amount(fee_quote, "fee", nonnegative=True)
+        i = self._index(name)
+        positions = list(self.positions)
+        positions[i] = positions[i]._fill(quantity, price)
+        return replace(
+            self,
+            positions=tuple(positions),
+            fees_quote=self.fees_quote + fee_quote,
+            revision=self.revision + 1,
+        )
+
+    def mark(self, marks: tuple[Fraction, ...]) -> FuturesAccount:
+        if type(marks) is not tuple or len(marks) != len(self.positions):
+            raise ValueError("marks must align with contracts")
+        return replace(
+            self,
+            positions=tuple(
+                replace(p, mark_price=m)
+                for p, m in zip(self.positions, marks, strict=True)
+            ),
+            revision=self.revision + 1,
+        )
+
+    def fund(self, name: str, event_price: Fraction, rate: Fraction) -> FuturesAccount:
+        p = self.positions[self._index(name)]
+        amount(event_price, "funding event price", positive=True)
+        amount(rate, "funding rate")
+        payment = amount(
+            -p.quantity * p.contract.multiplier * event_price * rate, "funding payment"
+        )
+        return replace(
+            self,
+            funding_pnl_quote=self.funding_pnl_quote + payment,
+            revision=self.revision + 1,
+        )
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": _SCHEMA,
+            "quote_currency": self.quote_currency,
+            "initial_wallet_quote": str(self.initial_wallet_quote),
+            "positions": [p.payload() for p in self.positions],
+            "fees_quote": str(self.fees_quote),
+            "funding_pnl_quote": str(self.funding_pnl_quote),
+            "revision": self.revision,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object, *, expected_digest: str) -> FuturesAccount:
+        p = record(
+            value,
+            {
+                "schema",
+                "quote_currency",
+                "initial_wallet_quote",
+                "positions",
+                "fees_quote",
+                "funding_pnl_quote",
+                "revision",
+            },
+            field="futures account",
+        )
+        if type(p["schema"]) is not str or p["schema"] != _SCHEMA:
+            raise ValueError("unsupported futures account schema")
+        account = cls(
+            symbol(p["quote_currency"]),
+            fraction(p["initial_wallet_quote"], "initial wallet"),
+            tuple(
+                FuturesPosition.from_payload(row)
+                for row in rows(p["positions"], field="positions")
+            ),
+            fraction(p["fees_quote"], "fees"),
+            fraction(p["funding_pnl_quote"], "funding P&L"),
+            revision(p["revision"]),
+        )
+        require_payload(account.payload(), value, expected_digest)
+        return account

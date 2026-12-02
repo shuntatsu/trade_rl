@@ -44,6 +44,18 @@ def _represented(value: Fraction, name: str) -> float:
     return result
 
 
+def _position_margin_requirements(
+    signed_notional: Fraction,
+    long_leverage: Fraction,
+    short_leverage: Fraction,
+    maintenance_rate: Fraction,
+) -> tuple[Fraction, Fraction]:
+    """Common exact position requirement, with distinct long/short terms."""
+    magnitude = abs(signed_notional)
+    leverage = long_leverage if signed_notional >= 0 else short_leverage
+    return magnitude / leverage, magnitude * maintenance_rate
+
+
 @dataclass(frozen=True, slots=True)
 class CrossMarginSnapshot:
     gross_notional: float
@@ -106,8 +118,12 @@ class CrossMarginPolicy:
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             represented_equity = float(cash + raw.sum())
         collateral = min(collateral, _native(represented_equity, "represented equity"))
-        initial = gross / Fraction.from_float(float(self.max_leverage))
-        maintenance = gross * Fraction.from_float(float(self.maintenance_margin_rate))
+        initial, maintenance = _position_margin_requirements(
+            gross,
+            Fraction.from_float(float(self.max_leverage)),
+            Fraction.from_float(float(self.max_leverage)),
+            Fraction.from_float(float(self.maintenance_margin_rate)),
+        )
         available = collateral - initial
         return CrossMarginSnapshot(
             gross_notional=_represented(gross, "gross notional"),

@@ -26,6 +26,14 @@ EXPECTED_ROOT_FILES = {
 
 EXPECTED_PACKAGE_FILES = {
     "orders": {"__init__.py", "model.py", "admission.py", "reconciliation.py"},
+    "product_accounts": {
+        "__init__.py",
+        "_values.py",
+        "futures.py",
+        "credit.py",
+        "reservation.py",
+        "liquidation.py",
+    },
     "stateful": {
         "__init__.py",
         "runtime.py",
@@ -184,3 +192,26 @@ def test_margin_policy_is_an_independent_numeric_authority() -> None:
         )
         for name in imports
     )
+
+
+def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> None:
+    for name in (
+        "_values.py",
+        "futures.py",
+        "credit.py",
+        "reservation.py",
+        "liquidation.py",
+    ):
+        imports = _imported_modules(SIMULATION / "product_accounts" / name)
+        assert not any(
+            module.startswith(
+                (
+                    "trade_rl.simulation.accounting",
+                    "trade_rl.simulation.execution",
+                    "trade_rl.simulation.stateful",
+                    "trade_rl.data",
+                    "trade_rl.integrations",
+                )
+            )
+            for module in imports
+        )

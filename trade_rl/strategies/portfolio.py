@@ -9,6 +9,10 @@ from typing import Protocol
 
 
 def _require_finite_real(value: object, *, name: str) -> None:
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+        return
     if isinstance(value, bool) or not isinstance(value, Real):
         raise TypeError(f"{name} must be a real numeric value")
     try:

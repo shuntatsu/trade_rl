@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
 
@@ -174,6 +174,7 @@ class HyperliquidComparisonPlan:
     expected_implementation_digest: str
     expected_runtime_environment_digest: str
     use_fitted_features: bool = False
+    expected_training_config: SharedPortfolioPPOConfig | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -183,6 +184,10 @@ class HyperliquidComparisonPlan:
             or type(self.config) is not HyperliquidSessionConfig
             or type(self.exposure_grid) is not ExposureActionGrid
             or type(self.use_fitted_features) is not bool
+            or (
+                self.expected_training_config is not None
+                and type(self.expected_training_config) is not SharedPortfolioPPOConfig
+            )
         ):
             raise ValueError(
                 "comparison plan requires native input and policy contracts"
@@ -224,6 +229,10 @@ class HyperliquidComparisonPlan:
         if self.use_fitted_features:
             payload["schema"] = "published_hyperliquid_feature_comparison_plan_v1"
             payload["use_fitted_features"] = True
+        if self.expected_training_config is not None:
+            payload["schema"] = "published_hyperliquid_config_bound_comparison_plan_v1"
+            payload["expected_training_config"] = asdict(self.expected_training_config)
+            payload["use_fitted_features"] = self.use_fitted_features
         return payload
 
     @property
@@ -317,6 +326,7 @@ def run_published_hyperliquid_comparison(
         training_env=training,
         evaluation_env=evaluation,
         expected_evaluation_digest=evaluation.environment_digest,
+        expected_training_config=plan.expected_training_config,
     )
     flat = evaluation.flat_action
     baseline = replay_hyperliquid_actor(

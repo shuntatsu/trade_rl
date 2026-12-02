@@ -1,0 +1,591 @@
+"""Causal offline credit clock, interest, ordinary fills and maintenance events.
+
+Previous observed rates apply to elapsed principal; current rates are for the
+next interval. All monetary changes use the existing immutable credit ledger.
+The local liquidation priority is explicit, not a model of exchange priority.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from fractions import Fraction
+
+from trade_rl._validation import require_sha256
+from trade_rl.artifacts.hashing import content_digest
+from trade_rl.simulation.orders.model import OrderIntent
+from trade_rl.simulation.product_accounts._values import (
+    ONE,
+    ZERO,
+    amount,
+    fraction,
+    record,
+    require_payload,
+    revision,
+    roster,
+    rows,
+    symbol,
+)
+from trade_rl.simulation.product_accounts.credit_liquidation import (
+    CreditLiquidationResult,
+    CreditLiquidationRule,
+    CreditLiquidationSide,
+    _healthy,
+    liquidate_credit,
+)
+from trade_rl.simulation.product_accounts.credit_reservation import (
+    CreditCapacityFillResult,
+    CreditOrderAccount,
+    _remaining,
+)
+from trade_rl.simulation.quantities import exact_quantity
+
+_YEAR_NS = 365 * 86_400 * 1_000_000_000
+
+
+def _pin(value: str, field: str) -> None:
+    if type(value) is not str or value == "0" * 64:
+        raise ValueError(f"{field} requires a native non-null digest")
+    require_sha256(value, field=field)
+
+
+def _rates(value: tuple[Fraction, ...], count: int) -> None:
+    if type(value) is not tuple or len(value) != count:
+        raise ValueError("credit rates require the complete quote-first asset roster")
+    for rate in value:
+        amount(rate, "observed annual borrowing rate", nonnegative=True)
+
+
+@dataclass(frozen=True, slots=True)
+class CreditEventPolicy:
+    """Complete ordered base-asset liquidation rules with one maintenance boundary."""
+
+    rules: tuple[CreditLiquidationRule, ...]
+
+    def __post_init__(self) -> None:
+        roster(self.rules, CreditLiquidationRule, field="credit event rules")
+        first = self.rules[0]
+        if len({r.asset for r in self.rules}) != len(self.rules) or any(
+            r.dataset_id != first.dataset_id
+            or r.reservation_policy_digest != first.reservation_policy_digest
+            or r.minimum_equity_per_debt != first.minimum_equity_per_debt
+            or exact_quantity(float(r.lot_size)) != r.lot_size
+            for r in self.rules
+        ):
+            raise ValueError(
+                "credit event rules differ in identity, maintenance or native lots"
+            )
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_event_policy_v1",
+            "rules": [r.payload() for r in self.rules],
+            "interest_clock": "previous_observed_rate_simple_act365f",
+            "ordering": "mark_expire_accrue_maintenance_then_roster_fills_recheck",
+            "liquidation_priority": "largest_coverable_net_debt_then_largest_sellable_net_asset_roster_ties",
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object, *, expected_digest: str) -> CreditEventPolicy:
+        p = record(
+            value,
+            {"schema", "rules", "interest_clock", "ordering", "liquidation_priority"},
+            field="credit event policy",
+        )
+        policy = cls(
+            tuple(
+                CreditLiquidationRule.from_payload(r, expected_digest=content_digest(r))
+                for r in rows(p["rules"], field="credit event rules")
+            )
+        )
+        require_payload(policy.payload(), value, expected_digest)
+        return policy
+
+    def validate_account(self, account: CreditOrderAccount) -> None:
+        if type(account) is not CreditOrderAccount:
+            raise ValueError("credit event requires native order account")
+        if tuple(b.asset for b in account.credit.account.balances[1:]) != tuple(
+            r.asset for r in self.rules
+        ) or any(
+            r.dataset_id != account.dataset_id
+            or r.reservation_policy_digest != account.policy_digest
+            or r.minimum_equity_per_debt * account.credit.policy.max_debt_to_equity
+            >= ONE
+            or not r.valid_from_index <= account.mark_index < r.valid_until_index
+            for r in self.rules
+        ):
+            raise ValueError(
+                "credit event policy differs from account roster, time or limits"
+            )
+        for order in account.order_book.active_orders:
+            lot = self.rules[order.intent.symbol_index].lot_size
+            if (_remaining(order) / lot).denominator != 1 or (
+                exact_quantity(order.intent.requested_quantity) / lot
+            ).denominator != 1:
+                raise ValueError("pending credit quantity must be native lot aligned")
+
+
+@dataclass(frozen=True, slots=True)
+class CreditMarketRow:
+    asset: str
+    mark_price: Fraction
+    buy_price: Fraction
+    sell_price: Fraction
+    executable_quantity: Fraction
+    taker_fee_rate: Fraction
+
+    def __post_init__(self) -> None:
+        symbol(self.asset)
+        for price in (self.mark_price, self.buy_price, self.sell_price):
+            amount(price, "credit observed price", positive=True)
+        if not self.sell_price <= self.mark_price <= self.buy_price:
+            raise ValueError("credit executable prices must straddle the mark")
+        amount(self.executable_quantity, "credit event capacity", nonnegative=True)
+        amount(self.taker_fee_rate, "credit ordinary fee rate", nonnegative=True)
+        if self.taker_fee_rate > ONE:
+            raise ValueError("credit ordinary fee rate exceeds one")
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "asset": self.asset,
+            "mark_price": str(self.mark_price),
+            "buy_price": str(self.buy_price),
+            "sell_price": str(self.sell_price),
+            "executable_quantity": str(self.executable_quantity),
+            "taker_fee_rate": str(self.taker_fee_rate),
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> CreditMarketRow:
+        p = record(
+            value,
+            {
+                "asset",
+                "mark_price",
+                "buy_price",
+                "sell_price",
+                "executable_quantity",
+                "taker_fee_rate",
+            },
+            field="credit market row",
+        )
+        return cls(
+            symbol(p["asset"]),
+            *(
+                fraction(p[k], k)
+                for k in (
+                    "mark_price",
+                    "buy_price",
+                    "sell_price",
+                    "executable_quantity",
+                    "taker_fee_rate",
+                )
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CreditMarketEvent:
+    dataset_id: str
+    policy_digest: str
+    source_sha256: str
+    index: int
+    timestamp_ns: int
+    available_at_ns: int
+    rows: tuple[CreditMarketRow, ...]
+    next_annual_rates: tuple[Fraction, ...]
+
+    def __post_init__(self) -> None:
+        for key in ("dataset_id", "policy_digest", "source_sha256"):
+            _pin(getattr(self, key), key)
+        revision(self.index)
+        revision(self.timestamp_ns)
+        revision(self.available_at_ns)
+        if self.available_at_ns > self.timestamp_ns:
+            raise ValueError(
+                "credit event information is not available at its timestamp"
+            )
+        roster(self.rows, CreditMarketRow, field="credit market roster")
+        if len({r.asset for r in self.rows}) != len(self.rows):
+            raise ValueError("duplicate credit market asset")
+        _rates(self.next_annual_rates, len(self.rows) + 1)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_market_event_v1",
+            "dataset_id": self.dataset_id,
+            "policy_digest": self.policy_digest,
+            "source_sha256": self.source_sha256,
+            "index": self.index,
+            "timestamp_ns": self.timestamp_ns,
+            "available_at_ns": self.available_at_ns,
+            "rows": [r.payload() for r in self.rows],
+            "next_annual_rates": [str(r) for r in self.next_annual_rates],
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object, *, expected_digest: str) -> CreditMarketEvent:
+        p = record(
+            value,
+            {
+                "schema",
+                "dataset_id",
+                "policy_digest",
+                "source_sha256",
+                "index",
+                "timestamp_ns",
+                "available_at_ns",
+                "rows",
+                "next_annual_rates",
+            },
+            field="credit market event",
+        )
+        event = cls(
+            p["dataset_id"],
+            p["policy_digest"],
+            p["source_sha256"],
+            revision(p["index"]),
+            revision(p["timestamp_ns"]),
+            revision(p["available_at_ns"]),
+            tuple(
+                CreditMarketRow.from_payload(r)
+                for r in rows(p["rows"], field="credit market rows")
+            ),
+            tuple(
+                fraction(r, "next rate")
+                for r in rows(p["next_annual_rates"], field="credit rates")
+            ),
+        )
+        require_payload(event.payload(), value, expected_digest)
+        return event
+
+
+@dataclass(frozen=True, slots=True)
+class CreditEventState:
+    """An observed account, clock anchor and rates already known for the next interval."""
+
+    account: CreditOrderAccount
+    policy: CreditEventPolicy
+    timestamp_ns: int
+    annual_rates: tuple[Fraction, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.policy) is not CreditEventPolicy:
+            raise ValueError("credit event state requires native policy")
+        self.policy.validate_account(self.account)
+        revision(self.timestamp_ns)
+        _rates(self.annual_rates, len(self.account.credit.account.balances))
+
+    @classmethod
+    def open(
+        cls,
+        account: CreditOrderAccount,
+        *,
+        policy: CreditEventPolicy,
+        expected_policy_digest: str,
+        timestamp_ns: int,
+        annual_rates: tuple[Fraction, ...],
+    ) -> CreditEventState:
+        _pin(expected_policy_digest, "credit event policy")
+        if (
+            type(policy) is not CreditEventPolicy
+            or policy.digest != expected_policy_digest
+        ):
+            raise ValueError("credit event policy digest mismatch")
+        return cls(account, policy, timestamp_ns, annual_rates)
+
+    def reserve(
+        self,
+        intent: OrderIntent,
+        *,
+        price_bound: Fraction,
+        fee_rate_ceiling: Fraction,
+        auto_borrow: bool = False,
+        auto_repay: bool = False,
+    ) -> CreditEventState:
+        self.account._validate_intent(intent)
+        if (
+            exact_quantity(intent.requested_quantity)
+            / self.policy.rules[intent.symbol_index].lot_size
+        ).denominator != 1:
+            raise ValueError("credit order quantity must be native lot aligned")
+        return replace(
+            self,
+            account=self.account.reserve(
+                intent,
+                price_bound=price_bound,
+                fee_rate_ceiling=fee_rate_ceiling,
+                auto_borrow=auto_borrow,
+                auto_repay=auto_repay,
+            ),
+        )
+
+    def cancel(self, order_id: str) -> CreditEventState:
+        return replace(
+            self,
+            account=self.account.cancel(
+                order_id, processing_index=self.account.mark_index
+            ),
+        )
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_event_state_v1",
+            "account": self.account.payload(),
+            "account_digest": self.account.digest,
+            "policy_digest": self.policy.digest,
+            "timestamp_ns": self.timestamp_ns,
+            "annual_rates": [str(r) for r in self.annual_rates],
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(
+        cls,
+        value: object,
+        *,
+        expected_digest: str,
+        policy: CreditEventPolicy,
+        expected_policy_digest: str,
+    ) -> CreditEventState:
+        p = record(
+            value,
+            {
+                "schema",
+                "account",
+                "account_digest",
+                "policy_digest",
+                "timestamp_ns",
+                "annual_rates",
+            },
+            field="credit event state",
+        )
+        if (
+            type(policy) is not CreditEventPolicy
+            or policy.digest != expected_policy_digest
+            or p["policy_digest"] != expected_policy_digest
+        ):
+            raise ValueError("credit event state policy digest mismatch")
+        account = CreditOrderAccount.from_payload(
+            p["account"],
+            expected_digest=p["account_digest"],
+            expected_policy_digest=policy.rules[0].reservation_policy_digest,
+        )
+        state = cls.open(
+            account,
+            policy=policy,
+            expected_policy_digest=expected_policy_digest,
+            timestamp_ns=revision(p["timestamp_ns"]),
+            annual_rates=tuple(
+                fraction(r, "observed annual rate")
+                for r in rows(p["annual_rates"], field="credit rates")
+            ),
+        )
+        require_payload(state.payload(), value, expected_digest)
+        return state
+
+
+@dataclass(frozen=True, slots=True)
+class CreditEventResult:
+    before_digest: str
+    event_digest: str
+    elapsed_years: Fraction
+    interest_units: tuple[Fraction, ...]
+    expired_order_ids: tuple[str, ...]
+    fills: tuple[CreditCapacityFillResult, ...]
+    liquidation: CreditLiquidationResult | None
+    remaining_capacity: tuple[Fraction, ...]
+    net_equity_delta_quote: Fraction
+    after: CreditEventState
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_event_receipt_v1",
+            "before_digest": self.before_digest,
+            "event_digest": self.event_digest,
+            "after_digest": self.after.digest,
+            "elapsed_years": str(self.elapsed_years),
+            "interest_units": [str(q) for q in self.interest_units],
+            "expired_order_ids": list(self.expired_order_ids),
+            "fills": [r.payload() for r in self.fills],
+            "liquidation": None
+            if self.liquidation is None
+            else self.liquidation.payload(),
+            "remaining_capacity": [str(q) for q in self.remaining_capacity],
+            "net_equity_delta_quote": str(self.net_equity_delta_quote),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
+def _liquidation_leg(
+    account: CreditOrderAccount,
+    policy: CreditEventPolicy,
+    market: tuple[CreditMarketRow, ...],
+    capacity: list[Fraction],
+) -> tuple[int, CreditLiquidationSide]:
+    """Rank executable net debt covers, then net collateral sales; stable roster ties.
+
+    Account liquidation itself owns the same-asset sweep and actual fill. The
+    projected free/debt after the sweep is used only to choose an executable leg.
+    """
+    balances = account.credit.account.balances
+    quote = balances[0]
+    cash = max(ZERO, quote.free - quote.debt)
+    covers: list[tuple[Fraction, int]] = []
+    sales: list[tuple[Fraction, int]] = []
+    for i, (b, rule, row, available) in enumerate(
+        zip(balances[1:], policy.rules, market, capacity, strict=True)
+    ):
+        net_debt = max(ZERO, b.debt - b.free)
+        net_free = max(ZERO, b.free - b.debt)
+        fee = rule.execution_fee_rate + rule.liquidation_fee_rate
+        affordable = cash / (row.buy_price * (ONE + fee))
+        if min(net_debt, available, affordable) >= rule.lot_size:
+            covers.append((net_debt * row.mark_price, i))
+        if min(net_free, available) >= rule.lot_size:
+            sales.append((net_free * row.mark_price, i))
+    if covers:
+        return max(covers, key=lambda v: (v[0], -v[1]))[1], "buy_to_cover"
+    if sales:
+        return max(sales, key=lambda v: (v[0], -v[1]))[1], "sell_collateral"
+    # No executable leg: still let the canonical transition cancel reservations
+    # and sweep same-asset funds, with zero capacity, rather than invent a fill.
+    return 0, "buy_to_cover"
+
+
+def advance_credit_event(
+    before: CreditEventState,
+    event: CreditMarketEvent,
+    *,
+    expected_event_digest: str,
+) -> CreditEventResult:
+    """One pure observed transition, with interest and maintenance before orders."""
+    _pin(expected_event_digest, "credit market event")
+    if type(before) is not CreditEventState or type(event) is not CreditMarketEvent:
+        raise ValueError("credit event requires native state and observation")
+    if (
+        event.digest != expected_event_digest
+        or event.dataset_id != before.account.dataset_id
+        or event.policy_digest != before.policy.digest
+        or event.index != before.account.mark_index + 1
+        or event.timestamp_ns <= before.timestamp_ns
+        or tuple(r.asset for r in event.rows)
+        != tuple(r.asset for r in before.policy.rules)
+    ):
+        raise ValueError("credit event identity, clock or ordered roster differs")
+    if any(
+        not r.valid_from_index <= event.index < r.valid_until_index
+        for r in before.policy.rules
+    ):
+        raise ValueError("credit event falls outside pinned rule validity")
+    elapsed = amount(
+        Fraction(event.timestamp_ns - before.timestamp_ns, _YEAR_NS),
+        "credit elapsed ACT/365F",
+        positive=True,
+    )
+    state = before.account.mark(
+        tuple(r.mark_price for r in event.rows), processing_index=event.index
+    )
+    active = {o.order_id for o in state.order_book.active_orders}
+    expired = tuple(
+        o.order_id
+        for o in before.account.order_book.active_orders
+        if o.order_id not in active
+    )
+    charges = []
+    for b, rate in zip(state.credit.account.balances, before.annual_rates, strict=True):
+        charges.append(
+            amount(
+                b.principal * rate * elapsed,
+                "elapsed credit interest",
+                nonnegative=True,
+            )
+        )
+        state = state.accrue(b.asset, rate, elapsed, processing_index=event.index)
+    capacity = [r.executable_quantity for r in event.rows]
+    fills = []
+    threshold = before.policy.rules[0]
+    # Maintenance takes precedence over voluntary fills, even if an earlier
+    # order would have happened to reduce debt. No look-ahead into new decisions.
+    for i, (row, rule) in enumerate(zip(event.rows, before.policy.rules, strict=True)):
+        if not _healthy(state.credit.account, threshold):
+            break
+        active_orders = state.order_book.active_for_symbol(i)
+        if not active_orders:
+            continue
+        order = active_orders[0]
+        if order.intent.eligible_index > event.index:
+            continue
+        fill = state.fill_available(
+            order.order_id,
+            price=row.buy_price if _remaining(order) > ZERO else row.sell_price,
+            fee_rate=row.taker_fee_rate,
+            lot_size=rule.lot_size,
+            max_executable_quantity=capacity[i],
+            processing_index=event.index,
+        )
+        fills.append(fill)
+        capacity[i] -= abs(fill.filled_quantity)
+        state = fill.after
+    liquidation = None
+    if not _healthy(state.credit.account, threshold):
+        i, side = _liquidation_leg(state, before.policy, event.rows, capacity)
+        row, rule = event.rows[i], before.policy.rules[i]
+        liquidation = liquidate_credit(
+            state,
+            rule,
+            expected_rule_digest=rule.digest,
+            side=side,
+            price=row.buy_price if side == "buy_to_cover" else row.sell_price,
+            max_executable_quantity=capacity[i],
+            processing_index=event.index,
+        )
+        capacity[i] -= abs(liquidation.filled_quantity)
+        state = liquidation.after
+    after = CreditEventState(
+        state, before.policy, event.timestamp_ns, event.next_annual_rates
+    )
+    delta = amount(
+        state.credit.account.equity_quote - before.account.credit.account.equity_quote,
+        "credit event equity delta",
+    )
+    return CreditEventResult(
+        before.digest,
+        event.digest,
+        elapsed,
+        tuple(charges),
+        expired,
+        tuple(fills),
+        liquidation,
+        tuple(capacity),
+        delta,
+        after,
+    )
+
+
+def verify_credit_event(
+    before: CreditEventState,
+    event: CreditMarketEvent,
+    value: object,
+    *,
+    expected_event_digest: str,
+    expected_digest: str,
+) -> CreditEventResult:
+    result = advance_credit_event(
+        before, event, expected_event_digest=expected_event_digest
+    )
+    require_payload(result.payload(), value, expected_digest)
+    return result

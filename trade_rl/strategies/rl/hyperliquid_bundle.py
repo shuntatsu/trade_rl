@@ -33,6 +33,19 @@ from trade_rl.simulation.product_accounts._values import record
 from trade_rl.strategies.rl.hyperliquid_env import (
     HyperliquidPortfolioGymEnv,
 )
+from trade_rl.strategies.rl.hyperliquid_optimizer_lineage import (
+    MAX_LINEAGE_BYTES,
+    ActorFact,
+    training_state,
+    validate_lineage_budget,
+    verify_optimizer_lineage,
+)
+from trade_rl.strategies.rl.hyperliquid_optimizer_lineage import (
+    observation_digest as _observation_digest,
+)
+from trade_rl.strategies.rl.hyperliquid_optimizer_recorder import (
+    OptimizerLineageRecorder,
+)
 from trade_rl.strategies.rl.hyperliquid_replay import (
     HyperliquidPolicyReplay,
     replay_hyperliquid_actor,
@@ -40,12 +53,12 @@ from trade_rl.strategies.rl.hyperliquid_replay import (
 from trade_rl.strategies.rl.portfolio_inference_bundle import _space_descriptor
 from trade_rl.strategies.rl.portfolio_training import SharedPortfolioPPOConfig
 
-_SCHEMA = "hyperliquid_product_ppo_bundle_v1"
+_SCHEMA = "hyperliquid_product_ppo_bundle_v2"
 _MAX_METADATA = 4 * 1024 * 1024
 _MAX_JOURNAL = 64 * 1024 * 1024
 _MAX_CHECKPOINT = 128 * 1024 * 1024
 _MAX_STEPS = 100_000
-_MEMBERS = {"manifest.json", "journal.jsonl", "policy.zip"}
+_MEMBERS = {"manifest.json", "journal.jsonl", "policy.zip", "lineage.jsonl"}
 # Explicit relevant implementation owners, not an attestation of the whole
 # process, installed binaries, or all transitive Python dependencies.
 _SOURCE_MODULES = (
@@ -76,8 +89,19 @@ _SOURCE_MODULES = (
     "trade_rl.strategies.rl.hyperliquid_env",
     "trade_rl.strategies.rl.hyperliquid_replay",
     "trade_rl.strategies.rl.hyperliquid_bundle",
+    "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+    "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
     "trade_rl.strategies.rl.portfolio_inference_bundle",
     "trade_rl.strategies.rl.portfolio_training",
+    # Bind the actual installed source owners of the observed call boundaries.
+    "stable_baselines3.ppo.ppo",
+    "stable_baselines3.common.on_policy_algorithm",
+    "stable_baselines3.common.buffers",
+    "stable_baselines3.common.policies",
+    "stable_baselines3.common.distributions",
+    "stable_baselines3.common.vec_env.dummy_vec_env",
+    "torch.optim.adam",
+    "torch.optim.optimizer",
 )
 
 
@@ -134,10 +158,6 @@ def _spaces(env: HyperliquidPortfolioGymEnv) -> dict[str, object]:
     }
 
 
-def _observation_digest(observation: np.ndarray) -> str:
-    return hashlib.sha256(np.asarray(observation, dtype="<f4").tobytes()).hexdigest()
-
-
 def _row(
     *,
     episode: int,
@@ -180,6 +200,7 @@ class _JournalEnv(gym.Wrapper):
         self.actor_steps = 0
         self.completed_episodes = 0
         self.bytes_written = 0
+        self.latest_fact: ActorFact | None = None
 
     def reset(
         self, *, seed: int | None = None, options: dict[str, object] | None = None
@@ -192,6 +213,11 @@ class _JournalEnv(gym.Wrapper):
         self._step = 0
         self._closed_episode = False
         return observation, info
+
+    def current_observation_digest(self) -> str:
+        if self._observation is None:
+            raise RuntimeError("product journal requires a reset")
+        return _observation_digest(self._observation)
 
     def step(
         self, action: object
@@ -221,6 +247,7 @@ class _JournalEnv(gym.Wrapper):
         ):
             raise ValueError("product PPO journal exceeds its bounded size")
         self._stream.write(encoded)
+        self.latest_fact = ActorFact.from_row(self.actor_steps, row)
         self.bytes_written += len(encoded)
         self.actor_steps += 1
         self._step += 1
@@ -245,6 +272,7 @@ def _bounded_config(config: SharedPortfolioPPOConfig) -> None:
         or config.total_timesteps > _MAX_STEPS
     ):
         raise ValueError("product PPO requires a native bounded training config")
+    validate_lineage_budget(config)
 
 
 def _validate_model(
@@ -297,13 +325,15 @@ def _checkpoint_binding(manifest: dict[str, Any]) -> str:
     """Bind saved model metadata to its original training context and journal."""
     return content_digest(
         {
-            "schema": "hyperliquid_ppo_checkpoint_binding_v1",
+            "schema": "hyperliquid_ppo_checkpoint_binding_v2",
             "training_environment_digest": manifest["training_environment_digest"],
             "semantics": manifest["semantics"],
             "spaces": manifest["spaces"],
             "config": manifest["config"],
             "source_runtime": manifest["source_runtime"],
             "journal": manifest["journal"],
+            "lineage": manifest["lineage"],
+            "final_training_state": manifest["final_training_state"],
             "actor_steps": manifest["actor_steps"],
             "completed_episodes": manifest["completed_episodes"],
             "optimizer_steps": manifest["optimizer_steps"],
@@ -365,17 +395,17 @@ def fit_hyperliquid_ppo_bundle(
                 },
                 verbose=0,
             )
-            optimizer_steps = 0
-
-            def after_optimizer(*_args: object, **_kwargs: object) -> None:
-                nonlocal optimizer_steps
-                optimizer_steps += 1
-
-            hook = model.policy.optimizer.register_step_post_hook(after_optimizer)
-            try:
-                model.learn(total_timesteps=config.total_timesteps)
-            finally:
-                hook.remove()
+            with (staging / "lineage.jsonl").open("xb") as lineage:
+                with OptimizerLineageRecorder(
+                    model,
+                    lineage,
+                    config,
+                    lambda: wrapped.latest_fact,
+                    wrapped.current_observation_digest,
+                ) as recorder:
+                    model.learn(total_timesteps=config.total_timesteps)
+                    final_state = recorder.finish()
+                    optimizer_steps = recorder.optimizer_steps
             if (
                 wrapped.actor_steps != config.total_timesteps
                 or wrapped.completed_episodes < 1
@@ -397,11 +427,13 @@ def fit_hyperliquid_ppo_bundle(
             "config": asdict(config),
             "source_runtime": source_runtime,
             "journal": _member(staging / "journal.jsonl", max_bytes=_MAX_JOURNAL),
+            "lineage": _member(staging / "lineage.jsonl", max_bytes=MAX_LINEAGE_BYTES),
+            "final_training_state": final_state,
             "actor_steps": wrapped.actor_steps,
             "completed_episodes": wrapped.completed_episodes,
             "optimizer_steps": optimizer_steps,
         }
-        _verify_journal(staging, manifest, env, config)
+        _verify_training_evidence(staging, manifest, env, config)
         # SB3 stores ordinary model metadata alongside parameters. The external
         # manifest pin remains the trust boundary for pickle deserialization.
         model._trade_rl_product_checkpoint_binding = _checkpoint_binding(manifest)
@@ -450,7 +482,8 @@ def _verify_journal(
     manifest: dict[str, Any],
     env: HyperliquidPortfolioGymEnv,
     config: SharedPortfolioPPOConfig,
-) -> None:
+) -> list[ActorFact]:
+    facts: list[ActorFact] = []
     digest, size = _member_contract(manifest["journal"], max_bytes=_MAX_JOURNAL)
     raw = read_verified_bytes(
         root / "journal.jsonl",
@@ -489,6 +522,7 @@ def _verify_journal(
         )
         if canonical_json_bytes(actual) != line:
             raise ValueError("product PPO journal replay differs from receipt")
+        facts.append(ActorFact.from_row(index, actual))
         obs = after
         step += 1
         if terminated:
@@ -499,6 +533,30 @@ def _verify_journal(
                 obs, _ = replay.reset(seed=config.reset_seed)
     if completed < 1 or completed != manifest["completed_episodes"]:
         raise ValueError("product PPO journal settled episode count mismatch")
+    return facts
+
+
+def _verify_training_evidence(
+    root: Path,
+    manifest: dict[str, Any],
+    env: HyperliquidPortfolioGymEnv,
+    config: SharedPortfolioPPOConfig,
+) -> None:
+    facts = _verify_journal(root, manifest, env, config)
+    digest, size = _member_contract(manifest["lineage"], max_bytes=MAX_LINEAGE_BYTES)
+    raw = read_verified_bytes(
+        root / "lineage.jsonl",
+        expected_digest=digest,
+        expected_size_bytes=size,
+        field="optimizer lineage",
+    )
+    verify_optimizer_lineage(
+        raw,
+        facts,
+        config,
+        expected_optimizer_steps=manifest["optimizer_steps"],
+        expected_final_state=manifest["final_training_state"],
+    )
 
 
 def _load_policy(path: Path) -> Any:
@@ -538,21 +596,27 @@ class HyperliquidFrozenPolicy:
         )
 
 
-def load_hyperliquid_ppo_bundle(
+def _verify_bundle_inputs(
     root: Path,
     *,
     expected_digest: str,
     training_env: HyperliquidPortfolioGymEnv,
     evaluation_env: HyperliquidPortfolioGymEnv,
     expected_evaluation_digest: str,
-) -> HyperliquidFrozenPolicy:
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> tuple[dict[str, Any], SharedPortfolioPPOConfig, str, int]:
     """Verify both contexts and replay the training journal before deserialization."""
     _pin(expected_digest, field="manifest")
     _pinned_env(evaluation_env, expected_evaluation_digest)
     root = Path(root)
     if root.is_symlink() or root.is_junction() or not root.is_dir():
         raise ValueError("product PPO bundle must be a regular directory")
-    if {p.name for p in root.iterdir()} != _MEMBERS:
+    members = {p.name for p in root.iterdir()}
+    if members == _MEMBERS - {"lineage.jsonl"}:
+        raise ValueError(
+            "product PPO bundle roster lacks optimizer lineage; refit under bundle v2"
+        )
+    if members != _MEMBERS:
         raise ValueError("product PPO bundle member roster mismatch")
     raw = read_regular_file_snapshot(
         root / "manifest.json", field="product PPO manifest", max_bytes=_MAX_METADATA
@@ -570,6 +634,8 @@ def load_hyperliquid_ppo_bundle(
             "config",
             "source_runtime",
             "journal",
+            "lineage",
+            "final_training_state",
             "policy",
             "actor_steps",
             "completed_episodes",
@@ -601,6 +667,14 @@ def load_hyperliquid_ppo_bundle(
     except TypeError as error:
         raise ValueError("invalid product PPO training config") from error
     _bounded_config(config)
+    if expected_training_config is not None:
+        _bounded_config(expected_training_config)
+        if canonical_json_bytes(asdict(config)) != canonical_json_bytes(
+            asdict(expected_training_config)
+        ):
+            raise ValueError(
+                "product PPO training config differs from registered seed contract"
+            )
     if canonical_json_bytes(asdict(config)) != canonical_json_bytes(manifest["config"]):
         raise ValueError("product PPO config is not canonical")
     if (
@@ -616,8 +690,59 @@ def load_hyperliquid_ppo_bundle(
         _source_runtime()
     ):
         raise ValueError("product PPO source/runtime differs from trained contract")
-    _verify_journal(root, manifest, training_env, config)
+    _verify_training_evidence(root, manifest, training_env, config)
     digest, size = _member_contract(manifest["policy"], max_bytes=_MAX_CHECKPOINT)
+    return manifest, config, digest, size
+
+
+def verify_hyperliquid_ppo_bundle_inputs(
+    root: Path,
+    *,
+    expected_digest: str,
+    training_env: HyperliquidPortfolioGymEnv,
+    evaluation_env: HyperliquidPortfolioGymEnv,
+    expected_evaluation_digest: str,
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> None:
+    """Verify registered bundle inputs without deserializing the model."""
+    root = Path(root)
+    _, _, digest, size = _verify_bundle_inputs(
+        root,
+        expected_digest=expected_digest,
+        training_env=training_env,
+        evaluation_env=evaluation_env,
+        expected_evaluation_digest=expected_evaluation_digest,
+        expected_training_config=expected_training_config,
+    )
+    with verified_private_copy(
+        root / "policy.zip",
+        expected_digest=digest,
+        expected_size_bytes=size,
+        field="product PPO policy",
+        filename="policy.zip",
+    ):
+        pass
+
+
+def load_hyperliquid_ppo_bundle(
+    root: Path,
+    *,
+    expected_digest: str,
+    training_env: HyperliquidPortfolioGymEnv,
+    evaluation_env: HyperliquidPortfolioGymEnv,
+    expected_evaluation_digest: str,
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> HyperliquidFrozenPolicy:
+    """Verify contexts and replay the journal before model deserialization."""
+    root = Path(root)
+    manifest, config, digest, size = _verify_bundle_inputs(
+        root,
+        expected_digest=expected_digest,
+        training_env=training_env,
+        evaluation_env=evaluation_env,
+        expected_evaluation_digest=expected_evaluation_digest,
+        expected_training_config=expected_training_config,
+    )
     with verified_private_copy(
         root / "policy.zip",
         expected_digest=digest,
@@ -630,4 +755,8 @@ def load_hyperliquid_ppo_bundle(
     binding = getattr(model, "_trade_rl_product_checkpoint_binding", None)
     if type(binding) is not str or binding != _checkpoint_binding(manifest):
         raise ValueError("product PPO checkpoint training binding mismatch")
+    if training_state(model) != manifest["final_training_state"]:
+        raise ValueError(
+            "product PPO final training state differs from optimizer lineage"
+        )
     return HyperliquidFrozenPolicy(model, evaluation_env, expected_digest)

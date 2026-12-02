@@ -299,3 +299,61 @@ def test_unsupported_platform_refused_before_reserving_root(
         with pytest.raises(RuntimeError, match="requires Linux"):
             storage._TransactionalRecordStore(root, attempt_id=_RUN)
     assert not root.exists()
+
+
+def test_seal_checkpoint_contention_is_not_acknowledged_completion(
+    tmp_path: Path,
+) -> None:
+    """Committed seal bits are not evidence that seal returned successfully."""
+    root = tmp_path / "journal"
+    payload = b'{"synthetic":1}'
+    with storage._TransactionalRecordStore(root, attempt_id=_RUN) as writer:
+        with closing(sqlite3.connect(writer.path, isolation_level=None)) as reader:
+            # Actual WAL snapshot predates the appended record. It prevents
+            # the seal's TRUNCATE checkpoint, not the seal transaction itself.
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT count,sealed FROM frontier").fetchone() == (
+                0,
+                0,
+            )
+            writer.append(_FIRST, payload)
+            snapshot = writer.snapshot()
+            assert list(snapshot.records.items()) == [(_FIRST, payload)]
+            with pytest.raises(ValueError, match="WAL checkpoint incomplete"):
+                writer.seal(snapshot)
+            assert reader.execute("SELECT count,sealed FROM frontier").fetchone() == (
+                0,
+                0,
+            )
+            for op in (
+                lambda: writer.append(_SECOND, payload),
+                writer.snapshot,
+                lambda: writer.seal(snapshot),
+            ):
+                with pytest.raises(RuntimeError, match="poisoned"):
+                    op()
+            reader.execute("ROLLBACK")
+
+    # Last connection close can checkpoint the committed seal bit. Deliberately
+    # derive a pin from the failed attempt, NOT from a successful seal return.
+    # This demonstrates why a structural storage reader cannot attest the
+    # higher-level attempt lifecycle or a trustworthy external completion pin.
+    path = root / "events.sqlite"
+    raw = path.read_bytes()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not path.with_name(path.name + suffix).exists()
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    ) as conn:
+        assert conn.execute("SELECT count,sealed,head FROM frontier").fetchone() == (
+            1,
+            1,
+            bytes.fromhex(snapshot.chain_sha256),
+        )
+    self_derived = storage._ClosedStorePin(
+        _RUN, 1, snapshot.chain_sha256, len(raw), hashlib.sha256(raw).hexdigest()
+    )
+    assert storage._read_closed_store(path, self_derived) == snapshot
+    assert path.read_bytes() == raw
+    with pytest.raises(FileExistsError):
+        storage._TransactionalRecordStore(root, attempt_id=_RUN)

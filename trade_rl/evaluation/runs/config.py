@@ -157,21 +157,13 @@ class CandidateRunConfig:
                 forecast_switch_cost,
                 field="forecast_switch_cost",
             )
-        if (
-            isinstance(self.ppo_total_timesteps, bool)
-            or not isinstance(self.ppo_total_timesteps, int)
-            or self.ppo_total_timesteps <= 0
-        ):
+        if type(self.ppo_total_timesteps) is not int or self.ppo_total_timesteps <= 0:
             raise ValueError("ppo_total_timesteps must be a positive integer")
-        if (
-            isinstance(self.ppo_seed, bool)
-            or not isinstance(self.ppo_seed, int)
-            or self.ppo_seed < 0
-        ):
+        if type(self.ppo_seed) is not int or self.ppo_seed < 0:
             raise ValueError("ppo_seed must be a non-negative integer")
-        if not isinstance(
-            self.ppo_training_layout, str
-        ) or self.ppo_training_layout not in {
+        if type(
+            self.ppo_training_layout
+        ) is not str or self.ppo_training_layout not in {
             PPO_TRAINING_LAYOUT_SEQUENTIAL,
             PPO_TRAINING_LAYOUT_INTERLEAVED,
         }:
@@ -182,21 +174,19 @@ class CandidateRunConfig:
                     "sequential training does not accept ppo_rollout_steps_per_env"
                 )
         elif (
-            isinstance(self.ppo_rollout_steps_per_env, bool)
-            or not isinstance(self.ppo_rollout_steps_per_env, int)
+            type(self.ppo_rollout_steps_per_env) is not int
             or self.ppo_rollout_steps_per_env <= 0
         ):
             raise ValueError(
                 "interleaved training requires positive ppo_rollout_steps_per_env"
             )
         if (
-            isinstance(self.ppo_minimum_hold_bars, bool)
-            or not isinstance(self.ppo_minimum_hold_bars, int)
+            type(self.ppo_minimum_hold_bars) is not int
             or self.ppo_minimum_hold_bars < 0
         ):
             raise ValueError("ppo_minimum_hold_bars must be a non-negative integer")
         if (
-            not isinstance(self.ppo_observation_schema, str)
+            type(self.ppo_observation_schema) is not str
             or self.ppo_observation_schema not in PPO_OBSERVATION_SCHEMAS
         ):
             raise ValueError("unsupported PPO observation schema")
@@ -205,10 +195,11 @@ class CandidateRunConfig:
             and self.ppo_observation_schema != PPO_OBSERVATION_SCHEMA_V3
         ):
             raise ValueError("PPO minimum hold requires the age-aware observation")
-        if not isinstance(self.ppo_settle_terminal_position, bool):
+        if type(self.ppo_settle_terminal_position) is not bool:
             raise ValueError("ppo_settle_terminal_position must be boolean")
-        if self.pretrade_risk_config is not None and not isinstance(
-            self.pretrade_risk_config, PreTradeRiskConfig
+        if (
+            self.pretrade_risk_config is not None
+            and type(self.pretrade_risk_config) is not PreTradeRiskConfig
         ):
             raise ValueError(
                 "pretrade_risk_config must be a PreTradeRiskConfig or null"
@@ -297,15 +288,15 @@ class ResolvedCandidateRunSpec:
 
 
 def _validated_text(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise ValueError(f"{field} must be a non-empty string")
     return value
 
 
-def _validated_names(values: tuple[str, ...], *, field: str) -> tuple[str, ...]:
-    if not values:
+def _validated_names(values: object, *, field: str) -> tuple[str, ...]:
+    if (type(values) is not tuple and type(values) is not list) or not values:
         raise ValueError(f"{field} must be a non-empty string array")
-    if any(not isinstance(value, str) or not value for value in values):
+    if any(type(value) is not str or not value for value in values):
         raise ValueError(f"{field} must be a non-empty string array")
     normalized = tuple(values)
     if len(set(normalized)) != len(normalized):
@@ -420,7 +411,7 @@ def _normalized_datetime64(
 
 
 def _require_finite(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) is not int and type(value) is not float:
         raise ValueError(f"{field} must be a finite number")
     try:
         resolved = float(value)
@@ -455,7 +446,7 @@ def _required_float(raw: Mapping[str, object], name: str) -> float:
 
 def _required_int(raw: Mapping[str, object], name: str) -> int:
     value = raw.get(name)
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         raise ValueError(f"{name} must be an integer")
     return value
 
@@ -464,7 +455,7 @@ def _optional_positive_int(raw: Mapping[str, object], name: str) -> int | None:
     value = raw.get(name)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer or null")
     return value
 
@@ -474,9 +465,9 @@ def _required_string_tuple(
     name: str,
 ) -> tuple[str, ...]:
     value = raw.get(name)
-    if not isinstance(value, list) or not value:
+    if type(value) is not list or not value:
         raise ValueError(f"{name} must be a non-empty string array")
-    if any(not isinstance(item, str) or not item for item in value):
+    if any(type(item) is not str or not item for item in value):
         raise ValueError(f"{name} must be a non-empty string array")
     result = tuple(cast(str, item) for item in value)
     if len(set(result)) != len(result):
@@ -495,16 +486,16 @@ def parse_candidate_run_config(raw: Mapping[str, object]) -> CandidateRunConfig:
     if unknown:
         raise ValueError(f"unknown config keys: {', '.join(unknown)}")
     training_layout = raw.get("ppo_training_layout", PPO_TRAINING_LAYOUT_SEQUENTIAL)
-    if not isinstance(training_layout, str):
+    if type(training_layout) is not str:
         raise ValueError("ppo_training_layout must be a string")
     minimum_hold_bars = raw.get("ppo_minimum_hold_bars", 0)
-    if isinstance(minimum_hold_bars, bool) or not isinstance(minimum_hold_bars, int):
+    if type(minimum_hold_bars) is not int:
         raise ValueError("ppo_minimum_hold_bars must be a non-negative integer")
     observation_schema = raw.get("ppo_observation_schema", PPO_OBSERVATION_SCHEMA)
-    if not isinstance(observation_schema, str):
+    if type(observation_schema) is not str:
         raise ValueError("unsupported PPO observation schema")
     settle_terminal_position = raw.get("ppo_settle_terminal_position", False)
-    if not isinstance(settle_terminal_position, bool):
+    if type(settle_terminal_position) is not bool:
         raise ValueError("ppo_settle_terminal_position must be boolean")
     supervised_forecast_horizon_hours = raw.get("supervised_forecast_horizon_hours", 24)
     risk_payload = raw.get("pretrade_risk_config")
@@ -533,16 +524,16 @@ def parse_candidate_run_config(raw: Mapping[str, object]) -> CandidateRunConfig:
             "fail_closed_tolerance",
         ):
             value = risk_payload[name]
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if type(value) is not int and type(value) is not float:
                 raise ValueError(f"pretrade_risk_config.{name} must be numeric")
         turnover = risk_payload["max_turnover"]
         if turnover is not None and (
-            isinstance(turnover, bool) or not isinstance(turnover, (int, float))
+            type(turnover) is not int and type(turnover) is not float
         ):
             raise ValueError(
                 "pretrade_risk_config.max_turnover must be numeric or null"
             )
-        if not isinstance(risk_payload["emergency_turnover_override"], bool):
+        if type(risk_payload["emergency_turnover_override"]) is not bool:
             raise ValueError(
                 "pretrade_risk_config.emergency_turnover_override must be boolean"
             )

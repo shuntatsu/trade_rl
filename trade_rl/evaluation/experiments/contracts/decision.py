@@ -49,7 +49,7 @@ class ExperimentDecision:
             self.comparison_digest,
             field="comparison_digest",
         )
-        if not isinstance(self.decision, ExperimentDecisionKind):
+        if type(self.decision) is not ExperimentDecisionKind:
             raise ContractViolationError("decision is unsupported")
         rationale = contract_text(self.rationale, field="rationale")
         decided_by = contract_text(self.decided_by, field="decided_by")

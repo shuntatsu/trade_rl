@@ -179,7 +179,7 @@ class StudyPlan:
             field="dataset_artifact_digest",
         )
         symbols = contract_unique_texts(self.symbols, field="symbols")
-        if not isinstance(self.baseline_config, ResolvedRunConfig):
+        if type(self.baseline_config) is not ResolvedRunConfig:
             raise ContractViolationError("baseline_config must be a ResolvedRunConfig")
         if self.baseline_config.supervised_forecast_horizon_hours != 24:
             raise ContractViolationError(
@@ -245,7 +245,7 @@ class StudyPlan:
                     "controlled_study_plan_v2 requires both final evaluation fields"
                 )
         elif schema_version == "controlled_study_plan_v3":
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v3 requires research_context"
                 )
@@ -271,7 +271,7 @@ class StudyPlan:
                 raise ContractViolationError(
                     "controlled_study_plan_v5 requires both final evaluation fields"
                 )
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v5 requires research_context"
                 )
@@ -284,7 +284,7 @@ class StudyPlan:
                 raise ContractViolationError(
                     "controlled_study_plan_v6 requires both final evaluation fields"
                 )
-            if not isinstance(research_context, StudyResearchContext):
+            if type(research_context) is not StudyResearchContext:
                 raise ContractViolationError(
                     "controlled_study_plan_v6 requires research_context"
                 )
@@ -482,7 +482,7 @@ class StudyFreeze:
             self.experiment_decision_digests,
             field="experiment_decision_digests",
         )
-        if not isinstance(self.outcome, StudyOutcome):
+        if type(self.outcome) is not StudyOutcome:
             raise ContractViolationError("outcome is unsupported")
         rationale = contract_text(self.rationale, field="rationale")
         frozen_by = contract_text(self.frozen_by, field="frozen_by")

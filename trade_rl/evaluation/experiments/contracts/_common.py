@@ -116,7 +116,7 @@ def contract_unique_enum_tuple(
 ) -> tuple[object, ...]:
     if type(values) is not tuple or not values:
         raise ContractViolationError(f"{field} must be a non-empty tuple")
-    if any(not isinstance(value, expected_type) for value in values):
+    if any(type(value) is not expected_type for value in values):
         raise ContractViolationError(f"{field} contains an unsupported value")
     if len(set(values)) != len(values):
         raise ContractViolationError(f"{field} must contain unique values")

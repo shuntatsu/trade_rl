@@ -856,3 +856,19 @@ def test_run_config_file_preserves_valid_noncompact_json(tmp_path: Path) -> None
     path = tmp_path / "run.json"
     path.write_text(json.dumps(raw_config(), indent=2), encoding="utf-8")
     assert load_candidate_run_config(path) == parse_candidate_run_config(raw_config())
+
+
+@pytest.mark.parametrize("container", ("array", "object"))
+def test_run_config_file_classifies_decoder_recursion(
+    tmp_path: Path, container: str
+) -> None:
+    path = tmp_path / "run.json"
+    opening, closing = ("[", "]") if container == "array" else ('{"x":', "}")
+    malformed = (opening * 10000 + "0" + closing * 10000).encode()
+    path.write_bytes(malformed)
+    with pytest.raises(ValueError, match="candidate run config.*JSON") as caught:
+        load_candidate_run_config(path)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert path.read_bytes() == malformed
+    path.write_text(json.dumps(raw_config()), encoding="utf-8")
+    assert load_candidate_run_config(path) == parse_candidate_run_config(raw_config())

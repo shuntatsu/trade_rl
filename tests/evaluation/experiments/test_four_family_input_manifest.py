@@ -717,21 +717,27 @@ def test_verify_bytes_classifies_decoder_recursion(input_manifest, opening, clos
     )
 
 
-def test_verify_bytes_classifies_canonical_recursion(input_manifest):
-    import sys
+@pytest.mark.parametrize("raw", [b"[[[0]]]", b'{"x":{"x":0}}'])
+def test_verify_bytes_classifies_canonical_recursion(input_manifest, monkeypatch, raw):
+    # Fault injection isolates exception classification from runtime stack depth.
+    from trade_rl.evaluation.experiments import four_family_input_manifest as module
 
-    raw = b'{"x":' * 600 + b"0" + b"}" * 600
-    original_limit = sys.getrecursionlimit()
-    try:
-        sys.setrecursionlimit(1000)
-        assert type(json.loads(raw)) is dict
+    failure = RecursionError("synthetic serializer recursion exhaustion")
+    expected_decoded = json.loads(raw)
+    calls = []
+
+    def exhaust(value):
+        calls.append(value)
+        raise failure
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "canonical_json_bytes", exhaust)
         with pytest.raises(
             ContractViolationError, match="manifest contains a non-canonical value"
         ) as caught:
             verify_bytes(raw, expected=input_manifest)
-        assert isinstance(caught.value.__cause__, RecursionError)
-    finally:
-        sys.setrecursionlimit(original_limit)
+    assert caught.value.__cause__ is failure
+    assert calls == [expected_decoded]
     assert (
         verify_bytes(input_manifest.to_bytes(), expected=input_manifest)
         is input_manifest

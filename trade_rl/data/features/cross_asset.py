@@ -225,9 +225,15 @@ def calculate_cross_asset_feature_events(
             [] if native_history else [[] for _ in range(n_symbols)]
         )
         native_histories: dict[int, _PairWindow] = {}
+        last_reference_events = [-1] * n_symbols if native_history else []
+        streaks = [0] * n_symbols if native_history else []
+        reference_event = -1
         for index in range(n_bars):
             if not event_mask[index, btc_index]:
                 continue
+            # Cache only successfully evaluated moments at this reference event.
+            reference_event += 1
+            reference_moments: dict[int, tuple[float, float]] = {}
             reference = float(returns[index, btc_index])
             for symbol_index in range(n_symbols):
                 if not event_mask[index, symbol_index]:
@@ -239,7 +245,14 @@ def calculate_cross_asset_feature_events(
                         history = _PairWindow(spec.lookback)
                         native_histories[symbol_index] = history
                     history.append(asset, reference)
-                    if len(history) < spec.min_periods:
+                    streaks[symbol_index] = (
+                        streaks[symbol_index] + 1
+                        if last_reference_events[symbol_index] == reference_event - 1
+                        else 1
+                    )
+                    last_reference_events[symbol_index] = reference_event
+                    size = len(history)
+                    if size < spec.min_periods:
                         continue
                     sample = history.sample()
                 else:
@@ -253,9 +266,19 @@ def calculate_cross_asset_feature_events(
                 asset_sample = sample[:, 0]
                 btc_sample = sample[:, 1]
                 if native_history:
-                    btc_mean, btc_variance = _mean_and_variance(
-                        btc_sample, mean_first=False
-                    )
+                    # A full consecutive suffix proves the exact same ordered
+                    # reference observations for this event and sample size.
+                    # A gap invalidates sharing until it leaves the window.
+                    if streaks[symbol_index] >= size:
+                        moments = reference_moments.get(size)
+                        if moments is None:
+                            moments = _mean_and_variance(btc_sample, mean_first=False)
+                            reference_moments[size] = moments
+                        btc_mean, btc_variance = moments
+                    else:
+                        btc_mean, btc_variance = _mean_and_variance(
+                            btc_sample, mean_first=False
+                        )
                 else:
                     btc_mean = 0.0
                     btc_variance = float(portable_variance(btc_sample))

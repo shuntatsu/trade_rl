@@ -217,7 +217,28 @@ def test_correlation_reuses_variance(monkeypatch):
     indices = np.broadcast_to(np.arange(4)[:, None], r.shape).copy()
     c = _cross(r, available, np.zeros_like(r), indices, 3, 2)
     assert c.valid.sum() == 6
+    # Three reference windows are each shared by two symbols.
+    assert calls == 9
+    _exact(
+        (c.values, c.valid, c.source_age_hours),
+        _cross_oracle(r, available, np.zeros_like(r), indices, 3, 2),
+    )
+
+    # The previous two-variance-per-pair contract still applies when
+    # the reference histories have different selected-event rosters.
+    calls = 0
+    r = np.vstack((r, [[0.06, 0.03], [-0.02, 0.04]]))
+    available = np.ones_like(r, dtype=bool)
+    available[[1, 3, 4, 5], 1] = False
+    indices = np.broadcast_to(np.arange(len(r))[:, None], r.shape).copy()
+    indices[~available] = -1
+    c = _cross(r, available, np.zeros_like(r), indices, 3, 2)
+    assert c.valid.sum() == 6
     assert calls == 12
+    _exact(
+        (c.values, c.valid, c.source_age_hours),
+        _cross_oracle(r, available, np.zeros_like(r), indices, 3, 2),
+    )
 
 
 @pytest.mark.parametrize(

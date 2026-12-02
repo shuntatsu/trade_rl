@@ -79,12 +79,13 @@ def _unlock_file(handle: BinaryIO) -> None:
     flock(handle.fileno(), lock_un)
 
 
-def _open_mutation_lock(root: Path) -> BinaryIO:
+def _open_mutation_lock(root: Path, *, read_only: bool = False) -> BinaryIO:
     """Open the Study lock without following symlinks on supported POSIX hosts."""
 
     _require_no_study_parent_traversal(Path(root))
     source = Path(os.path.abspath(root))
-    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT | os.O_APPEND
+    flags |= getattr(os, "O_BINARY", 0)
     if os.name == "posix":
         # A hostile FIFO must not block the open before fstat rejects its type.
         flags |= getattr(os, "O_NONBLOCK", 0)
@@ -121,7 +122,7 @@ def _open_mutation_lock(root: Path) -> BinaryIO:
             descriptor = os.open(lock_path, flags | nofollow, 0o666)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ArtifactIntegrityError("Study mutation lock must be a regular file")
-        handle = os.fdopen(descriptor, "a+b")
+        handle = os.fdopen(descriptor, "rb" if read_only else "a+b")
         descriptor = -1
         return handle
     except OSError as error:
@@ -134,6 +135,18 @@ def _open_mutation_lock(root: Path) -> BinaryIO:
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def _open_publication_read_lock(root: Path) -> BinaryIO:
+    # POSIX flock(LOCK_SH) needs only read access to an existing lock inode.
+    # Preserve writable legacy roots that predate the lock, but never fall
+    # back to write access after an existing lock's permission/type failure.
+    if os.name == "posix":
+        try:
+            return _open_mutation_lock(root, read_only=True)
+        except FileNotFoundError:
+            pass
+    return _open_mutation_lock(root)
 
 
 def _assert_pinned_publication_parent(path: Path, descriptor: int) -> None:
@@ -755,7 +768,7 @@ class StudyStore:
             if self._lock_depth > 0:
                 yield
                 return
-            with _open_mutation_lock(self.root) as handle:
+            with _open_publication_read_lock(self.root) as handle:
                 if os.name == "posix":
                     import fcntl
 

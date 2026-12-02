@@ -701,3 +701,38 @@ def test_verify_bytes_rejects_foreign_decode_before_hook(input_manifest) -> None
 
     with pytest.raises(TypeError, match="raw must be bytes"):
         verify_bytes(DecodeTrap(input_manifest.to_bytes()), expected=input_manifest)
+
+
+@pytest.mark.parametrize(("opening", "closing"), [(b"[", b"]"), (b'{"x":', b"}")])
+def test_verify_bytes_classifies_decoder_recursion(input_manifest, opening, closing):
+    raw = opening * 10000 + b"0" + closing * 10000
+    with pytest.raises(
+        ContractViolationError, match="manifest is not valid UTF-8 JSON"
+    ) as caught:
+        verify_bytes(raw, expected=input_manifest)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert (
+        verify_bytes(input_manifest.to_bytes(), expected=input_manifest)
+        is input_manifest
+    )
+
+
+def test_verify_bytes_classifies_canonical_recursion(input_manifest):
+    import sys
+
+    raw = b'{"x":' * 600 + b"0" + b"}" * 600
+    original_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(1000)
+        assert type(json.loads(raw)) is dict
+        with pytest.raises(
+            ContractViolationError, match="manifest contains a non-canonical value"
+        ) as caught:
+            verify_bytes(raw, expected=input_manifest)
+        assert isinstance(caught.value.__cause__, RecursionError)
+    finally:
+        sys.setrecursionlimit(original_limit)
+    assert (
+        verify_bytes(input_manifest.to_bytes(), expected=input_manifest)
+        is input_manifest
+    )

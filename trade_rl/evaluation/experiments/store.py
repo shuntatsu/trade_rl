@@ -459,8 +459,24 @@ def _snapshot_pinned_staging_contents(
                         "Study staging file has an unsafe hardlink count"
                     )
                 digest = hashlib.sha256()
-                with os.fdopen(os.dup(child), "rb") as handle:
-                    for block in iter(lambda: handle.read(1024 * 1024), b""):
+                # Read at most the opened size plus one byte, even when an
+                # uncoordinated writer keeps appending. Unbuffered I/O also
+                # bounds the underlying descriptor reads, not just the result.
+                remaining = opened.st_size
+                with os.fdopen(os.dup(child), "rb", buffering=0) as handle:
+                    while True:
+                        block = handle.read(min(1024 * 1024, remaining + 1))
+                        if not block:
+                            if remaining:
+                                raise ArtifactIntegrityError(
+                                    "Study staging file changed during inventory"
+                                )
+                            break
+                        if len(block) > remaining:
+                            raise ArtifactIntegrityError(
+                                "Study staging file changed during inventory"
+                            )
+                        remaining -= len(block)
                         digest.update(block)
                 if sync_before_return:
                     _sync_study_descriptor(child)

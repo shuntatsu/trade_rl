@@ -23,12 +23,33 @@ _KINDS = (FeatureKind.ROLLING_CORRELATION_TO_BTC, FeatureKind.ROLLING_BETA_TO_BT
 
 
 @pytest.mark.parametrize("kind,per_window", [(_KINDS[0], 5), (_KINDS[1], 4)])
-def test_reuse_same_window_mean_reductions(kind, per_window, monkeypatch):
-    returns = np.array([[0.01, 0.02], [0.03, 0.04], [0.05, -0.03], [0.02, 0.01]])
-    available = np.ones_like(returns, dtype=bool)
+@pytest.mark.parametrize("synchronized", [False, True])
+def test_reuse_same_window_mean_reductions(kind, per_window, synchronized, monkeypatch):
+    if synchronized:
+        returns = np.array([[0.01, 0.02], [0.03, 0.04], [0.05, -0.03], [0.02, 0.01]])
+        available = np.ones_like(returns, dtype=bool)
+        # Three rows each have two identical reference windows.
+        shared_reference_windows = 3
+    else:
+        returns = np.array(
+            [
+                [0.01, 0.02],
+                [0.03, 0.04],
+                [0.05, -0.03],
+                [0.02, 0.01],
+                [0.03, 0.03],
+                [-0.04, 0.06],
+            ]
+        )
+        available = np.ones_like(returns, dtype=bool)
+        available[[1, 3, 4, 5], 1] = False
+        # Five admitted reference samples and one nonconsecutive asset sample.
+        # Preserve the original per-pair reduction oracle without sharing.
+        shared_reference_windows = 0
     indices = np.broadcast_to(
-        np.arange(4, dtype=np.int64)[:, None], returns.shape
+        np.arange(len(returns), dtype=np.int64)[:, None], returns.shape
     ).copy()
+    indices[~available] = -1
     ages = np.zeros_like(returns)
     original = math.fsum
     calls = 0
@@ -41,7 +62,7 @@ def test_reuse_same_window_mean_reductions(kind, per_window, monkeypatch):
     monkeypatch.setattr(math, "fsum", counted)
     actual = _events(kind, returns, available, ages, indices, 3, 2)
     assert actual[1].sum() == 6
-    assert calls == 6 * per_window
+    assert calls == 6 * per_window - 2 * shared_reference_windows
     calls = 0
     expected = _events(kind, returns, available, ages, indices, 3, 2, legacy=True)
     assert calls == 6 * (7 if kind is _KINDS[0] else 5)

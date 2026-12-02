@@ -126,7 +126,7 @@ artifactはsemantic JSONが同じだけでは足りない。writerが生成し�
 
 inspectionは次を拒否する。
 
-- malformed JSON。
+- malformed JSON。decode時の不正値・再帰例外、canonical変換時の不正値・再帰例外は原因を保持した `ArtifactIntegrityError` として、Studyのread前に拒否する。
 - schema/key mismatch。
 - authorization digest mismatch。
 - semantic内容が同じでもwhitespace/key order等を変えたnon-canonical byte rewrite。

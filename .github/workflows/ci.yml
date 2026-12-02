@@ -288,6 +288,22 @@ jobs:
     name: PPO Runtime
     if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
     runs-on: ubuntu-latest
+    services:
+      ppo-postgres:
+        image: postgres:16.16-bookworm
+        env:
+          POSTGRES_USER: ppo_evidence
+          POSTGRES_PASSWORD: ci-only-throwaway-ppo-service
+          POSTGRES_DB: ppo_evidence
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U ppo_evidence -d ppo_evidence"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TRADE_RL_TEST_PPO_EVIDENCE_URL: postgresql://ppo_evidence:ci-only-throwaway-ppo-service@127.0.0.1:55433/ppo_evidence
     steps:
       - name: Checkout exact head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -311,7 +327,24 @@ jobs:
         run: uv sync --extra dev --extra train-sb3 --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+
+      - name: Require actual dedicated PostgreSQL PPO tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          suite = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "ppo-runtime.xml"))
+          names = {"test_portfolio_postgres_training", "test_portfolio_postgres_store"}
+          tests = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] in names]
+          assert len(tests) == 11, "dedicated PPO PostgreSQL test roster missing"
+          assert {case.attrib["classname"].split(".")[-1] for case in tests} == names
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in tests), "dedicated PPO PostgreSQL tests did not all pass"
+          print(f"Dedicated PostgreSQL PPO: {len(tests)} passed, no skips")
+          PY
+
 
   guide:
     name: Human Guide

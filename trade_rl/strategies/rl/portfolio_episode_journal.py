@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
@@ -148,7 +148,11 @@ class PortfolioEpisodeJournalWrapper(
         *,
         root: str | Path,
         declared_context_digest: str,
+        _record_writer: Callable[[Path, bytes], Path] | None = None,
     ) -> None:
+        if _record_writer is not None and not callable(_record_writer):
+            raise TypeError("record writer must be callable")
+        self._record_writer = _record_writer
         super().__init__(env)
         if not isinstance(self.unwrapped, SharedPortfolioGymEnv):
             raise TypeError("env must unwrap to SharedPortfolioGymEnv")
@@ -188,7 +192,10 @@ class PortfolioEpisodeJournalWrapper(
                 "native_interval_and_terminal_facts",
             ],
         }
-        atomic_write_bytes(self.root / "manifest.json", canonical_json_bytes(manifest))
+        writer = (
+            atomic_write_bytes if self._record_writer is None else self._record_writer
+        )
+        writer(self.root / "manifest.json", canonical_json_bytes(manifest))
 
     @property
     def latest_step_reference(self) -> PortfolioEpisodeEventReference | None:
@@ -211,7 +218,12 @@ class PortfolioEpisodeJournalWrapper(
             if path.exists() or path.is_symlink():
                 raise FileExistsError(f"journal event path already exists: {path}")
             payload = canonical_json_bytes(record)
-            atomic_write_bytes(path, payload)
+            writer = (
+                atomic_write_bytes
+                if self._record_writer is None
+                else self._record_writer
+            )
+            writer(path, payload)
         except BaseException:
             self._write_failed = True
             self._poisoned = True

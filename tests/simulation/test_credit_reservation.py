@@ -407,3 +407,78 @@ def test_non_native_ioc_enum_cannot_bypass_expiry():
     assert forged == intent and type(forged.time_in_force) is str
     with pytest.raises(ValueError, match="native|intent"):
         s.reserve(forged, price_bound=F(100), fee_rate_ceiling=F(0))
+
+
+@pytest.mark.parametrize("start", [-3, -1, 0, 1, 3])
+@pytest.mark.parametrize("requested", [-4, -2, 2, 4])
+@pytest.mark.parametrize("cap", [F(0), F(1, 4), F(1, 2)])
+@pytest.mark.parametrize("fee_rate", [F(0), F(1, 100)])
+def test_credit_fill_limits_match_independent_lot_oracle(
+    start, requested, cap, fee_rate
+):
+    from trade_rl.simulation.product_accounts.credit_reservation import (
+        CreditFillLimits,
+        verify_credit_capacity_fill,
+    )
+
+    a = _open()
+    if start:
+        a = replace(
+            a,
+            credit=a.credit.trade(
+                "AAA", F(start), F(100), F(0), auto_borrow=True, auto_repay=True
+            ),
+        )
+    mark = F(105)
+    price = F(106 if requested > 0 else 104)
+    a = _reserve(
+        a,
+        requested,
+        price=price if requested > 0 else min(price, F(100)),
+        fee=fee_rate,
+        auto_borrow=True,
+        auto_repay=True,
+        tif=TimeInForce.IOC,
+        expiry=1,
+    )
+    before = a.mark((mark, F(50)), processing_index=1)
+    limits = CreditFillLimits(cap, cap)
+    result = before.fill_available(
+        before.order_book.active_orders[0].order_id,
+        price=price,
+        fee_rate=fee_rate,
+        lot_size=F(1),
+        max_executable_quantity=F(3),
+        processing_index=1,
+        fill_limits=limits,
+    )
+    cash = 1000 - start * 100
+    expected = F(0)
+    # Independent signed-inventory/cash arithmetic and exhaustive integer lots.
+    for count in range(min(abs(requested), 3), 0, -1):
+        q = F(count if requested > 0 else -count)
+        inventory = start + q
+        fee = abs(q) * price * fee_rate
+        equity = cash - q * price - fee + inventory * mark
+        reduction = abs(inventory) < abs(start) and inventory * start >= 0
+        if reduction or (equity > 0 and abs(inventory) * mark <= cap * equity):
+            expected = q
+            break
+    assert result.filled_quantity == expected
+    assert result.fee_quote == abs(expected) * price * fee_rate
+    ledger = result.after.credit.account
+    assert ledger.balance("AAA").free - ledger.balance("AAA").debt == start + expected
+    assert ledger.equity_quote == (
+        cash - expected * price - result.fee_quote + (start + expected) * mark
+    )
+    assert not result.after.order_book.active_orders
+    assert (
+        verify_credit_capacity_fill(
+            before, result.payload(), expected_digest=result.digest, fill_limits=limits
+        )
+        == result
+    )
+    with pytest.raises(ValueError):
+        verify_credit_capacity_fill(
+            before, result.payload(), expected_digest=result.digest
+        )

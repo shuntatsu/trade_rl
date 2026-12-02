@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from numbers import Real
 from pathlib import Path
 from typing import Any, Mapping, Sequence, cast
@@ -160,8 +162,10 @@ class _ActorNativeJoinWrapper(gym.Wrapper):
         output_root: Path,
         root: Path,
         context_digest: str,
+        record_writer: Callable[[Path, bytes], Path] | None = None,
     ) -> None:
         super().__init__(env)
+        self._record_writer = record_writer
         if not isinstance(env, PortfolioEpisodeJournalWrapper):
             raise TypeError("env must be the native episode journal wrapper")
         self._episode_journal = env
@@ -204,7 +208,10 @@ class _ActorNativeJoinWrapper(gym.Wrapper):
         if path.exists() or path.is_symlink():
             raise FileExistsError(f"journal path already exists: {path}")
         payload = canonical_json_bytes(value)
-        atomic_write_bytes(path, payload)
+        writer = (
+            atomic_write_bytes if self._record_writer is None else self._record_writer
+        )
+        writer(path, payload)
         return hashlib.sha256(payload).hexdigest()
 
     def begin_rollout(
@@ -361,7 +368,14 @@ class _TrainingCoordinator:
         context_digest: str,
         join_wrapper: _ActorNativeJoinWrapper,
         optimizer_counter: _OptimizerStepCounter,
+        record_writer: Callable[[Path, bytes], Path] | None = None,
     ) -> None:
+        self._record_writer = record_writer
+        self._write_training_record = (
+            _write_unique
+            if record_writer is None
+            else partial(_write_unique, record_writer=record_writer)
+        )
         self.output_root = output_root
         self.env = env
         self.transform = transform
@@ -413,6 +427,7 @@ class _TrainingCoordinator:
             expected_action_counts=self.env.action_counts
             if self.env.exposure_action_grid is not None
             else None,
+            _record_writer=self._record_writer,
         )
         try:
             self.join_wrapper.begin_rollout(self.rollout_index, journal)
@@ -428,7 +443,7 @@ class _TrainingCoordinator:
                 .relative_to(self.output_root)
                 .as_posix(),
             }
-            _write_unique(rollout_root / "rollout_started.json", started)
+            self._write_training_record(rollout_root / "rollout_started.json", started)
         except BaseException as original_error:
             self.join_wrapper.abort_rollout()
             try:
@@ -531,7 +546,9 @@ class _TrainingCoordinator:
             "checkpoint_path": checkpoint_path.relative_to(self.output_root).as_posix(),
             "checkpoint_sha256": checkpoint_digest,
         }
-        _write_unique(self.current_rollout_root / "rollout_completed.json", completed)
+        self._write_training_record(
+            self.current_rollout_root / "rollout_completed.json", completed
+        )
         self.completed_rollouts.append(completed)
         self.checkpoint_path = checkpoint_path.relative_to(self.output_root).as_posix()
         self.checkpoint_sha256 = checkpoint_digest
@@ -552,11 +569,17 @@ class _TrainingCoordinator:
             )
 
 
-def _write_unique(path: Path, value: object) -> str:
+def _write_unique(
+    path: Path,
+    value: object,
+    *,
+    record_writer: Callable[[Path, bytes], Path] | None = None,
+) -> str:
     if path.exists() or path.is_symlink():
         raise FileExistsError(f"training record already exists: {path}")
     payload = canonical_json_bytes(value)
-    atomic_write_bytes(path, payload)
+    writer = atomic_write_bytes if record_writer is None else record_writer
+    writer(path, payload)
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -757,6 +780,27 @@ def fit_shared_portfolio_ppo(
     create a deployment bundle, or establish economic performance.
     """
 
+    return _fit_shared_portfolio_ppo(
+        env, transform=transform, output_root=output_root, config=config
+    )
+
+
+def _fit_shared_portfolio_ppo(
+    env: SharedPortfolioGymEnv,
+    *,
+    transform: PortfolioObservationTransform,
+    output_root: str | Path,
+    config: SharedPortfolioPPOConfig,
+    record_writer: Callable[[Path, bytes], Path] | None = None,
+) -> SharedPortfolioPPOTrainingResult:
+    """Internal training engine; non-file writer owners must finalize their own versioned receipt."""
+    if record_writer is not None and not callable(record_writer):
+        raise TypeError("record writer must be callable")
+    write_training_record = (
+        _write_unique
+        if record_writer is None
+        else partial(_write_unique, record_writer=record_writer)
+    )
     context_digest, context = _validate_inputs(env, transform, config)
 
     # Import the optional training runtime only when this opt-in API is called.
@@ -812,21 +856,23 @@ def fit_shared_portfolio_ppo(
     try:
         (root / "checkpoints").mkdir()
         (root / "rollouts").mkdir()
-        training_context_sha256 = _write_unique(
+        training_context_sha256 = write_training_record(
             root / "training_context.json", training_context
         )
-        manifest_sha256 = _write_unique(root / "manifest.json", manifest)
+        manifest_sha256 = write_training_record(root / "manifest.json", manifest)
         transformed_env = PortfolioGymObservationWrapper(env, transform)
         episode_journal = PortfolioEpisodeJournalWrapper(
             transformed_env,
             root=root / "native",
             declared_context_digest=context_digest,
+            _record_writer=record_writer,
         )
         join_wrapper = _ActorNativeJoinWrapper(
             episode_journal,
             output_root=root,
             root=root / "joins",
             context_digest=context_digest,
+            record_writer=record_writer,
         )
         active_join_wrapper = join_wrapper
         vector_env = dummy_vec_env([lambda: active_join_wrapper])
@@ -905,6 +951,7 @@ def fit_shared_portfolio_ppo(
             context_digest=context_digest,
             join_wrapper=join_wrapper,
             optimizer_counter=counter,
+            record_writer=record_writer,
         )
         model._training_coordinator = coordinator
         active_coordinator = coordinator
@@ -967,7 +1014,7 @@ def fit_shared_portfolio_ppo(
             "final_checkpoint_path": coordinator.checkpoint_path,
             "final_checkpoint_sha256": coordinator.checkpoint_sha256,
         }
-        completion_sha256 = _write_unique(root / "completion.json", completion)
+        completion_sha256 = write_training_record(root / "completion.json", completion)
         return SharedPortfolioPPOTrainingResult(
             output_root=root,
             requested_timesteps=config.total_timesteps,
@@ -1061,7 +1108,7 @@ def fit_shared_portfolio_ppo(
                     f"{type(journal_close_error).__name__}: {journal_close_error}"
                 )
         try:
-            _write_unique(root / "failure.json", failure)
+            write_training_record(root / "failure.json", failure)
         except BaseException as write_error:
             error.add_note(
                 "Failure receipt could not be persisted: "

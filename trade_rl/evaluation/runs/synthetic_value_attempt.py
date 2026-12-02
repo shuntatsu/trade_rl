@@ -236,9 +236,17 @@ def _read_record(root: Path, relative: str) -> tuple[dict[str, object], str]:
         encoded = handle.read()
     try:
         decoded: object = json.loads(encoded.decode("utf-8"))
-    except (UnicodeError, ValueError) as error:
+    except (UnicodeError, ValueError, RecursionError) as error:
         raise ValueError(f"invalid attempt JSON: {relative}") from error
-    if not isinstance(decoded, dict) or canonical_json_bytes(decoded) != encoded:
+    if not isinstance(decoded, dict):
+        raise ValueError(f"attempt JSON is not canonical: {relative}")
+    try:
+        canonical = canonical_json_bytes(decoded)
+    except RecursionError as error:
+        raise ValueError(
+            f"attempt JSON exceeds canonical recursion limit: {relative}"
+        ) from error
+    if canonical != encoded:
         raise ValueError(f"attempt JSON is not canonical: {relative}")
     return cast(dict[str, object], decoded), hashlib.sha256(encoded).hexdigest()
 

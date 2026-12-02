@@ -168,6 +168,46 @@ def _wilder_average(
     if first >= stop:
         return result
     result[first] = float(portable_mean(values[start : first + 1]))
+    if (
+        type(start) is int
+        and type(stop) is int
+        and type(period) is int
+        and type(values) is np.ndarray
+        and values.ndim == 1
+        and values.dtype == np.dtype(np.float64)
+        and 0 <= start <= first < stop <= len(values)
+        and 1 <= period <= 65_536
+        and 8 <= stop - first - 1 <= 65_536
+    ):
+        for begin in range(first + 1, stop, 256):
+            end = min(begin + 256, stop)
+            previous = float(result[begin - 1])
+            sample = values[begin:end]
+            if (
+                (previous == 0.0 or 1e-100 <= previous <= 1e100)
+                and np.isfinite(sample).all()
+                and np.all((sample == 0.0) | ((sample >= 1e-100) & (sample <= 1e100)))
+            ):
+                # Nonnegative operands prevent cancellation. For period >= 2,
+                # even allowing a factor-four loss per rounded update, a
+                # positive mean stays above 1e-106 * 4**-256 (> 1e-261)
+                # within this block. A new positive input starts above 1e-106;
+                # period 1 simply replaces the previous value. Conversely,
+                # a factor-two growth bound per step keeps the product and
+                # sum below 1e183. No exceptional arithmetic is skipped.
+                # Keep each multiply, add, and divide in its original order,
+                # using native binary64 scalars; never combine the recurrence.
+                output: list[float] = []
+                for value in sample.tolist():
+                    previous = ((period - 1) * previous + value) / period
+                    output.append(previous)
+                result[begin:end] = output
+            else:
+                for index in range(begin, end):
+                    result[index] = (
+                        (period - 1) * result[index - 1] + values[index]
+                    ) / period
+        return result
     for index in range(first + 1, stop):
         result[index] = ((period - 1) * result[index - 1] + values[index]) / period
     return result

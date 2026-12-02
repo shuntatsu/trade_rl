@@ -598,7 +598,7 @@ def inspect_study(root: str | Path) -> StudySnapshot:
             "Study root must already exist as a regular directory"
         )
     store = StudyStore(path)
-    with store.mutation_lock():
+    with store._publication_read_lock(blocking=True):
         return _reconstruct(store).snapshot(store.root)
 
 

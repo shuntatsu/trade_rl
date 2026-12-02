@@ -26,7 +26,7 @@
     {
       "path": "docs/architecture/controlled-experiment-loop.md",
       "heading": "State machine and lineage",
-      "sha256": "fda7c3f0bdfbc870deeaccd510e11641424ccf76adced01c97d070f93f9f69f1"
+      "sha256": "46a504f935719351758f77ee01169d072f03e108834e0f31fcabb3f73e55992f"
     },
     {
       "path": "docs/architecture/controlled-experiment-loop.md",
@@ -36,7 +36,7 @@
     {
       "path": "docs/architecture/controlled-experiment-loop.md",
       "heading": "Failure / tamper contract",
-      "sha256": "ad15a9a8709e2f8838d80e8b5127a4abfe5808eaa17989bc1f878ab02ae16883"
+      "sha256": "d8a7687bff9f8fb6040692f0298c13f3db084676c8cda12c425624d38c0e5404"
     }
   ],
   "code_references": []

@@ -557,3 +557,26 @@ def test_product_published_comparison_delegates_to_shared_replay_and_artifact_ad
             "trade_rl.integrations",
         )
     )
+
+
+def test_credit_target_session_reuses_only_product_event_and_native_order_authorities():
+    path = PACKAGE / "simulation" / "stateful" / "credit_session.py"
+    imports = collect_imports(path)
+    assert "trade_rl.simulation.product_accounts.credit_event" in imports
+    assert "trade_rl.simulation.product_accounts.credit_tape" in imports
+    assert "trade_rl.simulation.orders.model" in imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "gymnasium",
+            "torch",
+            "stable_baselines3",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.strategies",
+            "trade_rl.evaluation",
+            "trade_rl.integrations",
+            "trade_rl.data",
+        )
+    )

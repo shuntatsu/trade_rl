@@ -4,8 +4,8 @@ One caller-observed mark and one contract per event. The caller supplies an
 adverse executable price and capacity; this module does not discover fills,
 choose a venue liquidation priority or reconstruct an intrabar event path.
 All wallet changes go through FuturesAccount.fill and maintenance uses the
-existing product-margin owner. The current contract has uniform rates; tier
-schedule integration must re-establish the minimum-lot selection proof.
+existing product-margin owner. Uniform and progressive maintenance both
+support a minimum-lot proof under one constant adverse price and fee rate.
 """
 
 from __future__ import annotations
@@ -227,22 +227,38 @@ def liquidate_futures(
 
     maximum = candidate(lots)
     chosen = maximum
-    if lots and _healthy(maximum[0]):
-        # With a fixed uniform maintenance rate and constant execution price
-        # and fees, surplus is affine in the number of closed lots. Starting
-        # from a breach, a healthy endpoint proves a positive slope. Binary
-        # search the first strictly positive surplus using the actual account
-        # transition, not a separate rounded P&L formula.
-        low, high = 0, lots
-        while low + 1 < high:
-            middle = (low + high) // 2
-            if _healthy(candidate(middle)[0]):
-                high = middle
-            else:
-                low = middle
-        chosen = candidate(high)
-        if not _healthy(chosen[0]) or _healthy(candidate(high - 1)[0]):
-            raise ValueError("liquidation minimum-lot proof failed")
+    if lots:
+        # Equity after n lots is affine at a constant executable price and
+        # fee rate. Progressive maintenance is convex in remaining notional
+        # (nondecreasing marginal rates). Surplus is therefore concave in n:
+        # find a healthy endpoint or a discrete peak, then the first strictly
+        # positive surplus. A bad maximum is NOT proof all smaller fills fail.
+        healthy_end = lots
+        if cleared.margin_schedule is not None and not _healthy(maximum[0]):
+
+            def surplus(count: int) -> Fraction:
+                margin = candidate(count)[0].margin
+                return margin.equity_quote - margin.maintenance_quote
+
+            low, high = 0, lots
+            while low < high:
+                middle = (low + high) // 2
+                if surplus(middle) < surplus(middle + 1):
+                    low = middle + 1
+                else:
+                    high = middle
+            healthy_end = low
+        if healthy_end and _healthy(candidate(healthy_end)[0]):
+            low, high = 0, healthy_end
+            while low + 1 < high:
+                middle = (low + high) // 2
+                if _healthy(candidate(middle)[0]):
+                    high = middle
+                else:
+                    low = middle
+            chosen = candidate(high)
+            if not _healthy(chosen[0]) or _healthy(candidate(high - 1)[0]):
+                raise ValueError("liquidation minimum-lot proof failed")
 
     after, closed, execution_fee, liquidation_fee = chosen
     flat = all(not p.quantity for p in after.account.positions)

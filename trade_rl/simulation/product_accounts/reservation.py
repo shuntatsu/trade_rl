@@ -15,7 +15,11 @@ from typing import cast
 from trade_rl._validation import require_sha256
 from trade_rl.artifacts.canonical import to_json_value
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.simulation.margin import _position_margin_requirements
+from trade_rl.simulation.margin import (
+    FixedMarginSchedule,
+    _bracket_requirements,
+    _position_margin_requirements,
+)
 from trade_rl.simulation.orders.model import (
     OrderBookState,
     OrderIntent,
@@ -42,6 +46,7 @@ from trade_rl.simulation.quantities import (
 )
 
 _SCHEMA = "linear_futures_margin_account_v1"
+_TIERED_SCHEMA = "linear_futures_margin_account_tiered_v1"
 _MAX_HISTORY = 100_000
 
 
@@ -179,6 +184,8 @@ class FuturesMarginAccount:
     order_book: OrderBookState
     reservations: tuple[MarginReservation, ...]
     funded_symbols: tuple[str, ...] = ()
+    margin_schedule: FixedMarginSchedule | None = None
+    mark_time_ns: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -190,6 +197,7 @@ class FuturesMarginAccount:
             raise ValueError("dataset ID must be native")
         require_sha256(self.dataset_id, field="dataset ID")
         revision(self.mark_index)
+        self._require_margin_schedule()
         if (
             type(self.funded_symbols) is not tuple
             or any(type(name) is not str for name in self.funded_symbols)
@@ -282,23 +290,113 @@ class FuturesMarginAccount:
                 raise ValueError("reservation ceiling below submission reference")
         _ = self.margin
 
+    def _require_margin_schedule(self) -> None:
+        schedule = self.margin_schedule
+        if schedule is None:
+            if self.mark_time_ns is not None:
+                raise ValueError("legacy product margin has no schedule timestamp")
+            return
+        if type(schedule) is not FixedMarginSchedule:
+            raise ValueError("product margin requires a native fixed schedule")
+        stamp = self.mark_time_ns
+        if type(stamp) is not int or not -(2**63) < stamp < 2**63:
+            raise ValueError("product margin schedule requires exact UTC nanoseconds")
+        schedule.require_dataset(
+            dataset_id=self.dataset_id,
+            symbols=tuple(p.contract.symbol for p in self.account.positions),
+            first_ns=stamp,
+            last_ns=stamp,
+        )
+        if schedule.quote_currency != self.account.quote_currency:
+            raise ValueError(
+                "product margin schedule quote currency differs from account"
+            )
+        for p, row in zip(self.account.positions, schedule.symbols, strict=True):
+            c = p.contract
+            for brackets, leverage in (
+                (row.long, c.long_leverage),
+                (row.short, c.short_leverage),
+            ):
+                if len(brackets) > 1024:
+                    raise ValueError(
+                        "product margin bracket roster exceeds persisted bound"
+                    )
+                for bracket in brackets:
+                    if Fraction.from_float(bracket.initial_margin_rate) * leverage < 1:
+                        raise ValueError(
+                            "product margin schedule exceeds contract leverage"
+                        )
+                    if (
+                        Fraction.from_float(bracket.maintenance_margin_rate)
+                        < c.maintenance_rate
+                    ):
+                        raise ValueError(
+                            "product margin schedule below contract maintenance floor"
+                        )
+
     @classmethod
     def open(
-        cls, account: FuturesAccount, *, dataset_id: str, mark_index: int = 0
+        cls,
+        account: FuturesAccount,
+        *,
+        dataset_id: str,
+        mark_index: int = 0,
+        margin_schedule: FixedMarginSchedule | None = None,
+        mark_time_ns: int | None = None,
     ) -> FuturesMarginAccount:
-        return cls(account, dataset_id, mark_index, OrderBookState.empty(), ())
+        return cls(
+            account,
+            dataset_id,
+            mark_index,
+            OrderBookState.empty(),
+            (),
+            margin_schedule=margin_schedule,
+            mark_time_ns=mark_time_ns,
+        )
 
     @property
     def policy_digest(self) -> str:
-        return content_digest(
-            {
-                "schema": "linear_futures_reservation_policy_v1",
-                "quote_currency": self.account.quote_currency,
-                "contracts": [p.contract.payload() for p in self.account.positions],
-                "order_semantics": "one_market_order_per_symbol_exact_remaining",
-                "reservation_semantics": "full_opening_notional_plus_fee_no_unfilled_close_credit",
-                "fill_mark_semantics": "current_explicit_mark_and_actual_price",
-            }
+        payload: dict[str, object] = {
+            "schema": "linear_futures_reservation_policy_v1",
+            "quote_currency": self.account.quote_currency,
+            "contracts": [p.contract.payload() for p in self.account.positions],
+            "order_semantics": "one_market_order_per_symbol_exact_remaining",
+            "reservation_semantics": "full_opening_notional_plus_fee_no_unfilled_close_credit",
+            "fill_mark_semantics": "current_explicit_mark_and_actual_price",
+        }
+        if self.margin_schedule is not None:
+            payload.update(
+                schema="linear_futures_reservation_policy_tiered_v1",
+                margin_schedule_digest=self.margin_schedule.digest,
+                reservation_semantics="progressive_marginal_opening_notional_plus_fee_no_unfilled_close_credit",
+                fill_mark_semantics="current_explicit_mark_time_and_actual_price",
+            )
+        return content_digest(payload)
+
+    def _position_requirements(
+        self, index: int, signed_notional: Fraction
+    ) -> tuple[Fraction, Fraction]:
+        schedule = self.margin_schedule
+        if schedule is None:
+            return _requirements(self.account.positions[index], signed_notional)
+        row = schedule.symbols[index]
+        return _bracket_requirements(
+            abs(signed_notional), row.long if signed_notional >= 0 else row.short
+        )
+
+    def _reserved_requirement(
+        self, index: int, signed_notional: Fraction, effective_price: Fraction
+    ) -> Fraction:
+        p = self.account.positions[index]
+        if self.margin_schedule is None or p.quantity * signed_notional <= 0:
+            return self._position_requirements(index, signed_notional)[0]
+        # Use the same marginal schedule above the same-side held inventory,
+        # valued at the reservation ceiling. A fresh first-band calculation
+        # would underreserve an add-on to an already higher-tier position.
+        base = p.quantity * p.contract.multiplier * effective_price
+        return (
+            self._position_requirements(index, base + signed_notional)[0]
+            - self._position_requirements(index, base)[0]
         )
 
     def _validate_intent(self, intent: OrderIntent) -> None:
@@ -328,24 +426,25 @@ class FuturesMarginAccount:
     @property
     def margin(self) -> FuturesMarginSnapshot:
         initial = maintenance = gross = reserved = fees = ZERO
-        for p in self.account.positions:
+        for index, p in enumerate(self.account.positions):
             notional = p.mark_notional
             gross += abs(notional)
-            i, m = _requirements(p, notional)
+            i, m = self._position_requirements(index, notional)
             initial += i
             maintenance += m
         for order, reservation in zip(
             self.order_book.active_orders, self.reservations, strict=True
         ):
-            p = self.account.positions[order.intent.symbol_index]
+            index = order.intent.symbol_index
+            p = self.account.positions[index]
+            effective_price = max(p.mark_price, reservation.price_ceiling)
             signed_notional = (
-                _remaining(order)
-                * p.contract.multiplier
-                * max(p.mark_price, reservation.price_ceiling)
+                _remaining(order) * p.contract.multiplier * effective_price
             )
             if not order.intent.reduce_only:
-                i, _ = _requirements(p, signed_notional)
-                reserved += i
+                reserved += self._reserved_requirement(
+                    index, signed_notional, effective_price
+                )
             fees += abs(signed_notional) * reservation.fee_rate_ceiling
         return FuturesMarginSnapshot(
             self.account.equity_quote, gross, initial, maintenance, reserved, fees
@@ -418,10 +517,23 @@ class FuturesMarginAccount:
         )
 
     def mark(
-        self, marks: tuple[Fraction, ...], *, processing_index: int
+        self,
+        marks: tuple[Fraction, ...],
+        *,
+        processing_index: int,
+        mark_time_ns: int | None = None,
     ) -> FuturesMarginAccount:
         if revision(processing_index) <= self.mark_index:
             raise ValueError("new mark index must advance")
+        if self.margin_schedule is not None:
+            if (
+                type(mark_time_ns) is not int
+                or self.mark_time_ns is None
+                or mark_time_ns <= self.mark_time_ns
+            ):
+                raise ValueError("product margin schedule mark time must advance")
+        elif mark_time_ns is not None:
+            raise ValueError("legacy product margin has no schedule timestamp")
         account = self.account.mark(marks)
         book = self.order_book
         expired = set()
@@ -442,6 +554,7 @@ class FuturesMarginAccount:
             self,
             account=account,
             mark_index=processing_index,
+            mark_time_ns=mark_time_ns,
             funded_symbols=(),
             order_book=book,
             reservations=tuple(
@@ -559,7 +672,7 @@ class FuturesMarginAccount:
         return result
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": _SCHEMA,
             "dataset_id": self.dataset_id,
             "policy_digest": self.policy_digest,
@@ -572,6 +685,14 @@ class FuturesMarginAccount:
             ],
             "reservations": [r.payload() for r in self.reservations],
         }
+        if self.margin_schedule is not None:
+            payload.update(
+                schema=_TIERED_SCHEMA,
+                margin_schedule=self.margin_schedule.payload(),
+                margin_schedule_digest=self.margin_schedule.digest,
+                mark_time_ns=self.mark_time_ns,
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -581,6 +702,9 @@ class FuturesMarginAccount:
     def from_payload(
         cls, value: object, *, expected_digest: str
     ) -> FuturesMarginAccount:
+        if type(value) is not dict or type(value.get("schema")) is not str:
+            raise ValueError("unsupported futures margin account schema")
+        tiered = value["schema"] == _TIERED_SCHEMA
         p = record(
             value,
             {
@@ -593,12 +717,17 @@ class FuturesMarginAccount:
                 "active_orders",
                 "terminal_orders",
                 "reservations",
-            },
+            }
+            | (
+                {"margin_schedule", "margin_schedule_digest", "mark_time_ns"}
+                if tiered
+                else set()
+            ),
             field="futures margin account",
         )
         if (
             type(p["schema"]) is not str
-            or p["schema"] != _SCHEMA
+            or p["schema"] not in (_SCHEMA, _TIERED_SCHEMA)
             or type(p["dataset_id"]) is not str
         ):
             raise ValueError("unsupported futures margin account schema")
@@ -613,6 +742,13 @@ class FuturesMarginAccount:
             raise ValueError("terminal order history exceeds bounded checkpoint")
         account = FuturesAccount.from_payload(
             p["account"], expected_digest=content_digest(p["account"])
+        )
+        schedule = (
+            FixedMarginSchedule.from_payload(
+                p["margin_schedule"], expected_digest=p["margin_schedule_digest"]
+            )
+            if tiered
+            else None
         )
         session = cls(
             account,
@@ -637,6 +773,8 @@ class FuturesMarginAccount:
                     p["funded_symbols"], field="funded symbols", empty=True
                 )
             ),
+            margin_schedule=schedule,
+            mark_time_ns=p["mark_time_ns"] if tiered else None,
         )
         for order in session.order_book.terminal_orders:
             session._validate_intent(order.intent)

@@ -239,7 +239,7 @@ def _read_artifact(output_root: str | Path) -> FinalEvaluationAuthorization:
     try:
         raw_bytes = artifact_path.read_bytes()
         raw = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ArtifactIntegrityError(
             "authorization artifact JSON is malformed"
         ) from error
@@ -248,7 +248,13 @@ def _read_artifact(output_root: str | Path) -> FinalEvaluationAuthorization:
             "authorization artifact must contain a JSON object"
         )
     payload = cast(dict[str, object], raw)
-    if raw_bytes != canonical_json_bytes(payload):
+    try:
+        canonical_bytes = canonical_json_bytes(payload)
+    except (ValueError, RecursionError) as error:
+        raise ArtifactIntegrityError(
+            "authorization artifact contains a non-canonical JSON value"
+        ) from error
+    if raw_bytes != canonical_bytes:
         raise ArtifactIntegrityError(
             "authorization artifact must use canonical JSON bytes"
         )

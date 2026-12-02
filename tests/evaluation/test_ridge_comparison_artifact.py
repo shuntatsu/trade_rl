@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
+import sys
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1014,3 +1016,97 @@ def test_publish_failure_cleans_only_owned_staging_and_leaves_no_final(
     assert not root.exists()
     assert sentinel.read_bytes() == b"preserve"
     assert tuple(tmp_path.glob(".comparison.staging-*")) == (unowned_stage,)
+
+
+@pytest.mark.parametrize("domain", [_DIGEST_DOMAIN, _DIGEST_DOMAIN_V2])
+@pytest.mark.parametrize("opening,closing", [(b"[", b"]"), (b'{"x":', b"}")])
+def test_loader_classifies_decoder_recursion(
+    tmp_path: Path, domain: bytes, opening: bytes, closing: bytes
+) -> None:
+    root = tmp_path / "comparison"
+    root.mkdir()
+    raw = opening * 10000 + b"0" + closing * 10000
+    path = root / "comparison.json"
+    path.write_bytes(raw)
+    digest = hashlib.sha256(domain + raw).hexdigest()
+
+    with pytest.raises(
+        ValueError, match="comparison artifact is not valid JSON"
+    ) as exc:
+        load_ridge_comparison_artifact(root, expected_digest=digest)
+
+    assert isinstance(exc.value.__cause__, RecursionError)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("include_forecast_diagnostics", [False, True])
+@pytest.mark.parametrize("field", ["metrics", "closed_trades"])
+def test_loader_classifies_semantic_canonical_recursion(
+    tmp_path: Path, include_forecast_diagnostics: bool, field: str
+) -> None:
+    comparison, provenance = _comparison(
+        tmp_path, include_forecast_diagnostics=include_forecast_diagnostics
+    )
+    root = tmp_path / "comparison"
+    digest = publish_ridge_comparison_artifact(root, comparison, provenance=provenance)
+    loaded = load_ridge_comparison_artifact(root, expected_digest=digest)
+    payload = _mutable_payload(loaded)
+    nested = json.loads('{"x":' * 300 + "0" + "}" * 300)
+    arms = cast(list[dict[str, object]], payload["arms"])
+    if field == "metrics":
+        metrics = cast(dict[str, object], arms[0]["metrics"])
+        metrics["total_return"] = nested
+    else:
+        diagnostics = cast(dict[str, object], arms[0]["diagnostics"])
+        closed = cast(dict[str, object], diagnostics["closed_trades"])
+        closed["win_rate"] = nested
+    # The stdlib encoder can construct this invalid derived field without
+    # calling the repository's recursive canonical conversion.
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    artifact = root / "comparison.json"
+    artifact.write_bytes(raw)
+    digest = _digest(raw)
+
+    script = """
+import json
+import sys
+import traceback
+from pathlib import Path
+
+from trade_rl.evaluation.runs import load_ridge_comparison_artifact
+
+root = Path(sys.argv[1])
+sys.setrecursionlimit(500)
+assert type(json.loads((root / "comparison.json").read_bytes())) is dict
+try:
+    load_ridge_comparison_artifact(root, expected_digest=sys.argv[2])
+except ValueError as error:
+    assert str(error) == "comparison artifact exceeds canonical recursion limit"
+    assert isinstance(error.__cause__, RecursionError)
+    # Distinguish recursion in derived-field validation from a premature
+    # whole-payload canonicalization producing the same exception message.
+    expected_frame = {
+        "metrics": "_validate_arm",
+        "closed_trades": "_validate_diagnostics",
+    }[sys.argv[3]]
+    semantic_frames = {
+        frame.f_code.co_name
+        for frame, _ in traceback.walk_tb(error.__cause__.__traceback__)
+        if frame.f_globals.get("__name__")
+        == "trade_rl.evaluation.runs.ridge_comparison_artifact"
+    }
+    assert expected_frame in semantic_frames, semantic_frames
+    assert "_validate_payload" in semantic_frames, semantic_frames
+else:
+    raise AssertionError("malformed derived field was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(root), digest, field],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert artifact.read_bytes() == raw

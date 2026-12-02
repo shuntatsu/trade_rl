@@ -127,6 +127,30 @@ def _true_range(
 ) -> np.ndarray:
     result = np.zeros_like(close, dtype=np.float64)
     result[start] = high[start] - low[start]
+    if (
+        type(start) is int
+        and type(stop) is int
+        and type(close) is np.ndarray
+        and 0 <= start < stop <= len(close)
+        and 8 <= stop - start <= 65_536
+        and all(
+            type(a) is np.ndarray
+            and a.ndim == 1
+            and a.shape == close.shape
+            and _native_ratio_prices_safe(a[start:stop])
+            for a in (high, low, close)
+        )
+    ):
+        # Positive native operands in the admitted envelope have finite
+        # normal differences (or exact zero), so operation reordering
+        # cannot change floating-point warning or exception priority.
+        span = high[start + 1 : stop] - low[start + 1 : stop]
+        upper = np.abs(high[start + 1 : stop] - close[start : stop - 1])
+        lower = np.abs(low[start + 1 : stop] - close[start : stop - 1])
+        # Python max selects the first equal element. Preserve it exactly.
+        span = np.where(upper > span, upper, span)
+        result[start + 1 : stop] = np.where(lower > span, lower, span)
+        return result
     for index in range(start + 1, stop):
         result[index] = max(
             high[index] - low[index],
@@ -327,11 +351,33 @@ def _directional_wilder(
     tr = _true_range(high, low, close, 0, size)
     plus_dm = np.zeros_like(close, dtype=np.float64)
     minus_dm = np.zeros_like(close, dtype=np.float64)
-    for offset in range(1, size):
-        up = high[offset] - high[offset - 1]
-        down = low[offset - 1] - low[offset]
-        plus_dm[offset] = up if up > down and up > 0.0 else 0.0
-        minus_dm[offset] = down if down > up and down > 0.0 else 0.0
+    if (
+        type(period) is int
+        and period > 0
+        and type(close) is np.ndarray
+        and close.ndim == 1
+        and close.dtype == np.dtype(np.float64)
+        and 8 <= size <= 65_536
+        and all(
+            type(a) is np.ndarray
+            and a.ndim == 1
+            and a.shape == close.shape
+            and _native_ratio_prices_safe(a)
+            for a in (high, low)
+        )
+    ):
+        # Preserve strict directional comparisons, including tied moves.
+        # The scalar Wilder seed and recurrence below remain unchanged.
+        up = high[1:] - high[:-1]
+        down = low[:-1] - low[1:]
+        plus_dm[1:] = np.where((up > down) & (up > 0.0), up, 0.0)
+        minus_dm[1:] = np.where((down > up) & (down > 0.0), down, 0.0)
+    else:
+        for offset in range(1, size):
+            up = high[offset] - high[offset - 1]
+            down = low[offset - 1] - low[offset]
+            plus_dm[offset] = up if up > down and up > 0.0 else 0.0
+            minus_dm[offset] = down if down > up and down > 0.0 else 0.0
     return (
         _wilder_average(tr, 0, size, period),
         _wilder_average(plus_dm, 0, size, period),
@@ -598,7 +644,7 @@ def _obv_flow_required(
 
 
 def _native_ratio_prices_safe(prices: np.ndarray) -> bool:
-    """Admit ratios with no exceptional float64 division; bound scan workspace."""
+    """Admit safe native positive price ratios/differences with bounded scans."""
     if (
         type(prices) is not np.ndarray
         or prices.dtype != np.dtype(np.float64)

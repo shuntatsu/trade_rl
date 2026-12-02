@@ -146,6 +146,34 @@ class CreditPortfolioGymEnv(gym.Env):
             "session_digest": self._session_digest,
         }
 
+    def semantic_payload(self) -> dict[str, object]:
+        """Product semantics independent of separately verified event identities."""
+        self._require_context()
+        context = self.context_payload()
+        for field in ("tape_digest", "event_policy_digest", "session_digest"):
+            del context[field]
+        context["schema"] = "local_credit_gym_semantics_v1"
+        context["published_mode"] = (
+            context.pop("published_dataset_artifact_digest") is not None
+        )
+        # The respective tape constructor checks Dataset identity and rule
+        # validity. Only those window-specific fields may differ.
+        policy = self._policy.payload()
+        rules = []
+        for rule in self._policy.rules:
+            payload = rule.payload()
+            for field in ("dataset_id", "valid_from_index", "valid_until_index"):
+                del payload[field]
+            rules.append(payload)
+        policy["rules"] = rules
+        context["event_policy"] = policy
+        return context
+
+    @property
+    def time_window_ns(self) -> tuple[int, int]:
+        self._require_context()
+        return self._tape.events[0].timestamp_ns, self._tape.events[-1].timestamp_ns
+
     def _require_context(self) -> None:
         if (
             type(self._tape) is not CreditEventTape

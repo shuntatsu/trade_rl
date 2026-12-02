@@ -1089,3 +1089,61 @@ def test_strict_json_rejects_duplicate_keys_and_noncanonical_bytes(raw: bytes) -
 
     with pytest.raises(ValueError, match="duplicate JSON key|not canonical JSON"):
         _strict_json(raw, field="synthetic record")
+
+
+@pytest.mark.parametrize("shape", ["array", "object"])
+def test_result_manifest_decoder_recursion_is_typed(tmp_path: Path, shape: str) -> None:
+    from trade_rl.evaluation.runs.portfolio_family_result_artifact import (
+        load_four_family_portfolio_result_artifact,
+    )
+
+    for name in (
+        "started/record.json",
+        "provenance/before/record.json",
+        "provenance/after/record.json",
+        "families/cash/record.json",
+        "families/fixed_trend/record.json",
+        "families/ridge_forecast/record.json",
+        "families/joint_ppo/record.json",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{}")
+    manifest = tmp_path / "result" / "manifest.json"
+    manifest.parent.mkdir()
+    opening, closing = (b"[", b"]") if shape == "array" else (b'{"x":', b"}")
+    raw = opening * 10_000 + b"0" + closing * 10_000
+    manifest.write_bytes(raw)
+
+    with pytest.raises(
+        ValueError, match="result manifest is not valid UTF-8 JSON"
+    ) as exc:
+        load_four_family_portfolio_result_artifact(
+            tmp_path, expected_digest="0" * 64, expected_identity=_identity()
+        )
+    assert isinstance(exc.value.__cause__, RecursionError)
+    assert manifest.read_bytes() == raw
+
+
+def test_strict_result_json_canonical_recursion_is_typed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_rl.evaluation.runs import portfolio_family_result_artifact as module
+
+    failure = RecursionError("synthetic canonical serializer fault")
+
+    def fail(value: object) -> bytes:
+        assert value == {"field": [0]}
+        raise failure
+
+    with monkeypatch.context() as context:
+        context.setattr(module, "canonical_json_bytes", fail)
+        with pytest.raises(
+            ValueError, match="synthetic record exceeds canonical JSON recursion limit"
+        ) as exc:
+            module._strict_json(b'{"field":[0]}', field="synthetic record")
+        assert exc.value.__cause__ is failure
+
+    assert module._strict_json(b'{"field":[0]}', field="synthetic record") == {
+        "field": [0]
+    }

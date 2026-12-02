@@ -631,3 +631,30 @@ def test_credit_weight_projection_reuses_shared_risk_and_credit_event():
             "trade_rl.data",
         )
     )
+
+
+def test_credit_gym_reuses_native_weight_session_and_replay_reuses_gym():
+    directory = PACKAGE / "strategies" / "rl"
+    imports = collect_imports(directory / "credit_env.py")
+    assert {
+        "trade_rl.simulation.stateful.credit_session",
+        "trade_rl.strategies.portfolio_policy_codec",
+    } <= imports
+    assert "trade_rl.strategies.rl.credit_env" in collect_imports(
+        directory / "credit_replay.py"
+    )
+    for name in ("credit_env.py", "credit_replay.py"):
+        imports = collect_imports(directory / name)
+        assert not any(
+            within_module(module, prefix)
+            for module in imports
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.integrations",
+                "trade_rl.evaluation",
+                "trade_rl.strategies.rl.hyperliquid_env",
+            )
+        )

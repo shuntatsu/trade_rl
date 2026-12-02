@@ -343,6 +343,10 @@ jobs:
           assert {case.attrib["classname"].split(".")[-1] for case in tests} == names
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in tests), "dedicated PPO PostgreSQL tests did not all pass"
           print(f"Dedicated PostgreSQL PPO: {len(tests)} passed, no skips")
+          credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_gym" and case.attrib.get("name") == "test_real_sb3_ppo_learning_and_checkpoint_smoke"]
+          assert len(credit) == 1, "credit Gym actual PPO test missing"
+          assert not any(credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit Gym actual PPO test did not pass"
+          print("Credit Gym actual PPO: passed, no skips")
           PY
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.data.artifacts.publication import (
@@ -25,6 +26,10 @@ from trade_rl.simulation.stateful.credit_session import (
     CreditTargetSession,
     CreditTargetSessionConfig,
 )
+
+if TYPE_CHECKING:
+    from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+    from trade_rl.strategies.rl.credit_env import CreditPortfolioGymEnv
 
 _BINDING = "credit_event_binding"
 
@@ -215,6 +220,40 @@ def build_published_credit_session(
         policy,
         limits,
         config=config,
+        expected_tape_digest=expected_tape_digest,
+        expected_policy_digest=policy.digest,
+        published_dataset_artifact_digest=artifact.artifact_digest,
+    )
+
+
+def build_published_credit_gym(
+    *,
+    dataset_artifact_root: str | Path,
+    expected_dataset_artifact_digest: str,
+    tape_payload: object,
+    expected_tape_digest: str,
+    policy: CreditEventPolicy,
+    limits: CreditLimitPolicy,
+    config: CreditTargetSessionConfig,
+    exposure_grid: ExposureActionGrid,
+) -> CreditPortfolioGymEnv:
+    """Verify both publications before allocating the credit Gym context."""
+    from trade_rl.strategies.rl.credit_env import CreditPortfolioGymEnv
+
+    artifact, _, tape = load_published_credit_inputs(
+        dataset_artifact_root=dataset_artifact_root,
+        expected_dataset_artifact_digest=expected_dataset_artifact_digest,
+        tape_payload=tape_payload,
+        expected_tape_digest=expected_tape_digest,
+        policy=policy,
+        limits=limits,
+    )
+    return CreditPortfolioGymEnv(
+        tape,
+        policy,
+        limits,
+        config=config,
+        exposure_grid=exposure_grid,
         expected_tape_digest=expected_tape_digest,
         expected_policy_digest=policy.digest,
         published_dataset_artifact_digest=artifact.artifact_digest,

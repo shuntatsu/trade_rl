@@ -292,6 +292,20 @@ class CreditTargetSession:
         return self._tape.events[self._offset]
 
     @property
+    def peak_equity(self) -> Fraction:
+        self._require_context()
+        if self._config.risk_config is None:
+            raise ValueError("credit peak equity requires weight mode")
+        return self._peak
+
+    @property
+    def max_drawdown(self) -> Fraction:
+        self._require_context()
+        if self._config.risk_config is None:
+            raise ValueError("credit drawdown requires weight mode")
+        return self._drawdown
+
+    @property
     def remaining_actor_events(self) -> int:
         return 0 if self._terminated else max(0, self._agent_stop - self._offset)
 

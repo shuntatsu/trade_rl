@@ -1,5 +1,8 @@
 """Published inputs and same-wallet cash/PPO comparison, synthetic software only."""
 
+import hashlib
+import shutil
+import zipfile
 from dataclasses import replace
 from fractions import Fraction as F
 
@@ -374,3 +377,98 @@ def test_artifact_pin_type_drift_is_refused(tmp_path):
     )
     with pytest.raises(ValueError, match="context"):
         env.reset()
+
+
+def test_same_dataset_and_tape_cannot_substitute_training_artifact_bytes(
+    published_trained, tmp_path, monkeypatch
+):
+    """Even a valid alternative publication is not the original training input."""
+    from trade_rl.evaluation.runs import hyperliquid_published
+    from trade_rl.strategies.rl import hyperliquid_bundle
+
+    bundle, plan = published_trained
+    alternate_root = tmp_path / "alternate-train"
+    shutil.copytree(plan.training.dataset_artifact_root, alternate_root)
+    arrays = alternate_root / "arrays.npz"
+    with zipfile.ZipFile(arrays, mode="a") as archive:
+        archive.comment = b"same arrays, distinct artifact bytes"
+    manifest_path = alternate_root / "manifest.json"
+    manifest = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["artifact_digest"]
+    manifest["arrays_digest"] = hashlib.sha256(arrays.read_bytes()).hexdigest()
+    alternate_digest = content_digest(manifest)
+    manifest["artifact_digest"] = alternate_digest
+    manifest_path.write_bytes(canonical_json_bytes(manifest))
+    assert alternate_digest != plan.training.expected_dataset_artifact_digest
+    alternate = replace(
+        plan.training,
+        dataset_artifact_root=alternate_root,
+        expected_dataset_artifact_digest=alternate_digest,
+    )
+    # Verify validity first: only the original artifact identity has changed.
+    original_env = _published_env(plan.training, plan.rules)
+    alternate_env = _published_env(alternate, plan.rules)
+    assert alternate.tape is plan.training.tape
+    assert alternate_env.semantic_payload() == original_env.semantic_payload()
+    assert (
+        alternate_env.context_payload()["tape_digest"]
+        == original_env.context_payload()["tape_digest"]
+    )
+    assert alternate_env.environment_digest != original_env.environment_digest
+    altered = replace(plan, training=alternate)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("model deserialized for a different training publication")
+
+    monkeypatch.setattr(hyperliquid_bundle, "_load_policy", forbidden)
+    with pytest.raises(ValueError, match="environment digest mismatch"):
+        hyperliquid_published.publish_hyperliquid_comparison(
+            tmp_path / "result",
+            altered,
+            bundle_root=bundle,
+            expected_plan_digest=altered.digest,
+        )
+    assert not (tmp_path / "result").exists()
+
+
+def test_rehashed_evaluation_tape_and_corrupted_publication_refused_before_load(
+    published_trained, tmp_path, monkeypatch
+):
+    from trade_rl.evaluation.runs import hyperliquid_published
+
+    bundle, plan = published_trained
+    tape = plan.evaluation.tape
+    changed = HyperliquidEventTape(
+        (replace(tape.events[0], source_sha256="c" * 64), *tape.events[1:])
+    )
+    altered = replace(
+        plan,
+        evaluation=replace(
+            plan.evaluation,
+            tape=changed,
+            expected_tape_digest=changed.digest,
+        ),
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("bundle loader called before both published pairs are verified")
+
+    monkeypatch.setattr(hyperliquid_published, "load_hyperliquid_ppo_bundle", forbidden)
+    result = tmp_path / "result"
+    with pytest.raises(ValueError, match="provenance"):
+        hyperliquid_published.publish_hyperliquid_comparison(
+            result,
+            altered,
+            bundle_root=bundle,
+            expected_plan_digest=altered.digest,
+        )
+    assert not result.exists()
+    (plan.evaluation.dataset_artifact_root / "arrays.npz").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="arrays digest"):
+        hyperliquid_published.publish_hyperliquid_comparison(
+            result,
+            plan,
+            bundle_root=bundle,
+            expected_plan_digest=plan.digest,
+        )
+    assert not result.exists()

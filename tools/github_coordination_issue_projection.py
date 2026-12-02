@@ -83,9 +83,11 @@ def _issue_state(
         or "pull_request" in issue
     ):
         raise ValueError("Issue identity, repository or open state differs")
-    count = _positive_id(issue.get("comments"), "Issue comments count")
-    if count > _MAX_ISSUE_COMMENTS:
-        raise ValueError("Issue comments exceed bounded enumeration")
+    count = issue.get("comments")
+    if type(count) is not int or not 0 <= count <= _MAX_ISSUE_COMMENTS:
+        raise ValueError(
+            "Issue comments count is invalid or exceeds bounded enumeration"
+        )
     updated_at = issue.get("updated_at")
     if (
         type(updated_at) is not str
@@ -143,6 +145,27 @@ def _comment_rows(
     return tuple(rows)
 
 
+def _stable_issue_comments(
+    api: IssueReadApi, projection: EnrollmentProjection
+) -> tuple[
+    tuple[int, int, str, str, str, int, str], tuple[tuple[int, int, str, str], ...]
+]:
+    """Stable bounded roster, including a verified empty Issue."""
+    initial = _issue_state(api, projection)
+    first = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
+    middle = _issue_state(api, projection)
+    if middle != initial:
+        raise ValueError("Issue changed during projection readback")
+    second = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
+    final = _issue_state(api, projection)
+    if final != initial:
+        raise ValueError("Issue changed during projection readback")
+    if second != first:
+        raise ValueError("Issue comments changed during projection readback")
+
+    return initial, first
+
+
 def observe_issue_projection(
     api: IssueReadApi,
     *,
@@ -159,17 +182,7 @@ def observe_issue_projection(
         raise ValueError("projection must be an EnrollmentProjection")
     _positive_id(expected_publisher_user_id, "expected publisher user id")
 
-    initial = _issue_state(api, projection)
-    first = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
-    middle = _issue_state(api, projection)
-    if middle != initial:
-        raise ValueError("Issue changed during projection readback")
-    second = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
-    final = _issue_state(api, projection)
-    if final != initial:
-        raise ValueError("Issue changed during projection readback")
-    if second != first:
-        raise ValueError("Issue comments changed during projection readback")
+    _, first = _stable_issue_comments(api, projection)
 
     matching: list[tuple[int, int]] = []
     for comment_id, user_id, body, _updated_at in first:

@@ -218,15 +218,20 @@ def _regular_file_identity(status: os.stat_result) -> tuple[int, int, int, int, 
     )
 
 
-def read_regular_file_snapshot(path: Path, *, field: str) -> bytes:
+def read_regular_file_snapshot(
+    path: Path, *, field: str, max_bytes: int | None = None
+) -> bytes:
     """Read one no-follow regular-file snapshot and detect observed mutation.
 
     Compare the pre-open stat, descriptor, byte count and visible path before
-    returning bytes. Bound concurrent growth to one extra byte. This is not
-    an absolute byte budget, external authenticity or a filesystem transaction.
+    returning bytes. Bound concurrent growth to one extra byte. An optional
+    initial-size limit is checked before descriptor open. This is not external
+    authenticity or a filesystem transaction.
     Validation, observed mutation and filesystem I/O errors are ValueError,
     distinct from any decoding error in the caller.
     """
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError("max_bytes must be a positive integer")
     regular_error = f"{field} must be a regular file"
     changed_error = f"{field} changed during read"
     try:
@@ -239,6 +244,8 @@ def read_regular_file_snapshot(path: Path, *, field: str) -> bytes:
             raise ValueError(regular_error)
     except OSError as error:
         raise ValueError(regular_error) from error
+    if max_bytes is not None and inspected.st_size > max_bytes:
+        raise ValueError(f"{field} exceeds the {max_bytes}-byte limit")
     expected = _regular_file_identity(inspected)
     try:
         with open_regular_binary(path, field=field) as handle:

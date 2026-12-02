@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Protocol
 
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
+from trade_rl.evaluation.experiments._json_io import bounded_m2_json_bytes
 from trade_rl.evaluation.experiments.bootstrap._json_reader import _read_json_object
 from trade_rl.evaluation.experiments.bootstrap.config import CanonicalM2BootstrapConfig
 from trade_rl.integrations.binance import (
@@ -211,11 +213,11 @@ def _vision_plan_payload(config: CanonicalM2BootstrapConfig) -> dict[str, object
 
 
 def _write_json(path: Path, payload: dict[str, object]) -> None:
-    path.write_text(
+    encoded = (
         json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        + "\n",
-        encoding="utf-8",
-    )
+        + os.linesep
+    ).encode("utf-8")
+    path.write_bytes(bounded_m2_json_bytes(encoded, field="Vision JSON"))
 
 
 def _read_plan(path: Path) -> dict[str, object]:

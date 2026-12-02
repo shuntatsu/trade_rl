@@ -118,7 +118,11 @@ def test_unfinished_workflow_statuses_all_protect_branch_refs(
         return {
             "total_count": 1,
             "workflow_runs": [
-                {"id": 1, "head_branch": f"task/{status}", "status": status}
+                {
+                    "id": len(seen_statuses),
+                    "head_branch": f"task/{status}",
+                    "status": status,
+                }
             ],
         }
 
@@ -429,7 +433,11 @@ def test_six_transient_incomplete_workflow_rosters_recover_with_fresh_complete_r
         return {
             "total_count": 1,
             "workflow_runs": [
-                {"id": 100 + attempted, "status": status, "head_branch": "task/current"}
+                {
+                    "id": 100 + len(statuses_seen),
+                    "status": status,
+                    "head_branch": "task/current",
+                }
             ],
         }
 
@@ -796,3 +804,133 @@ def test_full_workflow_page_requires_empty_successor(
             f"task/{i}" for i in range(1, count + 1)
         )
         assert pages == expected_pages
+
+
+@pytest.mark.parametrize("same_branch", [True, False])
+def test_workflow_run_repeated_across_statuses_is_inconsistent(
+    monkeypatch: pytest.MonkeyPatch,
+    same_branch: bool,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        assert query is not None and query["page"] == "1"
+        status = query["status"]
+        calls.append(status)
+        if status in ("requested", "waiting"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 17,
+                        "status": status,
+                        "head_branch": (
+                            "feature/first"
+                            if same_branch or status == "requested"
+                            else "feature/second"
+                        ),
+                    }
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match=r"workflow run id 17.*requested.*waiting"):
+        api.active_workflow_branch_names()
+    assert calls == ["requested", "waiting"] * 8
+    assert len(sleeps) == 7
+
+
+def test_cross_status_drift_discards_entire_scan_before_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    attempts = 0
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        nonlocal attempts
+        assert method == "GET" and suffix == "actions/runs"
+        status = query["status"]
+        calls.append(status)
+        if status == "requested":
+            attempts += 1
+        if attempts == 1 and status in ("requested", "waiting"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 17,
+                        "status": status,
+                        "head_branch": f"feature/discard-{status}",
+                    }
+                ],
+            }
+        if attempts == 2 and status == "in_progress":
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 21, "status": status, "head_branch": "feature/fresh"}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    assert api.active_workflow_branch_names() == frozenset({"feature/fresh"})
+    assert calls == [
+        "requested",
+        "waiting",
+        "requested",
+        "waiting",
+        "pending",
+        "queued",
+        "in_progress",
+    ]
+    assert sleeps == [0.2]
+
+
+def test_incomplete_workflow_page_reports_exact_safe_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo",
+        token="do-not-print-token",
+        api_url="https://api.github.test",
+    )
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        if query["status"] == "in_progress":
+            return {"total_count": 2, "workflow_runs": []}
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError) as error:
+        api.active_workflow_branch_names()
+    message = str(error.value)
+    for field in (
+        "status=in_progress",
+        "page=1",
+        "total_count=2",
+        "expected_rows=2",
+        "returned_rows=0",
+    ):
+        assert field in message
+    assert "do-not-print-token" not in message

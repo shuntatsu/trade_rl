@@ -370,7 +370,7 @@ class GitHubApi:
             except _WorkflowRosterChanged:
                 if attempt == max_attempts - 1:
                     raise
-                # GitHub status transitions can shift total_count while paging.
+                # GitHub status transitions can shift counts or repeat a run ID across statuses.
                 # Restart every status/page; total retry delay is bounded at 25.4 s.
                 # Persistent inconsistency still aborts *before* any ref deletion.
                 time.sleep(0.2 * (2**attempt))
@@ -378,6 +378,7 @@ class GitHubApi:
 
     def _active_workflow_branch_names_once(self) -> frozenset[str]:
         names: set[str] = set()
+        run_statuses: dict[int, str] = {}
         for status in ("requested", "waiting", "pending", "queued", "in_progress"):
             page = 1
             expected_total: int | None = None
@@ -408,12 +409,16 @@ class GitHubApi:
                     expected_total = count
                 elif count != expected_total:
                     raise _WorkflowRosterChanged(
-                        "workflow run total_count changed between pages"
+                        "workflow run total_count changed between pages "
+                        f"(status={status}, page={page}, "
+                        f"initial_total_count={expected_total}, total_count={count})"
                     )
                 remaining = count - (page - 1) * 100
                 if remaining < 0 or len(runs) != min(100, remaining):
                     raise _WorkflowRosterChanged(
-                        "workflow run pagination is incomplete or exceeds total_count"
+                        "workflow run pagination is incomplete or exceeds total_count "
+                        f"(status={status}, page={page}, total_count={count}, "
+                        f"expected_rows={min(100, remaining)}, returned_rows={len(runs)})"
                     )
                 for run in runs:
                     if not isinstance(run, dict):
@@ -433,6 +438,15 @@ class GitHubApi:
                         raise RuntimeError(
                             "unfinished workflow run is missing its head_branch"
                         )
+                    previous_status = run_statuses.get(run_id)
+                    if previous_status is not None:
+                        # Status transition while reading distinct status rosters:
+                        # do not publish even a union of the partial observations.
+                        raise _WorkflowRosterChanged(
+                            f"workflow run id {run_id} appeared in both "
+                            f"{previous_status} and {status} (page={page})"
+                        )
+                    run_statuses[run_id] = status
                     names.add(head_branch)
                 # A full page cannot prove exhaustion, even if total_count agrees.
                 if len(seen_run_ids) == count and len(runs) < 100:

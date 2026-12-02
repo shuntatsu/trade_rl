@@ -288,3 +288,51 @@ def test_ignored_execution_declarations_are_refused(tmp_path, field, value):
     artifact = publish_market_dataset_artifact(tmp_path / "data", bad)
     with pytest.raises(ValueError, match="credit"):
         _load(artifact.root, artifact, tape, policy, limits)
+
+
+def test_published_credit_gym_admits_exact_artifact_and_rejects_rebound_tape(tmp_path):
+    from tests.strategies.rl.test_credit_gym import _grid, _risk_config
+    from trade_rl.evaluation.credit_dataset import build_published_credit_gym
+
+    ds, tape, policy, limits = _inputs()
+    artifact = publish_market_dataset_artifact(tmp_path / "data", ds)
+    kwargs = dict(
+        dataset_artifact_root=artifact.root,
+        expected_dataset_artifact_digest=artifact.artifact_digest,
+        tape_payload=tape.payload(),
+        expected_tape_digest=tape.digest,
+        policy=policy,
+        limits=limits,
+        config=_risk_config(),
+        exposure_grid=_grid(),
+    )
+    env = build_published_credit_gym(**kwargs)
+    assert (
+        env.context_payload()["published_dataset_artifact_digest"]
+        == artifact.artifact_digest
+    )
+    env.reset()
+    assert env.fresh().environment_digest == env.environment_digest
+    with pytest.raises(ValueError):
+        build_published_credit_gym(
+            **(kwargs | {"expected_dataset_artifact_digest": "f" * 64})
+        )
+    altered = CreditEventTape(
+        (
+            replace(
+                tape.events[0],
+                next_annual_rates=(F(1), *tape.events[0].next_annual_rates[1:]),
+            ),
+            *tape.events[1:],
+        )
+    )
+    with pytest.raises(ValueError, match="provenance"):
+        build_published_credit_gym(
+            **(
+                kwargs
+                | {
+                    "tape_payload": altered.payload(),
+                    "expected_tape_digest": altered.digest,
+                }
+            )
+        )

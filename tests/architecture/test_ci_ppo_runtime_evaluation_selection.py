@@ -37,3 +37,15 @@ def test_ppo_runtime_runs_four_family_actual_ppo_integration() -> None:
         "tests/evaluation/experiments/test_hyperliquid_experiment.py" in selected_tests
     )
     assert PROBABILITY_PROBE_TEST not in selected_tests
+
+
+def test_ppo_runtime_requires_credit_gym_actual_learning():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '--junitxml="$RUNNER_TEMP/ppo-runtime.xml"' in job
+    assert '"test_credit_gym"' in job
+    assert '"test_real_sb3_ppo_learning_and_checkpoint_smoke"' in job
+    assert "assert len(credit) == 1" in job
+    assert "credit[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

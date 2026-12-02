@@ -701,3 +701,438 @@ def test_journal_renewal_time_must_also_be_in_prior_lease(server):
     with pytest.raises(ValueError, match="prior lease lifetime"):
         _inspect_journal(server)
     assert len(server.mutations) == 1
+
+
+def _configure_head_advance(g):
+    from dataclasses import replace
+
+    from tools.agent_repo.coordination.leases import LeaseTiming
+    from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+
+    old = g.after.entries[0]
+    prior = g.after
+    old_head = old.status.head_sha
+    assert old_head is not None
+    new_head = "1" * 40
+    intermediate = "2" * 40
+    g.branch = new_head
+    g.lease = replace(
+        g.lease,
+        head_sha=new_head,
+        last_heartbeat_at=NOW,
+        expires_at=NOW + timedelta(minutes=10),
+    )
+    g.status = replace(old.status, head_sha=new_head)
+    candidate = replace(
+        old, status=g.status, lease_timing=LeaseTiming.from_lease(g.lease)
+    )
+    g.before = prior
+    g.after = CoordinatorRegistry(
+        prior.repository, (candidate,), schema_version=REGISTRY_V2
+    )
+    g.store(BEFORE, prior.canonical_bytes(), [{"sha": "3" * 40}])
+    g.store(AFTER, g.after.canonical_bytes(), [{"sha": BEFORE}])
+    for sha, parents in (
+        (new_head, [intermediate, MAIN]),
+        (intermediate, [old_head]),
+        (old_head, [MAIN]),
+    ):
+        g.objects["git/commits/" + sha] = {
+            "sha": sha,
+            "parents": [{"sha": p} for p in parents],
+            "tree": {"sha": "4" * 40},
+        }
+    return old_head, new_head
+
+
+def test_explicit_source_bound_head_advance_persists_and_recovers(server):
+    old, new = _configure_head_advance(server)
+    p = preview.preview_cooperative_enrollment(
+        "token",
+        packet=server.packet,
+        lease=server.lease,
+        status=server.status,
+        expected_issue_node_id="I_issue",
+        expected_oid=BEFORE,
+        expected_previous_head_sha=old,
+        candidate_oid=AFTER,
+    )
+    assert p.audit.plan.operation == "advance_head"
+    assert p.audit.plan.after_registry == server.after
+    assert p.candidate_commit_verified is True
+    assert not server.mutations
+    receipt = _execute(server, expected_previous_head_sha=old)
+    assert receipt["schema"] == "cooperative_enrollment_head_advance_cas_observation_v1"
+    assert receipt["operation"] == "advance_head"
+    assert receipt["previous_lease_head_sha"] == old
+    assert receipt["lease_head_sha"] == new
+    assert len(server.mutations) == 1
+    assert _rows(server)[-1]["receipt"] == receipt
+    assert _rows(server)[0]["previous_lease_head_sha"] == old
+    assert _rows(server)[1]["previous_lease_head_sha"] == old
+    result = tx.inspect_cooperative_enrollment(
+        "token",
+        expected_oid=BEFORE,
+        candidate_oid=AFTER,
+        expected_previous_head_sha=old,
+        journal_directory=server.journal.parent,
+    )
+    assert (
+        result["schema"]
+        == "cooperative_enrollment_head_advance_journal_reconciliation_v1"
+    )
+    assert result["classification"] == "AFTER_OBSERVED_UNATTRIBUTED"
+    assert result["journal_intent_matches_candidate"] is True
+    assert result["previous_lease_head_sha"] == old
+    assert result["lease_head_sha"] == new
+    assert all(
+        result[key] is False
+        for key in (
+            "authoritative_registry_established",
+            "task_registry_complete",
+            "lease_reassignment_authorized",
+            "cleanup_authorized",
+            "retry_authorized",
+            "rollback_authorized",
+            "writer_attribution_verified",
+        )
+    )
+
+
+def test_legacy_path_does_not_accept_head_change(server):
+    _configure_head_advance(server)
+    with pytest.raises(ValueError, match="branch advance"):
+        _execute(server)
+    assert not server.mutations and not server.journal.exists()
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_old",
+        "same_head",
+        "zero",
+        "non_native",
+        "diverged",
+        "wrong_commit",
+        "missing_parents",
+        "duplicate_parent",
+        "cycle",
+        "phase",
+        "condition",
+        "pr_id",
+        "heartbeat",
+        "branch",
+        "main",
+        "expiry",
+    ],
+)
+def test_head_advance_refuses_unproven_or_changed_contract(
+    server, problem, monkeypatch
+):
+    from dataclasses import replace
+
+    from tools.agent_repo.coordination.model import TaskCondition, TaskPhase
+
+    old, new = _configure_head_advance(server)
+    previous = old
+    row = server.objects["git/commits/" + new]
+    if problem == "wrong_old":
+        previous = "5" * 40
+    elif problem == "same_head":
+        previous = new
+    elif problem == "zero":
+        previous = "0" * 40
+    elif problem == "non_native":
+        previous = True
+    elif problem == "diverged":
+        row["parents"] = [{"sha": "2" * 40}, {"sha": old}]
+        server.objects["git/commits/" + "2" * 40]["parents"] = []
+    elif problem == "wrong_commit":
+        row["sha"] = "5" * 40
+    elif problem == "missing_parents":
+        del row["parents"]
+    elif problem == "duplicate_parent":
+        row["parents"] = [{"sha": old}, {"sha": old}]
+    elif problem == "cycle":
+        server.objects["git/commits/" + "2" * 40]["parents"] = [{"sha": new}]
+    elif problem == "phase":
+        server.status = replace(server.status, phase=TaskPhase.REVIEW)
+    elif problem == "condition":
+        server.status = replace(server.status, condition=TaskCondition.BLOCKED)
+    elif problem == "pr_id":
+        server.status = replace(server.status, pr_id="PR-42")
+    elif problem == "heartbeat":
+        server.lease = replace(
+            server.lease,
+            last_heartbeat_at=NOW - timedelta(minutes=5),
+            expires_at=NOW + timedelta(minutes=5),
+        )
+    elif problem == "branch":
+        server.branch = old
+    elif problem == "main":
+        server.main = "5" * 40
+    elif problem == "expiry":
+        monkeypatch.setattr(preview, "_clock", lambda: NOW + timedelta(minutes=5))
+    with pytest.raises(ValueError):
+        _execute(server, expected_previous_head_sha=previous)
+    assert not server.mutations and not server.journal.exists()
+
+
+def test_head_advance_ack_loss_uses_exact_journal_and_never_retries(server):
+    old, new = _configure_head_advance(server)
+    server.mode = "lost"
+    with pytest.raises(CASMutationUnconfirmed):
+        _execute(server, expected_previous_head_sha=old)
+    raw = server.journal.read_bytes()
+    assert [row["stage"] for row in _rows(server)] == ["PREPARED", "DISPATCH-INTENT"]
+    result = tx.inspect_cooperative_enrollment(
+        "token",
+        expected_oid=BEFORE,
+        candidate_oid=AFTER,
+        expected_previous_head_sha=old,
+        journal_directory=server.journal.parent,
+    )
+    assert result["journal_stage"] == "DISPATCH-INTENT"
+    assert result["lease_head_sha"] == new
+    assert result["retry_authorized"] is False
+    assert result["transaction_outcome_proven"] is False
+    with pytest.raises(FileExistsError):
+        _execute(server, expected_previous_head_sha=old)
+    assert len(server.mutations) == 1
+    assert raw == server.journal.read_bytes()
+    # An old reader must not accidentally treat the new journal as legacy.
+    with pytest.raises(ValueError):
+        tx.inspect_cooperative_enrollment(
+            "token",
+            expected_oid=BEFORE,
+            candidate_oid=AFTER,
+            journal_directory=server.journal.parent,
+        )
+
+
+def test_head_advance_branch_drift_at_candidate_read_refuses(server):
+    old, _ = _configure_head_advance(server)
+    server.drift = lambda g: setattr(g, "branch", old)
+    with pytest.raises(ValueError):
+        _execute(server, expected_previous_head_sha=old)
+    assert not server.mutations
+
+
+def test_head_advance_ancestry_bound(server):
+    old, new = _configure_head_advance(server)
+    head = new
+    for i in range(130):
+        nxt = f"{i + 1000:040x}"
+        server.objects["git/commits/" + head] = {"sha": head, "parents": [{"sha": nxt}]}
+        head = nxt
+    server.objects["git/commits/" + head] = {"sha": head, "parents": [{"sha": old}]}
+    with pytest.raises(ValueError, match="ancestry"):
+        _execute(server, expected_previous_head_sha=old)
+    assert not server.mutations
+
+
+@pytest.mark.parametrize(
+    "phase,condition",
+    [
+        ("review", "healthy"),
+        ("verification", "healthy"),
+        ("integration", "healthy"),
+        ("executing", "blocked"),
+        ("executing", "stale"),
+        ("executing", "failed"),
+    ],
+)
+def test_head_advance_requires_healthy_executing_before_and_after(
+    server, phase, condition
+):
+    from dataclasses import replace
+
+    from tools.agent_repo.coordination.model import TaskCondition, TaskPhase
+    from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+
+    old, _ = _configure_head_advance(server)
+    prior_entry = server.before.entries[0]
+    prior = replace(
+        prior_entry,
+        status=replace(
+            prior_entry.status,
+            phase=TaskPhase(phase),
+            condition=TaskCondition(condition),
+        ),
+    )
+    server.before = CoordinatorRegistry(
+        server.before.repository, (prior,), schema_version=REGISTRY_V2
+    )
+    server.store(BEFORE, server.before.canonical_bytes(), [{"sha": "3" * 40}])
+    server.status = replace(
+        server.status, phase=TaskPhase(phase), condition=TaskCondition(condition)
+    )
+    candidate = replace(server.after.entries[0], status=server.status)
+    server.after = CoordinatorRegistry(
+        server.after.repository, (candidate,), schema_version=REGISTRY_V2
+    )
+    server.store(AFTER, server.after.canonical_bytes(), [{"sha": BEFORE}])
+    with pytest.raises(ValueError, match="healthy executing"):
+        _execute(server, expected_previous_head_sha=old)
+    assert not server.mutations
+
+
+def test_head_advance_preserves_unrelated_registry_entry(server):
+    from dataclasses import replace
+
+    from tools.agent_repo.coordination.leases import lease_branch_name
+    from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+
+    old, _ = _configure_head_advance(server)
+    entry = server.before.entries[0]
+    task = "T-OTHER"
+    other = replace(
+        entry,
+        status=replace(
+            entry.status,
+            task_id=task,
+            lease_branch=lease_branch_name(task, 1, entry.status.owner),
+        ),
+    )
+    server.before = CoordinatorRegistry(
+        server.before.repository, (entry, other), schema_version=REGISTRY_V2
+    )
+    server.after = CoordinatorRegistry(
+        server.after.repository,
+        (*server.after.entries, other),
+        schema_version=REGISTRY_V2,
+    )
+    server.store(BEFORE, server.before.canonical_bytes(), [{"sha": "3" * 40}])
+    server.store(AFTER, server.after.canonical_bytes(), [{"sha": BEFORE}])
+    p = preview.preview_cooperative_enrollment(
+        "token",
+        packet=server.packet,
+        lease=server.lease,
+        status=server.status,
+        expected_issue_node_id="I_issue",
+        expected_oid=BEFORE,
+        expected_previous_head_sha=old,
+        candidate_oid=AFTER,
+    )
+    assert (
+        next(e for e in p.audit.plan.after_registry.entries if e.status.task_id == task)
+        == other
+    )
+    receipt = _execute(server, expected_previous_head_sha=old)
+    assert receipt["after_registry_digest"] == server.after.digest()
+    assert len(server.mutations) == 1
+
+
+def test_head_advance_after_ack_branch_drift_not_verified(server):
+    old, _ = _configure_head_advance(server)
+    server.on_dispatch = lambda g: setattr(g, "branch", old)
+    with pytest.raises(CASReadbackFailed):
+        _execute(server, expected_previous_head_sha=old)
+    assert len(server.mutations) == 1
+    assert _rows(server)[-1]["stage"] == "ACKNOWLEDGED"
+
+
+def test_head_advance_recovery_rejects_changed_parent_proof(server):
+    old, new = _configure_head_advance(server)
+    _execute(server, expected_previous_head_sha=old)
+    server.objects["git/commits/" + new]["parents"] = []
+    with pytest.raises(ValueError, match="ancestry"):
+        tx.inspect_cooperative_enrollment(
+            "token",
+            expected_oid=BEFORE,
+            candidate_oid=AFTER,
+            expected_previous_head_sha=old,
+            journal_directory=server.journal.parent,
+        )
+    assert len(server.mutations) == 1
+
+
+def test_head_advance_recovery_checks_old_head_even_without_journal(server):
+    old, new = _configure_head_advance(server)
+    result = tx.inspect_cooperative_enrollment(
+        "token",
+        expected_oid=BEFORE,
+        candidate_oid=AFTER,
+        expected_previous_head_sha=old,
+    )
+    assert result["schema"] == "cooperative_enrollment_head_advance_reconciliation_v1"
+    assert result["classification"] == "BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"
+    assert result["lease_head_sha"] == new
+    assert not server.mutations
+    with pytest.raises(ValueError):
+        tx.inspect_cooperative_enrollment(
+            "token",
+            expected_oid=BEFORE,
+            candidate_oid=AFTER,
+            expected_previous_head_sha=new,
+        )
+
+
+def test_head_advance_ancestry_rejects_cycle_at_registered_head(server):
+    old, new = _configure_head_advance(server)
+    server.objects["git/commits/" + old]["parents"] = [{"sha": new}]
+    with pytest.raises(ValueError, match="cyclic"):
+        _execute(server, expected_previous_head_sha=old)
+    assert not server.mutations
+
+
+def test_head_advance_cannot_use_legacy_create_as_advance(server):
+    with pytest.raises(ValueError):
+        _execute(server, expected_previous_head_sha=server.branch)
+    assert not server.mutations
+
+
+def test_head_advance_first_parent_against_real_git_dag(tmp_path):
+    import subprocess
+
+    from tools.github_coordination_enrollment_audit import (
+        _require_first_parent_ancestry,
+    )
+
+    repo = tmp_path / "ancestry-oracle"
+    repo.mkdir()
+
+    def git(*args, input=None):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            input=input,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+
+    git("init", "-q", "--object-format=sha1")
+    git("config", "user.name", "Ancestry oracle")
+    git("config", "user.email", "oracle@example.invalid")
+    tree = git("mktree", input="")
+
+    def commit(message, *parents):
+        flags = [arg for parent in parents for arg in ("-p", parent)]
+        return git("commit-tree", tree, *flags, "-m", message)
+
+    root = commit("root")
+    old = commit("registered lease", root)
+    mid = commit("progress", old)
+    peer = commit("other line", root)
+    good = commit("lease first parent", mid, peer)
+    other_parent = commit("peer first parent", peer, old)
+
+    class Api:
+        def _request_json(self, method, suffix, *, query=None):
+            assert method == "GET" and query is None
+            assert suffix.startswith("git/commits/")
+            oid = suffix.removeprefix("git/commits/")
+            fields = git("show", "-s", "--format=%H %P", oid).split()
+            return {"sha": fields[0], "parents": [{"sha": p} for p in fields[1:]]}
+
+    # An independent Git reachability oracle distinguishes ordinary DAG
+    # ancestry from the intentionally narrower first-parent continuation.
+    assert old in git("rev-list", "--first-parent", good).splitlines()
+    assert old in git("rev-list", other_parent).splitlines()
+    assert old not in git("rev-list", "--first-parent", other_parent).splitlines()
+    _require_first_parent_ancestry(Api(), old, good)
+    with pytest.raises(ValueError, match="first-parent"):
+        _require_first_parent_ancestry(Api(), old, other_parent)
+    with pytest.raises(ValueError, match="first-parent"):
+        _require_first_parent_ancestry(Api(), old, peer)

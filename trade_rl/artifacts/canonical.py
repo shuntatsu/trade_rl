@@ -55,6 +55,10 @@ def to_json_value(value: object) -> JsonValue:
         if not math.isfinite(value):
             raise ValueError("canonical JSON floats must be finite")
         return value
+    if type(value) is dict:
+        return _mapping_value(value)
+    if type(value) is list and not isinstance(value, Mapping):
+        return [to_json_value(item) for item in value]
     if isinstance(value, datetime):
         return _datetime_value(value)
     if isinstance(value, Enum):

@@ -194,7 +194,8 @@ def _seed_policy(value: object, *, schema_version: str) -> tuple[int, ...]:
 
 
 def _normalize_source_datetime(value: object, *, field: str) -> datetime:
-    if not isinstance(value, datetime):
+    # Reject foreign normalization hooks before binding the source clock.
+    if type(value) is not datetime:
         raise ValueError(f"{field} must be a datetime")
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")

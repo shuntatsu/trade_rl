@@ -597,6 +597,8 @@ small strategy interfaceとlogical intent、controls、rule、forecast、teacher
 
 `strategies/rl/portfolio_env.py` はopt-in `SharedPortfolioGymEnv` adapterを提供する。固定shapeのjoint action/observationを、strategy-owned snapshot builderとsimulation-owned `SharedPortfolioSession`へ接続するが、`evaluation`には依存しない。shared risk・execution・accounting、native clock、reserved terminal settlementは既存ownerが引き続き処理する。これはGym adapterであり、それ自体はtrainerや学習済みjoint policyを提供せず、legacy PPO defaultも変更しない。RL facadeからは再exportしない。
 
+The opt-in `ExposureActionGrid` in the same pure codec declares the entire per-symbol signed exposure action map. The Gym uses its MultiDiscrete counts and native proposal mapping; the trainer, journal and frozen inference loader bind and verify the same explicit versioned declaration. The ordinary four-action schema is not reinterpreted. The grid proposes exposure, not a venue leverage change. See [dynamic exposure actions](lean-core.md#opt-in-dynamic-signed-exposure-actions-m1).
+
 The codec exports `ACCOUNT_FIELDS` for the four columns of the raw-v1 account
 matrix. Its 21-column active-order matrix has one row per roster symbol, rejects
 duplicate or out-of-roster orders, and represents each optional price with a

@@ -50,7 +50,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "806c7cc45bfa455f1c356ff5b3a9d26df592e564fc44f86ba8f8460b16c90ae1"
+      "sha256": "754251f5584e7c38cf0d8ef22dd5cee0ccdb175b5ed20125621e2cd201e7a6fe"
     },
     {
       "path": "docs/architecture/package-boundaries.md",
@@ -60,7 +60,7 @@
     {
       "path": "docs/architecture/lean-core.md",
       "heading": "Strategy contract",
-      "sha256": "24a5d2cbc9c37543d7b3ebdd6baebdb265ccacc992d605cb78a545ef37b94f4d"
+      "sha256": "678b5ceae5f26930c0a67c281b770a6576713194b907d042bcc9f61eec9753ec"
     },
     {
       "path": "docs/architecture/lean-core.md",
@@ -322,7 +322,7 @@
       "id": "shared-portfolio-gym-adapter",
       "symbol": "trade_rl.strategies.rl.portfolio_env.SharedPortfolioGymEnv",
       "kind": "class",
-      "source_sha256": "a702a6a3a7b2cf7b79304044c68ed0d93814ffb02948d9bfc5392020421b25f4",
+      "source_sha256": "9e565deddeffca49e0deb149177836e17c9e39af2df89655fd4a9e8ebbf3a2aa",
       "label_ja": "既存のshared portfolio sessionを使うjoint Gym adapter",
       "description_ja": "各native decisionでsymbol順のMultiDiscrete actionを受け、同じstrategy snapshot builderとsimulation sessionを使います。fixed-shape observationはpartialであり、reserved terminal settlementを含むnet-equity差を固定初期資本で正規化します。Gym adapter自体はtrainerでもlegacy PPO defaultの変更でもありません。 明示UTC暦月は固定秒へ近似せず、実際の月境界と経過時間を使います。 明示固定足・暦月キャリー学習のmodeを別schema/digestで束縛し、既定Spotとの取り違えを拒否します。 明示sessionの時刻列と金融clockを専用schema/digestで束縛し、Spotと明示sessionキャリーを同じ会計で検証します。sessionキャリーは別mode/schema/digestを使います。",
       "variables": [],
@@ -415,7 +415,7 @@
       "id": "portfolio-policy-sample-journal",
       "symbol": "trade_rl.strategies.rl.portfolio_policy_sample_journal.PortfolioPolicySampleJournal",
       "kind": "class",
-      "source_sha256": "a3b2aa5f8571da626755e38690d803663456821cd78eb760c5beed44a0712921",
+      "source_sha256": "e912b0535df05badcae3fb286096e4a29d2fb7e01d5cfc9a361cbdb2baa29d12",
       "label_ja": "SB3 policy forward sampleのopt-in記録",
       "description_ja": "SB3 policyへ実際に渡ったtensor入力、sampled action code、joint log-probability、critic valueをforward hookで記録します。sample schema v2はforward batch sizeと出力tensorのdtype/shapeも記録します。attach時にlocal/global hook layoutが空であることを要求し、以降の変更はfail closedします。caller宣言のcontext/versionはattestationではなく、trainerやoptimizer update/native transitionとのjoinは提供しません。",
       "variables": [],
@@ -428,7 +428,7 @@
       "id": "shared-portfolio-ppo-trainer",
       "symbol": "trade_rl.strategies.rl.portfolio_training.fit_shared_portfolio_ppo",
       "kind": "function",
-      "source_sha256": "7bc76c06c725742267cc56f2dc7fe45fc2a9bfa274e38eef2a77e497f035b030",
+      "source_sha256": "4ad1d0dcda633b47335819be1f6eadaa5924ef0c760021818cdff9028684ff8a",
       "label_ja": "共通portfolioの明示的なopt-in PPO trainer",
       "description_ja": "1環境・CPU PPOのrolloutを実行し、実際のpolicy sampleとnative episode eventをjoinしてcheckpointと成功・失敗のsoftware evidenceを保存します。inference bundle、収益性の証拠、legacy PPO defaultの変更は提供しません。 明示固定足・暦月キャリー学習のmodeを別schema/digestで束縛し、既定Spotとの取り違えを拒否します。 明示sessionの時刻列と金融clockを専用schema/digestで束縛し、Spotと明示sessionキャリーを同じ会計で検証します。sessionキャリーは別mode/schema/digestを使います。",
       "variables": [],
@@ -445,7 +445,7 @@
       "id": "portfolio-inference-bundle",
       "symbol": "trade_rl.strategies.rl.portfolio_inference_bundle.load_portfolio_inference_bundle",
       "kind": "function",
-      "source_sha256": "c08db217e277ad500e492fc34d2344a3f1d51c1e8090cf126492b2e5df4bcd54",
+      "source_sha256": "49792481a1daaf79c8f79a04f87f50d32b85c95cd5999c63f9f4369c772d94e3",
       "label_ja": "strictなjoint PPO inference bundle loader",
       "description_ja": "trustedなbundle/attempt/context digest、forward runtime binding、実際のGym observation/action spacesをSB3 policy load前に照合します。schema v1でDatasetと共有timestamp normalizerを含むselected direct source ownersを記録しますが、完全なtransitive source closure、fitの独立証明、性能やdeployment readinessは主張しません。 明示固定足・暦月キャリー学習のmodeを別schema/digestで束縛し、既定Spotとの取り違えを拒否します。",
       "variables": [],
@@ -502,7 +502,7 @@
       "id": "portfolio-inference-decision-adapter",
       "symbol": "trade_rl.strategies.rl.portfolio_inference_bundle.PortfolioInferencePolicy.decide_portfolio",
       "kind": "method",
-      "source_sha256": "62b77e46d739ef2b06cde97413796f90ba3f724265afafae34403713cd10c445",
+      "source_sha256": "dc922de367ed4e8c1a65df50042605d9a3674993cb662952c49554e1b9d6661c",
       "label_ja": "bound PPOをnumeric portfolio policyとして呼ぶ",
       "description_ja": "current snapshotのsymbol・feature roster、native decision window、timestampを照合し、共通codecでraw-v1 observationとexact-HOLD proposalを作ります。",
       "variables": [],
@@ -514,7 +514,7 @@
       "id": "published-portfolio-inference-replay",
       "symbol": "trade_rl.evaluation.portfolio_inference.run_published_portfolio_inference_replay",
       "kind": "function",
-      "source_sha256": "70f3f233b21ae258b4b8abe20a4d52c6dfe1504a85d69c2b9097edfa0eac0515",
+      "source_sha256": "11a5d1821cd72cb8007e27b35866f29865d20dae62b0ecf562fa74e93ff97a71",
       "label_ja": "paired dataとfrozen policyを同じshared replayへ接続",
       "description_ja": "paired loaderでDatasetを一度読み、unreset Gym shellでbundle contextを検証後、同じDataset/configでshared portfolio replayを一度だけ実行します。 明示固定足・暦月キャリー学習のmodeを別schema/digestで束縛し、既定Spotとの取り違えを拒否します。 明示sessionの時刻列と金融clockを専用schema/digestで束縛し、Spotと明示sessionキャリーを同じ会計で検証します。sessionキャリーは別mode/schema/digestを使います。",
       "variables": [],

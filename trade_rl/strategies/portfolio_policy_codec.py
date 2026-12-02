@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from numbers import Real
 from typing import cast
 
@@ -278,23 +279,173 @@ def encode_portfolio_active_orders(
     return encoded
 
 
-def decode_portfolio_action_codes(action: object, *, n_symbols: int) -> tuple[int, ...]:
-    """Validate one native integer action code per symbol without coercion."""
-
-    if type(n_symbols) is not int or n_symbols <= 0:
-        raise ValueError("n_symbols must be a positive native integer")
+def _decode_action_counts(action: object, counts: tuple[int, ...]) -> tuple[int, ...]:
     if isinstance(action, (tuple, list)) and any(
         isinstance(value, (bool, np.bool_)) for value in action
     ):
         raise TypeError("action codes may not contain booleans")
     values = np.asarray(action)
-    if values.shape != (n_symbols,):
+    if values.shape != (len(counts),):
         raise ValueError("action must contain exactly one code per symbol")
     if values.dtype.kind not in "iu":
         raise TypeError("action codes must be integers, not booleans or floats")
-    if np.any(values < ACTION_HOLD) or np.any(values > ACTION_LONG):
+    codes = tuple(int(value) for value in values)
+    if any(not 0 <= code < count for code, count in zip(codes, counts, strict=True)):
         raise ValueError("action code is outside the declared action space")
-    return tuple(int(value) for value in values)
+    return codes
+
+
+def decode_portfolio_action_codes(action: object, *, n_symbols: int) -> tuple[int, ...]:
+    """Validate the legacy four native codes without reinterpretation."""
+    if type(n_symbols) is not int or n_symbols <= 0:
+        raise ValueError("n_symbols must be a positive native integer")
+    return _decode_action_counts(action, (len(ACTION_CODES),) * n_symbols)
+
+
+@dataclass(frozen=True, slots=True)
+class ExposureActionGrid:
+    """Immutable signed notional/equity targets, NOT venue leverage settings.
+
+    Code zero means quantity-preserving HOLD. Codes 1..N index the exact
+    ascending signed targets, including an explicit zero. Ordered symbol and
+    target rosters are part of the versioned learning/inference declaration.
+    The joint risk/execution owners may reduce or refuse any proposed target.
+    """
+
+    symbols: tuple[str, ...]
+    signed_targets: tuple[tuple[float, ...], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.symbols) is not tuple
+            or not 1 <= len(self.symbols) <= 1024
+            or any(
+                type(name) is not str or not name or name.strip() != name
+                for name in self.symbols
+            )
+            or len(set(self.symbols)) != len(self.symbols)
+            or type(self.signed_targets) is not tuple
+            or len(self.signed_targets) != len(self.symbols)
+        ):
+            raise ValueError(
+                "exposure action grid requires an ordered unique symbol roster"
+            )
+        for row in self.signed_targets:
+            if (
+                type(row) is not tuple
+                or not 3 <= len(row) <= 65
+                or any(
+                    type(value) is not float
+                    or not math.isfinite(value)
+                    or abs(value) > 10.0
+                    or (value == 0.0 and math.copysign(1.0, value) < 0)
+                    for value in row
+                )
+                or any(a >= b for a, b in zip(row, row[1:]))
+                or row[0] >= 0.0
+                or row[-1] <= 0.0
+                or 0.0 not in row
+            ):
+                raise ValueError(
+                    "exposure levels require strictly ordered finite native signed targets and one positive zero"
+                )
+
+    @property
+    def action_counts(self) -> tuple[int, ...]:
+        return tuple(len(row) + 1 for row in self.signed_targets)
+
+    @property
+    def max_abs_weights(self) -> tuple[float, ...]:
+        return tuple(max(abs(row[0]), abs(row[-1])) for row in self.signed_targets)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "portfolio_exposure_action_grid_v1",
+            "symbols": list(self.symbols),
+            "signed_targets": [list(row) for row in self.signed_targets],
+        }
+
+    @classmethod
+    def from_payload(cls, value: object) -> ExposureActionGrid:
+        if (
+            type(value) is not dict
+            or set(value) != {"schema", "symbols", "signed_targets"}
+            or type(value["schema"]) is not str
+            or value["schema"] != "portfolio_exposure_action_grid_v1"
+            or type(value["symbols"]) is not list
+            or type(value["signed_targets"]) is not list
+            or not 1 <= len(value["symbols"]) <= 1024
+            or len(value["signed_targets"]) != len(value["symbols"])
+            or any(
+                type(row) is not list or not 3 <= len(row) <= 65
+                for row in value["signed_targets"]
+            )
+        ):
+            raise ValueError("invalid exposure action grid payload")
+        return cls(
+            tuple(value["symbols"]),
+            tuple(tuple(row) for row in value["signed_targets"]),
+        )
+
+    def require_limits(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        target_abs_weights: tuple[float, ...],
+        max_leverage: float,
+        max_gross: float,
+        max_abs_weight: float,
+        margin_mode: str,
+        allow_short: bool,
+    ) -> None:
+        if (
+            type(margin_mode) is not str
+            or margin_mode != "cross_strict"
+            or allow_short is not True
+        ):
+            raise ValueError(
+                "dynamic exposure requires explicit cross_strict with short admission"
+            )
+        limits = (max_leverage, max_gross, max_abs_weight)
+        if any(
+            type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+            for v in limits
+        ):
+            raise ValueError("dynamic exposure limits must be finite and positive")
+        if not 0.0 < max_abs_weight <= max_gross <= max_leverage <= 10.0:
+            raise ValueError("dynamic risk limits must fit execution max_leverage")
+
+        if (
+            symbols != self.symbols
+            or target_abs_weights != self.max_abs_weights
+            or any(v > min(limits) for v in self.max_abs_weights)
+        ):
+            raise ValueError(
+                "dynamic exposure grid differs from symbol, target or risk limits"
+            )
+
+    def decode(self, action: object) -> tuple[int, ...]:
+        return _decode_action_counts(action, self.action_counts)
+
+    def proposal(
+        self, action: object, snapshot: PortfolioDecisionSnapshot
+    ) -> PortfolioTargetProposal:
+        if (
+            not isinstance(snapshot, PortfolioDecisionSnapshot)
+            or snapshot.symbols != self.symbols
+        ):
+            raise ValueError("dynamic exposure snapshot symbol roster differs")
+        codes = self.decode(action)
+        holds = tuple(i for i, code in enumerate(codes) if code == 0)
+        return PortfolioTargetProposal(
+            target_weights=tuple(
+                snapshot.account.weights[i] if code == 0 else row[code - 1]
+                for i, (row, code) in enumerate(
+                    zip(self.signed_targets, codes, strict=True)
+                )
+            ),
+            hold_current_quantity_symbols=holds,
+        )
 
 
 def portfolio_action_to_proposal(
@@ -351,6 +502,7 @@ __all__ = [
     "ACTION_LONG",
     "ACTION_SHORT",
     "ACTIVE_ORDER_FIELDS",
+    "ExposureActionGrid",
     "PORTFOLIO_GYM_OBSERVATION_KEYS",
     "PORTFOLIO_GYM_OBSERVATION_SCHEMA",
     "PORTFOLIO_STATE_FIELDS",

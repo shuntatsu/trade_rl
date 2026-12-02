@@ -173,6 +173,14 @@ def create_portfolio_scenario_runtime_binding_v2(
     financial = _strict_object(
         training_context["financial_context"], field="financial_context"
     )
+    if (
+        runtime_env.exposure_action_grid is not None
+        or "exposure_action_grid" in financial
+    ):
+        raise ValueError(
+            "dynamic exposure scenario inference requires a new scenario schema"
+        )
+
     declared_base_cost = to_json_value(scenario.base_execution_cost)
     declared_runtime_cost = to_json_value(scenario.runtime_execution_cost)
     if (

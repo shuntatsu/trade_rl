@@ -56,6 +56,7 @@ from trade_rl.strategies.portfolio_policy_codec import (
     PORTFOLIO_GYM_OBSERVATION_SCHEMA,
     PORTFOLIO_STATE_FIELDS,
     RISK_STATE_FIELDS,
+    ExposureActionGrid,
     decode_portfolio_action_codes,
     encode_portfolio_active_orders,
     encode_portfolio_decision_snapshot,
@@ -130,6 +131,7 @@ class SharedPortfolioGymEnv(gym.Env):
         native_fixed_linear_carry: bool = False,
         native_calendar_month_linear_carry: bool = False,
         native_session_linear_carry: bool = False,
+        exposure_action_grid: ExposureActionGrid | None = None,
         execution_observer: Callable[[StatefulExecutionObservation], None]
         | None = None,
     ) -> None:
@@ -197,6 +199,17 @@ class SharedPortfolioGymEnv(gym.Env):
         self.stop_index = resolved_stop
         self.bound = bound
         self.target_abs_weights = resolved_weights
+        if (
+            exposure_action_grid is not None
+            and type(exposure_action_grid) is not ExposureActionGrid
+        ):
+            raise ValueError("exposure action grid must use the native contract")
+        self._exposure_action_grid = exposure_action_grid
+        self._dynamic_context = (
+            (dataset, bound, execution_cost, risk_config, exposure_action_grid)
+            if exposure_action_grid is not None
+            else None
+        )
         self.execution_cost = execution_cost
         self.risk_config = risk_config
         self.market_order_profile = market_order_profile
@@ -222,7 +235,7 @@ class SharedPortfolioGymEnv(gym.Env):
         n_global_features = len(dataset.global_feature_names)
 
         self.action_space = spaces.MultiDiscrete(
-            np.full(n_symbols, len(ACTION_CODES), dtype=np.int64)
+            np.asarray(self.action_counts, dtype=np.int64)
         )
         int64_min = np.iinfo(np.int64).min
         int64_max = np.iinfo(np.int64).max
@@ -265,6 +278,61 @@ class SharedPortfolioGymEnv(gym.Env):
         self._capturing_execution_observations: (
             list[StatefulExecutionObservation] | None
         ) = None
+
+    @property
+    def exposure_action_grid(self) -> ExposureActionGrid | None:
+        return self._exposure_action_grid
+
+    @property
+    def action_counts(self) -> tuple[int, ...]:
+        grid = self.exposure_action_grid
+        return (
+            (len(ACTION_CODES),) * self.dataset.n_symbols
+            if grid is None
+            else grid.action_counts
+        )
+
+    def _require_exposure_action_binding(self) -> None:
+        grid = self.exposure_action_grid
+        original = self._dynamic_context
+        if original is None:
+            if grid is not None:
+                raise ValueError(
+                    "dynamic exposure cannot be enabled after construction"
+                )
+            return
+        current = (
+            self.dataset,
+            self.bound,
+            self.execution_cost,
+            self.risk_config,
+            grid,
+        )
+        if any(a is not b for a, b in zip(current, original, strict=True)):
+            raise ValueError("dynamic exposure context changed after construction")
+        if type(grid) is not ExposureActionGrid:
+            raise ValueError("invalid exposure action grid")
+        grid.require_limits(
+            symbols=self.dataset.symbols,
+            target_abs_weights=self.target_abs_weights,
+            max_leverage=self.execution_cost.max_leverage,
+            margin_mode=self.execution_cost.margin_mode,
+            allow_short=self.execution_cost.allow_short,
+            max_gross=self.risk_config.max_gross,
+            max_abs_weight=self.risk_config.max_abs_weight,
+        )
+        space = getattr(self, "action_space", None)
+        if space is not None and (
+            type(space) is not spaces.MultiDiscrete
+            or space.dtype != np.dtype(np.int64)
+            or not np.array_equal(
+                space.nvec, np.asarray(self.action_counts, dtype=np.int64)
+            )
+            or not np.array_equal(
+                space.start, np.zeros(self.dataset.n_symbols, dtype=np.int64)
+            )
+        ):
+            raise ValueError("dynamic exposure action space differs from its grid")
 
     @property
     def native_fixed_linear_carry(self) -> bool:
@@ -376,6 +444,7 @@ class SharedPortfolioGymEnv(gym.Env):
         # Recheck admission at reset, fit and bundle loading because the
         # Gym environment's configuration attributes are mutable.
         self._require_native_execution_binding()
+        self._require_exposure_action_binding()
         clock = self.bound.clock
         if self._session_elapsed_mode != isinstance(
             clock, SessionFinancialClockContract
@@ -690,6 +759,10 @@ class SharedPortfolioGymEnv(gym.Env):
         return self._session
 
     def _validated_action(self, action: object) -> tuple[int, ...]:
+        self._require_exposure_action_binding()
+        grid = self.exposure_action_grid
+        if grid is not None:
+            return grid.decode(action)
         return decode_portfolio_action_codes(action, n_symbols=self.dataset.n_symbols)
 
     def _snapshot(self) -> PortfolioDecisionSnapshot:
@@ -708,8 +781,11 @@ class SharedPortfolioGymEnv(gym.Env):
         codes: tuple[int, ...],
         snapshot: PortfolioDecisionSnapshot,
     ) -> tuple[tuple[float, ...], tuple[int, ...]]:
-        proposal = portfolio_action_to_proposal(
-            codes, snapshot, self.target_abs_weights
+        grid = self.exposure_action_grid
+        proposal = (
+            portfolio_action_to_proposal(codes, snapshot, self.target_abs_weights)
+            if grid is None
+            else grid.proposal(codes, snapshot)
         )
         return proposal.target_weights, proposal.hold_current_quantity_symbols
 

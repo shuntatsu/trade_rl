@@ -28,6 +28,7 @@ from trade_rl.strategies.rl.portfolio_inference_bundle import (
     _TRAINING_CONTEXT_SCHEMA,
     _VARIABLE_SESSION_CARRY_TRAINING_CONTEXT_SCHEMA,
     _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
+    _dynamic_context_schema,
     _space_descriptor,
     capture_portfolio_source_runtime,
 )
@@ -408,6 +409,9 @@ class _TrainingCoordinator:
             transform_digest=self.transform.digest,
             policy_version=self.checkpoint_sha256,
             policy_version_semantics=_POLICY_VERSION_SEMANTICS,
+            expected_action_counts=self.env.action_counts
+            if self.env.exposure_action_grid is not None
+            else None,
         )
         try:
             self.join_wrapper.begin_rollout(self.rollout_index, journal)
@@ -559,7 +563,7 @@ def _context_payload(
     env: SharedPortfolioGymEnv, transform: PortfolioObservationTransform
 ) -> dict[str, object]:
     profile = env.market_order_profile
-    return {
+    payload: dict[str, object] = {
         "dataset_id": env.dataset.dataset_id,
         "symbols": list(env.dataset.symbols),
         "feature_names": list(env.dataset.feature_names),
@@ -574,6 +578,9 @@ def _context_payload(
         "risk_config": to_json_value(env.risk_config),
         "market_order_profile_digest": None if profile is None else profile.digest,
     }
+    if env.exposure_action_grid is not None:
+        payload["exposure_action_grid"] = env.exposure_action_grid.payload()
+    return payload
 
 
 def _validate_inputs(
@@ -603,47 +610,15 @@ def _validate_inputs(
     return digest, context
 
 
-def fit_shared_portfolio_ppo(
+def _training_declarations(
     env: SharedPortfolioGymEnv,
-    *,
     transform: PortfolioObservationTransform,
-    output_root: str | Path,
     config: SharedPortfolioPPOConfig,
-) -> SharedPortfolioPPOTrainingResult:
-    """Fit one fresh CPU PPO policy and retain each sample/native transition join.
-
-    This opt-in software trainer does not change the legacy per-symbol PPO path,
-    create a deployment bundle, or establish economic performance.
-    """
-
-    context_digest, context = _validate_inputs(env, transform, config)
-
-    # Import the optional training runtime only when this opt-in API is called.
-    try:
-        torch = importlib.import_module("torch")
-        sb3 = importlib.import_module("stable_baselines3")
-        callbacks = importlib.import_module("stable_baselines3.common.callbacks")
-        logger_module = importlib.import_module("stable_baselines3.common.logger")
-        vec_env_module = importlib.import_module("stable_baselines3.common.vec_env")
-        ppo_class = getattr(sb3, "PPO")
-        callback_base = getattr(callbacks, "BaseCallback")
-        configure = getattr(logger_module, "configure")
-        dummy_vec_env = getattr(vec_env_module, "DummyVecEnv")
-        optimizer_type = getattr(getattr(torch, "optim"), "Optimizer")
-        activation_fn = getattr(getattr(torch, "nn"), "Tanh")
-    except (ImportError, AttributeError) as error:
-        raise RuntimeError(
-            "stable-baselines3 and torch are required; install the train-sb3 extra"
-        ) from error
-
-    if not callable(getattr(optimizer_type, "register_step_post_hook", None)):
-        raise RuntimeError("the installed Torch optimizer lacks post-step hooks")
-
-    root = Path(output_root).expanduser().absolute()
-    if root.exists() or root.is_symlink():
-        raise FileExistsError(f"training attempt root already exists: {root}")
-    if not root.parent.is_dir():
-        raise FileNotFoundError(f"training attempt parent must exist: {root.parent}")
+    *,
+    context_digest: str,
+    context: dict[str, object],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Build the exact training and action declarations before attempt reservation."""
 
     effective_config = {
         **asdict(config),
@@ -713,10 +688,24 @@ def fit_shared_portfolio_ppo(
             "reset_seed": config.reset_seed,
             "ppo_seed": config.ppo_seed,
         },
-        "observed_source_runtime": capture_portfolio_source_runtime(),
+        "observed_source_runtime": (
+            capture_portfolio_source_runtime(dynamic_exposure=True)
+            if env.exposure_action_grid is not None
+            else capture_portfolio_source_runtime()
+        ),
         "caller_declared_research_context": None,
         "research_attestation": "software training context; not economic evidence",
     }
+    grid = env.exposure_action_grid
+    if grid is not None:
+        training_context["schema"] = _dynamic_context_schema(
+            cast(str, training_context["schema"])
+        )
+        financial = cast(dict[str, object], training_context["financial_context"])
+        layout = cast(dict[str, object], training_context["policy_layout"])
+        financial["exposure_action_grid"] = grid.payload()
+        layout["exposure_action_grid"] = grid.payload()
+        layout["action_codes"] = [list(range(n)) for n in grid.action_counts]
     manifest = {
         "schema": PORTFOLIO_PPO_TRAINING_SCHEMA,
         "status": "started",
@@ -735,11 +724,59 @@ def fit_shared_portfolio_ppo(
         "checkpoints_directory": "checkpoints",
     }
 
+    return training_context, manifest
+
+
+def fit_shared_portfolio_ppo(
+    env: SharedPortfolioGymEnv,
+    *,
+    transform: PortfolioObservationTransform,
+    output_root: str | Path,
+    config: SharedPortfolioPPOConfig,
+) -> SharedPortfolioPPOTrainingResult:
+    """Fit one fresh CPU PPO policy and retain each sample/native transition join.
+
+    This opt-in software trainer does not change the legacy per-symbol PPO path,
+    create a deployment bundle, or establish economic performance.
+    """
+
+    context_digest, context = _validate_inputs(env, transform, config)
+
+    # Import the optional training runtime only when this opt-in API is called.
+    try:
+        torch = importlib.import_module("torch")
+        sb3 = importlib.import_module("stable_baselines3")
+        callbacks = importlib.import_module("stable_baselines3.common.callbacks")
+        logger_module = importlib.import_module("stable_baselines3.common.logger")
+        vec_env_module = importlib.import_module("stable_baselines3.common.vec_env")
+        ppo_class = getattr(sb3, "PPO")
+        callback_base = getattr(callbacks, "BaseCallback")
+        configure = getattr(logger_module, "configure")
+        dummy_vec_env = getattr(vec_env_module, "DummyVecEnv")
+        optimizer_type = getattr(getattr(torch, "optim"), "Optimizer")
+        activation_fn = getattr(getattr(torch, "nn"), "Tanh")
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError(
+            "stable-baselines3 and torch are required; install the train-sb3 extra"
+        ) from error
+
+    if not callable(getattr(optimizer_type, "register_step_post_hook", None)):
+        raise RuntimeError("the installed Torch optimizer lacks post-step hooks")
+
+    root = Path(output_root).expanduser().absolute()
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(f"training attempt root already exists: {root}")
+    if not root.parent.is_dir():
+        raise FileNotFoundError(f"training attempt parent must exist: {root.parent}")
+
+    training_context, manifest = _training_declarations(
+        env, transform, config, context_digest=context_digest, context=context
+    )
+
     if (
-        transform.session_boundaries_ns
-        and len(canonical_json_bytes(training_context)) > _PORTFOLIO_METADATA_MAX_BYTES
-    ):
-        raise ValueError("session training context exceeds the metadata size limit")
+        transform.session_boundaries_ns or env.exposure_action_grid is not None
+    ) and len(canonical_json_bytes(training_context)) > _PORTFOLIO_METADATA_MAX_BYTES:
+        raise ValueError("training context exceeds the metadata size limit")
 
     # Reserve only after every preflight/context capture has succeeded. This
     # keeps an import/provenance failure from consuming an empty attempt root.

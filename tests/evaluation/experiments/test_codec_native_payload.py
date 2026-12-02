@@ -317,6 +317,16 @@ class _NestedMappingTrap(dict):
         raise AssertionError("foreign nested mapping hook")
 
 
+class _NestedIntTrap(int):
+    def __float__(self):
+        raise AssertionError("foreign nested integer conversion")
+
+
+class _NestedFloatTrap(float):
+    def __float__(self):
+        raise AssertionError("foreign nested float conversion")
+
+
 @pytest.mark.parametrize("reader", ["comparison", "analysis"])
 @pytest.mark.parametrize(
     "kind",
@@ -328,6 +338,9 @@ class _NestedMappingTrap(dict):
         "class",
         "tuple",
         "key",
+        "text",
+        "int",
+        "float",
         "cycle",
     ],
 )
@@ -336,7 +349,14 @@ def test_nested_evidence_reader_requires_native_json_before_hashing(reader, kind
 
     # Compute the declared digests exclusively from the native wire values.
     # The malformed object is introduced only after those digests are fixed.
-    native = [2, 5] if kind in {"list-alias", "list-trap", "tuple"} else {"score": 1}
+    native = {
+        "list-alias": [2, 5],
+        "list-trap": [2, 5],
+        "tuple": [2, 5],
+        "text": "native",
+        "int": 1,
+        "float": 1.0,
+    }.get(kind, {"score": 1})
     if reader == "comparison":
         payload = _comparison().to_payload()
         body = {"schema_version": "synthetic-test-only", "nested": {"value": native}}
@@ -365,15 +385,40 @@ def test_nested_evidence_reader_requires_native_json_before_hashing(reader, kind
         "class": _ClassTrap,
         "tuple": lambda: (2, 5),
         "key": lambda: {_SchemaAlias("score", "score"): 1},
+        "text": lambda: _AllTextHooksTrap("native"),
+        "int": lambda: _NestedIntTrap(1),
+        "float": lambda: _NestedFloatTrap(1.0),
         "cycle": lambda: cycle,
     }[kind]()
-    with pytest.raises(ArtifactIntegrityError):
+    from trade_rl.evaluation.experiments.errors import ContractViolationError
+
+    field = "factor_effect" if reader == "comparison" else "analysis"
+    diagnostic = (
+        f"{field} contains a JSON cycle"
+        if kind == "cycle"
+        else f"{field} must contain native JSON "
+        + (
+            "strings"
+            if kind in {"key", "text"}
+            else "numbers"
+            if kind in {"int", "float"}
+            else "values"
+        )
+    )
+    with pytest.raises(ArtifactIntegrityError) as caught:
         if reader == "comparison":
             codec._comparison_from_payload(payload)
         else:
             codec._analysis_binding_from_payload(
                 payload, expected_evidence_fingerprint="a" * 64
             )
+    assert type(caught.value.__cause__) is ContractViolationError
+    assert str(caught.value.__cause__) == diagnostic
+    assert str(caught.value) == (
+        "comparison.json violates ExperimentComparison contract"
+        if reader == "comparison"
+        else diagnostic
+    )
 
 
 @pytest.mark.parametrize("reader", ["comparison", "analysis"])

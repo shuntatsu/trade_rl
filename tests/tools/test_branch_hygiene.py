@@ -1224,3 +1224,75 @@ def test_invalid_recent_workflow_page_fails_closed(
     retryable = variant in ("short", "complete-missing-active")
     assert calls == (8 if retryable else 1)
     assert len(sleeps) == (7 if retryable else 0)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "feature/../bad",
+        "feature/bad name",
+        "feature/x.lock",
+        "feature//bad",
+        "feature/\ud800",
+    ],
+)
+def test_invalid_active_ref_is_refused_before_recent_scan(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[str | None] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        status = query.get("status")
+        calls.append(status)
+        if status in ("requested", None):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 11, "status": "requested", "head_branch": name}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr(
+        "tools.branch_hygiene.time.sleep",
+        lambda _: pytest.fail("malformed ref retried"),
+    )
+    with pytest.raises(RuntimeError, match="head_branch"):
+        api.active_workflow_branch_names()
+    assert calls == ["requested"]
+
+
+def test_invalid_recent_active_ref_is_not_transient_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        if "status" not in query:
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 11, "status": "in_progress", "head_branch": "feature//bad"}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr(
+        "tools.branch_hygiene.time.sleep",
+        lambda _: pytest.fail("malformed ref retried"),
+    )
+    with pytest.raises(RuntimeError, match="recent.*head_branch"):
+        api.active_workflow_branch_names()

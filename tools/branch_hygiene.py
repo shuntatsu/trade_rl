@@ -434,9 +434,11 @@ class GitHubApi:
                             "workflow run status differs from requested status"
                         )
                     head_branch = run.get("head_branch")
-                    if not isinstance(head_branch, str) or not head_branch.strip():
+                    if type(head_branch) is not str or not _valid_branch_name(
+                        head_branch
+                    ):
                         raise RuntimeError(
-                            "unfinished workflow run is missing its head_branch"
+                            "unfinished workflow run has missing or malformed head_branch"
                         )
                     previous = run_observations.get(run_id)
                     if previous is not None:
@@ -510,9 +512,9 @@ class GitHubApi:
                     )
                 continue
             head_branch = run.get("head_branch")
-            if not isinstance(head_branch, str) or not head_branch.strip():
+            if type(head_branch) is not str or not _valid_branch_name(head_branch):
                 raise RuntimeError(
-                    "recent unfinished workflow run is missing its head_branch"
+                    "recent unfinished workflow run has missing or malformed head_branch"
                 )
             if prior != (status, head_branch):
                 raise _WorkflowRosterChanged(
@@ -719,6 +721,8 @@ RETIRED_MERGED_PRESERVED_PREFIXES = (
     "coordination/",
     "task/",
     "lease/",
+    # A merged PR does not close a Coordinator Task or reconcile its lease.
+    "agent/",
 )
 
 

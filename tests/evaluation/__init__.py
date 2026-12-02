@@ -1,1 +1,0 @@
-"""Evaluation test support package."""

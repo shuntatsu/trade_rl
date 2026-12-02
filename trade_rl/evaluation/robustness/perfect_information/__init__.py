@@ -1,1 +1,0 @@
-"""Perfect-information bound ownership."""

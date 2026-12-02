@@ -1,0 +1,216 @@
+{
+  "entries": [
+    {
+      "name": "archive/branch-snapshot-20261120",
+      "sha": "2be720a5ef837462e4132ebecf982d8929112b6c"
+    },
+    {
+      "name": "archive/branch-snapshot-20261121",
+      "sha": "b95286e38df9e46a10f9fb43fbfac14dd3c51499"
+    },
+    {
+      "name": "audit/m1-conversion-underflow-red-20261104",
+      "sha": "7fb6a2e1a9b714e7753bd61b4e4f4714085c66bd"
+    },
+    {
+      "name": "audit/m1-gemini4-blockers-red-20261105",
+      "sha": "baa70caa3ab6afe652566ceaf4644e6a314d2a15"
+    },
+    {
+      "name": "cleanup/migrate-rl-family-comparison",
+      "sha": "af9543690f9883fc008e43e952dd303a49959ae4"
+    },
+    {
+      "name": "feat/divergence-cloud-follow-20261123",
+      "sha": "01a762a5d16a7fc0d3cca880937689926b73c04f"
+    },
+    {
+      "name": "feat/divergence-ichimoku-mtf-20261123",
+      "sha": "e0ee297c04260179caac44021536935e9e85f025"
+    },
+    {
+      "name": "feat/divergence-regime-gate-20261123",
+      "sha": "8f5ae2b547b0114e1f58ea571b5bce7f8b6a6d40"
+    },
+    {
+      "name": "feat/divergence-short-null-controls-20261123",
+      "sha": "6f29d480c36a411b0165c3ef78bda4e1b1092ec1"
+    },
+    {
+      "name": "fix/issue1067-taskpacket-scope-string-types-20261104",
+      "sha": "c6ff631dc7510bb6a1d006ddf8436b5b8057f6d3"
+    },
+    {
+      "name": "fix/issue1112-junit-nested-counts-20261124",
+      "sha": "d56a8299b940965875b1e5ad687ee53ffab5c1eb"
+    },
+    {
+      "name": "fix/issue1112-m1-audit-20261123",
+      "sha": "f066b2ebbf293c0ec7de8826234a3191e1275fb3"
+    },
+    {
+      "name": "fix/issue1131-json-staging-foreign-cleanup-20261119",
+      "sha": "924c81f51a8d457b9023561579f5a4f0e3c88664"
+    },
+    {
+      "name": "fix/issue1146-sd-ewc-integer-roots-20261112",
+      "sha": "37be390eb16d0ccc3511c988910acb82380a7ca7"
+    },
+    {
+      "name": "fix/issue1306-agy-cash-rtol-20261121",
+      "sha": "cb65f0e14c8100d6dec5b2a548b4136fc9281fdd"
+    },
+    {
+      "name": "fix/issue1306-cash-solver-stacked-20261121",
+      "sha": "a893d7356fb1f3400c9f020b32e03adc598712c9"
+    },
+    {
+      "name": "fix/m1-account-exposure-finite-1112-20261128",
+      "sha": "413e589c9d920240f29a2fd369a5416dd838f8f3"
+    },
+    {
+      "name": "fix/m1-bookstate-strict-underflow-atomicity-20261106",
+      "sha": "6e199bc1901e07d9d49073a44d8a6ef4203cc3a8"
+    },
+    {
+      "name": "fix/m1-carry-cashflow-underflow-20261106",
+      "sha": "9918c2eb22a6989091ca1d34d3844ae3bd6bb318"
+    },
+    {
+      "name": "fix/m1-directional-ppo-failed-episode-20261129",
+      "sha": "dc7669eba945354e4a6d8e4bbe63218dd4196a86"
+    },
+    {
+      "name": "fix/m1-e2e-audit-1112-20261122",
+      "sha": "4a8d90e7ca86ec4f64ebf3a71cd96bdd0e9c9a16"
+    },
+    {
+      "name": "fix/m1-exact-fee-exhaustion-20261127",
+      "sha": "a1653a642aad5c111d16f5e638e6fb8253a12832"
+    },
+    {
+      "name": "fix/m1-exact-residual-projection-20261201",
+      "sha": "51c29e14454bb67ccb9382885937dd577f9c1bf0"
+    },
+    {
+      "name": "fix/m1-execution-cost-underflow-20261106",
+      "sha": "32735281a215c2a7f889e2e6df0209e4d43f6338"
+    },
+    {
+      "name": "fix/m1-final-portfolio-risk-diagnostics-20261201",
+      "sha": "717f7b14032516cfcea3cea24531bd39aee10d58"
+    },
+    {
+      "name": "fix/m1-m2-canonical-identity-boundaries-20261127",
+      "sha": "43542e42ceedebeab2489942fae2e4defca41a61"
+    },
+    {
+      "name": "fix/m1-m2-evidence-clock-units-20261127",
+      "sha": "7fd662aa75b5c542ac17c6e80cbbb8c24cb6ff73"
+    },
+    {
+      "name": "fix/m1-m2-performance-finite-20261127",
+      "sha": "7906547adc1b4796c8cf138c2d0640a2fd613dc1"
+    },
+    {
+      "name": "fix/m1-m2-strict-artifact-json-readers-20261127",
+      "sha": "1c2cda5559558bf2628c7238c4c53e8023d76d02"
+    },
+    {
+      "name": "fix/m1-m2-strict-config-json-20261127",
+      "sha": "2825f432e92b7f173b9a4c1ffe6aee029da7dba2"
+    },
+    {
+      "name": "fix/m1-m2-strict-json-unicode-20261127",
+      "sha": "7fa3be3311e2ee2df9cc8d63a0771e46ebff0bac"
+    },
+    {
+      "name": "fix/m1-order-execution-boundaries-20261201",
+      "sha": "49e04b5d09f9f44dde1013cba5866a913f21636c"
+    },
+    {
+      "name": "fix/m1-split-mark-atomicity-1112-20261128",
+      "sha": "820a2ba1ebfd5bc1d2c86674f203330e70408fd2"
+    },
+    {
+      "name": "fix/m1-terminal-residual-book-identity-20261129",
+      "sha": "6d12b3425e1a0119a5e34dcc5f232cbc8ac96e11"
+    },
+    {
+      "name": "fix/m1-valuation-invariants-20261127",
+      "sha": "5a2533762fd3e6852c340c0c108e6cdeafebed60"
+    },
+    {
+      "name": "fix/m2-fd-exception-close-20261120",
+      "sha": "1c9887a577506c46d4013901d60106b1afb00bff"
+    },
+    {
+      "name": "fix/obv-window-source-start-20261128",
+      "sha": "0605d762c32b8b72cd8c8179d916ff0710e55e19"
+    },
+    {
+      "name": "prepare/cloud-regime-switch-screen-20261124",
+      "sha": "04bad8c4c80e4fedc6b428483f305b433ded7fdd"
+    },
+    {
+      "name": "provenance/branch-retention",
+      "sha": "a62cb1f9cdd5645c9690c103510d890dcc671164"
+    },
+    {
+      "name": "research/cloud-adx-atr-20261124",
+      "sha": "a617a89f4902c7c0462af821621f4f09b085e2e5"
+    },
+    {
+      "name": "research/cloud-regime-switch-20261124",
+      "sha": "a9683e7d9fd51baa82e284ba45243b3e2d7a2ef9"
+    },
+    {
+      "name": "research/family-divergence-quorum-20261124",
+      "sha": "1a718c65eef5cdf8f0d100445056be4f7b059759"
+    },
+    {
+      "name": "research/issue735-ppo-normalization-request",
+      "sha": "ee8dde846286fe0d3a3f13a218b49e9a353e7619"
+    },
+    {
+      "name": "research/ppo-4h-indicator-smoke-execution",
+      "sha": "28cdfaecbe8144e8734f11db9b790f027be9f02e"
+    }
+  ],
+  "kept": [
+    {
+      "name": "coordination/task-registry",
+      "sha": "dc69d6fc7d0240c0872ded5ec18c1872a443b5b8"
+    },
+    {
+      "name": "dependabot/npm_and_yarn/guide/guide-dev-minor-patch-8bf0195417",
+      "sha": "8d45f4cb317087ee64dee6e0c289debef20fbe76"
+    },
+    {
+      "name": "dependabot/npm_and_yarn/guide/guide-runtime-minor-patch-d8437cccc7",
+      "sha": "bfeb1b8391f5a024b4f8773df28f56926d2b4855"
+    },
+    {
+      "name": "feat/1067-cooperative-enrollment-cas-20261202",
+      "sha": "54a078197da5de179c096c37d51ad2e3d2077955"
+    },
+    {
+      "name": "fix/1131-codec-native-payload-20261202",
+      "sha": "464c5fd5d6730d8217540fc17b33e40697eeaa4f"
+    },
+    {
+      "name": "fix/1131-vision-resolution-wire-20261202",
+      "sha": "0ebb3d274b989de6745d57f1247d2f9e00470499"
+    },
+    {
+      "name": "main",
+      "sha": "05ed56fea7467b5dccfced452d1b85fe6f68a637"
+    }
+  ],
+  "main": "05ed56fea7467b5dccfced452d1b85fe6f68a637",
+  "purpose": "preserve exact branch tips and history; non-deployable archive; no deletion permission",
+  "repository": "shuntatsu/trade_rl",
+  "repository_id": 1103009698,
+  "schema": "trade_rl_remote_branch_compaction_snapshot_v1",
+  "source": "GitHub REST exact branch snapshot"
+}

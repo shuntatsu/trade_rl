@@ -60,3 +60,14 @@ def test_ppo_runtime_requires_credit_bundle_actual_training():
     assert "assert len(credit_bundle) == 1" in job
     assert "credit_bundle[0].find(tag)" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_published_credit_raw_and_feature_fit():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/test_credit_published_comparison.py" in job
+    assert '"test_credit_published_comparison"' in job
+    assert '"test_real_published_credit_feature_fit_comparison_and_verify"' in job
+    assert '"test_published_raw_mode_real_bundle_comparison"' in job
+    assert "assert len(published_credit) == 2" in job
+    assert '("skipped", "failure", "error")' in job

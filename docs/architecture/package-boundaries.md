@@ -670,6 +670,8 @@ creates the sole financial session and owns terminal settlement. The helper
 does not introduce another ledger or change the legacy intent result schemas;
 Gym/SB3 imports are local to the callable path.
 
+`evaluation/hyperliquid_dataset.py` owns the opt-in published Dataset/exact event-tape pair admission. It uses the existing Dataset artifact loader and event-tape decoder, binds an explicit versioned event-content provenance preimage excluding the embedded Dataset IDs, and checks the admitted Dataset's index/time/availability/roster/unit/funding projections against the tape and rules. It does not create simulated quotes or capacities from OHLC, own a wallet, load a model, fit features or grant research authority.
+
 `evaluation/runs/` の責務は一回の計算とimmutable Run evidenceである。
 
 - `candidate_suite.py`: 5 candidates + 3 controlsのfit/replay構成。Ridge / LightGBMはRun configの正の整数`supervised_forecast_horizon_hours`（既定24、signed `datetime64[ns]`に収まる最大2,562,047時間）を両fitへ渡し、strategy名にも同じ時間数を使う。直接構築する`LeanCandidateConfig`は4つのthresholdでbuilt-in `bool`を拒否し、typed `fit_cutoff`もshared data helperでexact integer normalizationを行う。PPO・risk・execution設定はforecast horizonに依存しない。

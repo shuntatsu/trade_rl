@@ -140,3 +140,42 @@ def test_offline_inspection_rejects_self_consistent_repair_overlap_conflict(
 
     with pytest.raises(ValueError, match="conflict|overlap"):
         _inspect_frozen_binance_source(_config(), root)
+
+
+def test_resolution_rejects_float_timestamp_alias(tmp_path: Path) -> None:
+    missing = _open_ms(9, 4)
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(missing,))
+    path = root / "vision-resolution.json"
+    payload = _resolution(root)
+    repairs = payload["repairs"]
+    assert isinstance(repairs, list)
+    repair = repairs[0]
+    assert isinstance(repair, dict)
+    assert repair["missing_open_ms"] == [missing]
+    assert type(repair["missing_open_ms"][0]) is int
+    # A native JSON number with a different canonical representation compares
+    # equal in Python but is not the preregistered integer millisecond identity.
+    repair["missing_open_ms"] = [float(missing)]
+    assert float(missing) == missing
+    wire = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(wire).hexdigest() != frozen.vision_resolution_digest
+    path.write_bytes(wire)
+
+    with pytest.raises(ValueError, match="resolution"):
+        _inspect_frozen_binance_source(_config(), root)
+
+
+def test_resolution_accepts_reordered_members_and_whitespace(tmp_path: Path) -> None:
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(_open_ms(9, 4),))
+    path = root / "vision-resolution.json"
+    payload = _resolution(root)
+    path.write_text(
+        json.dumps(dict(reversed(tuple(payload.items()))), indent=2),
+        encoding="utf-8",
+    )
+
+    observed = _inspect_frozen_binance_source(_config(), root)
+
+    wire = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    assert observed.vision_resolution_digest == hashlib.sha256(wire).hexdigest()
+    assert observed.vision_resolution_digest == frozen.vision_resolution_digest

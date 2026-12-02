@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.bootstrap._json_reader import _read_json_object
 from trade_rl.evaluation.experiments.bootstrap.config import CanonicalM2BootstrapConfig
@@ -448,7 +449,9 @@ def _inspect_frozen_binance_source(
             resolution_path,
             label="Vision resolution",
         )
-        if observed_resolution != expected_resolution:
+        if canonical_json_bytes(observed_resolution) != canonical_json_bytes(
+            expected_resolution
+        ):
             raise ValueError("Vision resolution differs from cached primary evidence")
         resolution_payload = observed_resolution
         resolution_digest = content_digest(observed_resolution)

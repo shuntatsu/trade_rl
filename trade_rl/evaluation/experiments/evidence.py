@@ -870,7 +870,13 @@ def _parse_evidence(
         for value in (fingerprint, semantic_digest, context, schema)
     ):
         raise ArtifactIntegrityError("EvidenceSet identity fields are malformed")
-    if content_digest(semantic_config) != semantic_digest:
+    try:
+        observed_digest = content_digest(semantic_config)
+    except RecursionError as error:
+        raise ArtifactIntegrityError(
+            "EvidenceSet semantic config exceeds canonical JSON recursion limit"
+        ) from error
+    if observed_digest != semantic_digest:
         raise ArtifactIntegrityError("EvidenceSet semantic config digest mismatch")
 
     evidence = EvidenceSet(

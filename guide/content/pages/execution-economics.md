@@ -130,6 +130,12 @@ reduce-only rosterを省略したlegacy reconciliationでは、decision referenc
 
 明示したfill_cash_observerは、約定の正確な数量・実費用・BookStateの現金更新前後を、margin処理より前の別の観測レコードとして取得します。期間合計費用を事後配分せず、約定の順序を保ちます。拒否された注文にcash行は作りません。資金調達、配当、非注文清算などのcash変化はこの観測の範囲外であり、現金全経路の独立検証や実市場の真正性ではありません。省略時は旧注文イベントとledgerを変更しません。
 
+## 商品別の明示イベント会計
+
+`simulation/product_accounts/` の新しい口座APIでは、線形先物のwallet、実現・未実現損益、fundingを分離し、新規ショートの売却代金をwalletへ加えません。信用取引は資産別の残高・借入元本・未払利息を保持し、明示した借入・売買・利息計上・返済で更新します。先物注文の予約は銘柄・方向別の初期証拠金と残数量の費用を保持し、部分約定・取消・失効で消費分だけを解放します。未約定の決済を余力へ先取りしません。いずれも明示イベントと正確な有理数を使う不変状態で、digest付き復元が可能です。
+
+これは既存MarketExecutorやPPOの口座モードへ自動的に切り替わる機能ではありません。外部イベントの因果性、実際の約定容量、取引所の借入許可・清算・金利丸めは別途接続と検証が必要です。
+
 ## participation capacityの時間境界
 
 現行executorはnext-openであり、decision row `t` の注文は最初にrow `t+1` のopenで約定可能になります。participation capacityには2つの明示的なmodeがあります。

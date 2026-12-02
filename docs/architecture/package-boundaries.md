@@ -497,6 +497,9 @@ execution/accountingの経済正本と、order/stateful/target/diagnosticsを持
 
 `margin.py` is the pure, opt-in strict cross initial/maintenance margin numeric authority, including fixed progressive per-symbol/per-side rules and their versioned identity. It has no BookState/order/venue or upper-layer dependency; order admission uses the projected account, and accounting uses the exact proposed fill before commit. Execution handles maintenance and costed settlement. The existing simulation facade remains unchanged. See [strict cross margin](lean-core.md#opt-in-strict-cross-initial-margin-m1).
 
+`product_accounts/` owns explicit immutable product-specific event transitions: exact linear futures wallet and position P&L, cash credit assets/principal/interest, and futures margin reservations. It reuses pure margin arithmetic and native order-domain types; it does not import legacy BookState, MarketExecutor, dataset acquisition, venue or strategy layers. It is not a parallel P&L calculation inside legacy replay. See [explicit product accounts](lean-core.md#explicit-product-account-transitions-m1).
+
+
 `objectives/` は新規Study向けのpureな `CapitalContract`、`ObjectiveContract`、
 `FinancialClockContract`、`CalendarMonthFinancialClockContract`、`SessionFinancialClockContract`、`BoundObjectiveClock` と固定資本の
 `net_equity_increment` を所有する。値を受け取ってobjective identityを宣言するだけで、

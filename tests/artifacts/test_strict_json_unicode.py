@@ -94,3 +94,22 @@ def test_config_files_preserve_supplementary_unicode_identity(
             assert config.signal_name == name
             values.append(canonical_json_bytes(config.to_json_payload()))
     assert values[0] == values[1]
+
+
+@pytest.mark.parametrize("opening,closing", [("[", "]"), ('{"x":', "}")])
+def test_market_build_config_classifies_json_recursion(
+    tmp_path: Path, opening: str, closing: str
+) -> None:
+    path = tmp_path / "build.json"
+    raw = (opening * 10_000 + "0" + closing * 10_000).encode("utf-8")
+    path.write_bytes(raw)
+    with pytest.raises(
+        ValueError, match="market build config exceeds JSON recursion limit"
+    ) as caught:
+        load_market_build_request(path)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert path.read_bytes() == raw
+
+    path.write_text(json.dumps(_build_payload("ret")), encoding="utf-8")
+    request = load_market_build_request(path)
+    assert request.config.features[0].name == "ret"

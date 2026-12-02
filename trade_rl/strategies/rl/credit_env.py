@@ -21,8 +21,13 @@ from trade_rl.simulation.stateful.credit_session import (
     CreditTargetStep,
 )
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.credit_features import (
+    CreditFeatureTransform,
+    CreditFeatureView,
+)
 
 OBSERVATION_SCHEMA = "local_credit_gym_observation_v1"
+FEATURE_OBSERVATION_SCHEMA = "local_credit_feature_gym_observation_v1"
 ASSET_FIELDS = (
     "free_units",
     "principal_units",
@@ -86,6 +91,7 @@ class CreditPortfolioGymEnv(gym.Env):
         config: CreditTargetSessionConfig,
         exposure_grid: ExposureActionGrid,
         published_dataset_artifact_digest: str | None = None,
+        feature_view: CreditFeatureView | None = None,
     ) -> None:
         super().__init__()
         self._tape, self._policy, self._limits = tape, policy, limits
@@ -103,6 +109,9 @@ class CreditPortfolioGymEnv(gym.Env):
         ):
             raise ValueError("credit Gym requires a matching weight risk/grid context")
         self._session_digest = session.digest
+        self._feature_view = feature_view
+        self._require_feature_view()
+        self.observation_schema = self._resolved_observation_schema()
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
             np.asarray(
@@ -128,13 +137,41 @@ class CreditPortfolioGymEnv(gym.Env):
             published_dataset_artifact_digest=self._published_dataset_artifact_digest,
         )
 
+    def _require_feature_view(self) -> None:
+        view = self._feature_view
+        if view is not None and (
+            type(view) is not CreditFeatureView
+            or view.tape.digest != self._tape.digest
+            or view.config.digest != self._config.digest
+            or view.dataset_artifact_digest != self._published_dataset_artifact_digest
+        ):
+            raise ValueError("credit feature view differs from Gym context")
+
+    def _resolved_observation_schema(self) -> str:
+        return (
+            OBSERVATION_SCHEMA
+            if self._feature_view is None
+            else FEATURE_OBSERVATION_SCHEMA
+        )
+
     def _observation_shape(self) -> tuple[int]:
-        return (len(ASSET_FIELDS) * len(self._grid.symbols) + len(ACCOUNT_FIELDS),)
+        base = len(ASSET_FIELDS) * len(self._grid.symbols) + len(ACCOUNT_FIELDS)
+        return (base + (0 if self._feature_view is None else self._feature_view.width),)
+
+    @property
+    def fitted_feature_transform(self) -> CreditFeatureTransform | None:
+        self._require_context()
+        return None if self._feature_view is None else self._feature_view.transform
+
+    def require_training_feature_scope(self) -> None:
+        self._require_context()
+        if self._feature_view is not None:
+            self._feature_view.require_training_fit()
 
     def context_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_gym_context_v1",
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self._resolved_observation_schema(),
             "asset_fields": list(ASSET_FIELDS),
             "account_fields": list(ACCOUNT_FIELDS),
             "tape_digest": self._tape.digest,
@@ -145,6 +182,10 @@ class CreditPortfolioGymEnv(gym.Env):
             "published_dataset_artifact_digest": self._published_dataset_artifact_digest,
             "session_digest": self._session_digest,
         }
+        if self._feature_view is not None:
+            payload["schema"] = "local_credit_feature_gym_context_v1"
+            payload["feature_view"] = self._feature_view.context_payload()
+        return payload
 
     def semantic_payload(self) -> dict[str, object]:
         """Product semantics independent of separately verified event identities."""
@@ -167,6 +208,9 @@ class CreditPortfolioGymEnv(gym.Env):
             rules.append(payload)
         policy["rules"] = rules
         context["event_policy"] = policy
+        if self._feature_view is not None:
+            context["schema"] = "local_credit_feature_gym_semantics_v1"
+            context["feature_view"] = self._feature_view.semantic_payload()
         return context
 
     @property
@@ -175,6 +219,7 @@ class CreditPortfolioGymEnv(gym.Env):
         return self._tape.events[0].timestamp_ns, self._tape.events[-1].timestamp_ns
 
     def _require_context(self) -> None:
+        self._require_feature_view()
         if (
             type(self._tape) is not CreditEventTape
             or type(self._policy) is not CreditEventPolicy
@@ -185,7 +230,7 @@ class CreditPortfolioGymEnv(gym.Env):
             or self._expected_tape_digest != self._tape.digest
             or type(self._expected_policy_digest) is not str
             or self._expected_policy_digest != self._policy.digest
-            or self.observation_schema != OBSERVATION_SCHEMA
+            or self.observation_schema != self._resolved_observation_schema()
             or content_digest(self.context_payload()) != self._environment_digest
         ):
             raise ValueError("credit Gym context drift")
@@ -255,6 +300,7 @@ class CreditPortfolioGymEnv(gym.Env):
             config=self._config,
             exposure_grid=self._grid,
             published_dataset_artifact_digest=self._published_dataset_artifact_digest,
+            feature_view=self._feature_view,
         )
 
     def _observe(self, *, terminated: bool) -> np.ndarray:
@@ -324,9 +370,16 @@ class CreditPortfolioGymEnv(gym.Env):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
         except OverflowError as error:
             raise ValueError("credit observation is not representable") from error
-        if not self.observation_space.contains(observation) or any(
-            v != 0 and x == 0 for v, x in zip(values, observation, strict=True)
-        ):
+        if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
+            raise ValueError("credit observation is not representable in Gym schema")
+        if self._feature_view is not None:
+            observation = np.concatenate(
+                (
+                    observation,
+                    self._feature_view.observe(event.index, terminated=terminated),
+                )
+            )
+        if not self.observation_space.contains(observation):
             raise ValueError("credit observation is not representable in Gym schema")
         return observation
 

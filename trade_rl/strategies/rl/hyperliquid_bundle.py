@@ -68,6 +68,11 @@ _SOURCE_MODULES = (
     "trade_rl.simulation.quantities",
     "trade_rl.simulation.stateful.hyperliquid_session",
     "trade_rl.strategies.portfolio_policy_codec",
+    "trade_rl.data.market",
+    "trade_rl.data.identity",
+    "trade_rl.strategies.dataset_scope",
+    "trade_rl.strategies.rl.ppo_normalization",
+    "trade_rl.strategies.rl.hyperliquid_features",
     "trade_rl.strategies.rl.hyperliquid_env",
     "trade_rl.strategies.rl.hyperliquid_replay",
     "trade_rl.strategies.rl.hyperliquid_bundle",
@@ -315,6 +320,7 @@ def fit_hyperliquid_ppo_bundle(
 ) -> HyperliquidPPOBundleReceipt:
     """Fit fresh CPU PPO, publish only a completed, replay-checked software bundle."""
     _pinned_env(env, expected_environment_digest)
+    env.require_training_feature_scope()
     _bounded_config(config)
     root = Path(root).absolute()
     if ".." in root.parts or any(
@@ -574,6 +580,7 @@ def load_hyperliquid_ppo_bundle(
     if manifest["schema"] != _SCHEMA:
         raise ValueError("unsupported product PPO bundle schema")
     _pinned_env(training_env, manifest["training_environment_digest"])
+    training_env.require_training_feature_scope()
     if (
         canonical_json_bytes(manifest["training_environment"])
         != canonical_json_bytes(training_env.context_payload())

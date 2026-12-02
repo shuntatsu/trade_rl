@@ -31,6 +31,11 @@ from trade_rl.strategies.rl.hyperliquid_bundle import (
     load_hyperliquid_ppo_bundle,
 )
 from trade_rl.strategies.rl.hyperliquid_env import HyperliquidPortfolioGymEnv
+from trade_rl.strategies.rl.hyperliquid_features import (
+    HyperliquidFeatureTransform,
+    HyperliquidFeatureView,
+    fit_hyperliquid_feature_transform,
+)
 from trade_rl.strategies.rl.hyperliquid_replay import (
     HyperliquidPolicyReplay,
     replay_hyperliquid_actor,
@@ -85,16 +90,38 @@ def build_published_hyperliquid_env(
     rules: HyperliquidRules,
     config: HyperliquidSessionConfig,
     exposure_grid: ExposureActionGrid,
+    fit_features: bool = False,
+    feature_transform: HyperliquidFeatureTransform | None = None,
 ) -> HyperliquidPortfolioGymEnv:
     """Only construct the published-mode Gym after byte/semantic admission."""
     if type(inputs) is not PublishedHyperliquidInputs:
         raise ValueError("expected native published product inputs")
-    artifact, _, tape = load_published_hyperliquid_inputs(
+    if type(fit_features) is not bool or (
+        fit_features and feature_transform is not None
+    ):
+        raise ValueError(
+            "feature fit and frozen transform modes are mutually exclusive"
+        )
+    artifact, dataset, tape = load_published_hyperliquid_inputs(
         dataset_artifact_root=inputs.dataset_artifact_root,
         expected_dataset_artifact_digest=inputs.expected_dataset_artifact_digest,
         tape_payload=inputs.tape.payload(),
         expected_tape_digest=inputs.expected_tape_digest,
         rules=rules,
+    )
+    if fit_features:
+        feature_transform = fit_hyperliquid_feature_transform(
+            dataset,
+            tape,
+            dataset_artifact_digest=artifact.artifact_digest,
+            config=config,
+        )
+    view = (
+        None
+        if feature_transform is None
+        else HyperliquidFeatureView(
+            dataset, tape, artifact.artifact_digest, feature_transform, config
+        )
     )
     return HyperliquidPortfolioGymEnv(
         tape,
@@ -103,6 +130,7 @@ def build_published_hyperliquid_env(
         config=config,
         exposure_grid=exposure_grid,
         published_dataset_artifact_digest=artifact.artifact_digest,
+        feature_view=view,
     )
 
 
@@ -114,6 +142,7 @@ def fit_published_hyperliquid_ppo(
     config: HyperliquidSessionConfig,
     exposure_grid: ExposureActionGrid,
     training_config: SharedPortfolioPPOConfig,
+    use_fitted_features: bool = False,
 ) -> HyperliquidPPOBundleReceipt:
     """Fit a bundle whose original training context includes the Dataset pin."""
     env = build_published_hyperliquid_env(
@@ -121,6 +150,7 @@ def fit_published_hyperliquid_ppo(
         rules=rules,
         config=config,
         exposure_grid=exposure_grid,
+        fit_features=use_fitted_features,
     )
     return fit_hyperliquid_ppo_bundle(
         root,
@@ -143,6 +173,7 @@ class HyperliquidComparisonPlan:
     research_context_digest: str
     expected_implementation_digest: str
     expected_runtime_environment_digest: str
+    use_fitted_features: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -151,6 +182,7 @@ class HyperliquidComparisonPlan:
             or type(self.rules) is not HyperliquidRules
             or type(self.config) is not HyperliquidSessionConfig
             or type(self.exposure_grid) is not ExposureActionGrid
+            or type(self.use_fitted_features) is not bool
         ):
             raise ValueError(
                 "comparison plan requires native input and policy contracts"
@@ -175,7 +207,7 @@ class HyperliquidComparisonPlan:
             _pin(getattr(self, name), name)
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "published_hyperliquid_comparison_plan_v1",
             "training": self.training.payload(),
             "evaluation": self.evaluation.payload(),
@@ -189,6 +221,10 @@ class HyperliquidComparisonPlan:
             "arms": ["cash", "product_ppo"],
             "objective": "settled_full_window_exact_equity_increment_v1",
         }
+        if self.use_fitted_features:
+            payload["schema"] = "published_hyperliquid_feature_comparison_plan_v1"
+            payload["use_fitted_features"] = True
+        return payload
 
     @property
     def digest(self) -> str:
@@ -266,12 +302,14 @@ def run_published_hyperliquid_comparison(
         rules=plan.rules,
         config=plan.config,
         exposure_grid=plan.exposure_grid,
+        fit_features=plan.use_fitted_features,
     )
     evaluation = build_published_hyperliquid_env(
         plan.evaluation,
         rules=plan.rules,
         config=plan.config,
         exposure_grid=plan.exposure_grid,
+        feature_transform=training.fitted_feature_transform,
     )
     policy = load_hyperliquid_ppo_bundle(
         bundle_root,

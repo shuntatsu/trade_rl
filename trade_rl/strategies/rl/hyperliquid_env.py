@@ -22,8 +22,13 @@ from trade_rl.simulation.stateful.hyperliquid_session import (
     HyperliquidSessionStep,
 )
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.hyperliquid_features import (
+    HyperliquidFeatureTransform,
+    HyperliquidFeatureView,
+)
 
 OBSERVATION_SCHEMA = "hyperliquid_product_gym_observation_v1"
+_FEATURE_OBSERVATION_SCHEMA = "hyperliquid_product_feature_gym_observation_v1"
 POSITION_FIELDS = (
     "quantity",
     "mark_price",
@@ -78,6 +83,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         config: HyperliquidSessionConfig,
         exposure_grid: ExposureActionGrid,
         published_dataset_artifact_digest: str | None = None,
+        feature_view: HyperliquidFeatureView | None = None,
     ) -> None:
         super().__init__()
         # Validate the entire declared context before allocating the Gym spaces.
@@ -117,6 +123,9 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             )
         # Declaration only: evaluation's published input loader verifies bytes.
         self._published_dataset_artifact_digest = published_dataset_artifact_digest
+        self._feature_view = feature_view
+        self._require_feature_view()
+        self.observation_schema = self._resolved_observation_schema()
         self._expected_tape_digest = expected_tape_digest
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
@@ -126,17 +135,52 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         self.observation_space = spaces.Box(
             low=-limit,
             high=limit,
-            shape=(len(POSITION_FIELDS) * len(rules.assets) + len(ACCOUNT_FIELDS),),
+            shape=self._observation_shape(),
             dtype=np.float32,
         )
         self._session: HyperliquidPortfolioSession | None = None
         self._done = True
 
+    def _require_feature_view(self) -> None:
+        view = self._feature_view
+        if view is not None and (
+            type(view) is not HyperliquidFeatureView
+            or view.tape.digest != self._tape.digest
+            or view.config.digest != self._config.digest
+            or view.dataset_artifact_digest != self._published_dataset_artifact_digest
+        ):
+            raise ValueError("product feature view differs from environment context")
+
+    def _resolved_observation_schema(self) -> str:
+        return (
+            OBSERVATION_SCHEMA
+            if self._feature_view is None
+            else _FEATURE_OBSERVATION_SCHEMA
+        )
+
+    def _observation_shape(self) -> tuple[int]:
+        width = len(POSITION_FIELDS) * len(self._rules.assets) + len(ACCOUNT_FIELDS)
+        return (
+            width + (0 if self._feature_view is None else self._feature_view.width),
+        )
+
+    @property
+    def fitted_feature_transform(self) -> HyperliquidFeatureTransform | None:
+        self._require_context()
+        return None if self._feature_view is None else self._feature_view.transform
+
+    def require_training_feature_scope(self) -> None:
+        """The fitted statistics must belong to this environment's actor rows."""
+        self._require_context()
+        view = self._feature_view
+        if view is not None:
+            view.require_training_fit()
+
     def context_payload(self) -> dict[str, object]:
         """Return the exact existing versioned environment declaration."""
         payload: dict[str, object] = {
             "schema": "hyperliquid_product_gym_context_v1",
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self._resolved_observation_schema(),
             "position_fields": list(POSITION_FIELDS),
             "account_fields": list(ACCOUNT_FIELDS),
             "tape_digest": self._tape.digest,
@@ -149,6 +193,9 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             payload["published_dataset_artifact_digest"] = (
                 self._published_dataset_artifact_digest
             )
+        if self._feature_view is not None:
+            payload["schema"] = "hyperliquid_product_feature_gym_context_v1"
+            payload["feature_view"] = self._feature_view.context_payload()
         return payload
 
     def semantic_payload(self) -> dict[str, object]:
@@ -161,9 +208,13 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         else:
             del context["published_dataset_artifact_digest"]
             context["schema"] = "hyperliquid_published_product_gym_semantics_v1"
+        if self._feature_view is not None:
+            context["schema"] = "hyperliquid_product_feature_gym_semantics_v1"
+            context["feature_view"] = self._feature_view.semantic_payload()
         return context
 
     def _require_context(self) -> None:
+        self._require_feature_view()
         if (
             type(self._tape) is not HyperliquidEventTape
             or type(self._rules) is not HyperliquidRules
@@ -175,7 +226,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             )
             or type(self._expected_tape_digest) is not str
             or self._expected_tape_digest != self._tape.digest
-            or self.observation_schema != OBSERVATION_SCHEMA
+            or self.observation_schema != self._resolved_observation_schema()
             or content_digest(self.context_payload()) != self._environment_digest
         ):
             raise ValueError("product environment context drift")
@@ -191,8 +242,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             )
             or type(observation) is not spaces.Box
             or observation.dtype != np.dtype(np.float32)
-            or observation.shape
-            != (len(POSITION_FIELDS) * len(self._rules.assets) + len(ACCOUNT_FIELDS),)
+            or observation.shape != self._observation_shape()
             or observation.low.shape != observation.shape
             or observation.high.shape != observation.shape
             or not np.all(observation.low == -limit)
@@ -215,6 +265,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             config=self._config,
             exposure_grid=self._grid,
             published_dataset_artifact_digest=self._published_dataset_artifact_digest,
+            feature_view=self._feature_view,
         )
 
     @property
@@ -290,6 +341,13 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         )
         with np.errstate(over="ignore", invalid="ignore"):
             observation = np.asarray(values, dtype=np.float32)
+        if self._feature_view is not None:
+            observation = np.concatenate(
+                (
+                    observation,
+                    self._feature_view.observe(event.index, terminated=terminated),
+                )
+            )
         if not self.observation_space.contains(observation):
             raise ValueError("product observation is not representable in Gym schema")
         return observation
@@ -311,7 +369,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         observation = self._observe(terminated=False)
         self._done = False
         return observation, {
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self.observation_schema,
             "environment_digest": self.environment_digest,
             "tape_digest": self._tape.digest,
         }

@@ -1895,14 +1895,19 @@ def load_ridge_comparison_artifact(
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError("comparison artifact is not valid JSON") from error
     if not isinstance(payload, dict) or payload.get("schema_version") != matched_schema:
         raise ValueError("comparison artifact digest domain differs from its schema")
-    validated = _validate_payload(payload)
-    if canonical_json_bytes(validated) != raw:
-        raise ValueError("comparison artifact JSON is not canonical")
-    return LoadedRidgeComparisonArtifact(artifact_root, digest, validated)
+    try:
+        validated = _validate_payload(payload)
+        if canonical_json_bytes(validated) != raw:
+            raise ValueError("comparison artifact JSON is not canonical")
+        return LoadedRidgeComparisonArtifact(artifact_root, digest, validated)
+    except RecursionError as error:
+        raise ValueError(
+            "comparison artifact exceeds canonical recursion limit"
+        ) from error
 
 
 def publish_ridge_comparison_artifact(

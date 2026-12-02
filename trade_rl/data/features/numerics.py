@@ -84,9 +84,9 @@ def _short_native_items(
     """
     if (
         type(values) is not np.ndarray
-        or values.dtype != np.dtype(np.float64)
-        or values.ndim != 1
         or values.size > _SCALAR_VALIDATION_LIMIT
+        or values.ndim != 1
+        or values.dtype != np.dtype(np.float64)
     ):
         return None
     items = values.tolist()
@@ -181,11 +181,52 @@ def _paired_samples(
     return left_array, right_array
 
 
+def _short_paired_items(
+    left: np.ndarray | Sequence[float],
+    right: np.ndarray | Sequence[float],
+    *,
+    field: str,
+) -> tuple[list[float], list[float]] | None:
+    """Admit stable native samples in the original validation order.
+
+    Both types must be native before metadata reads. Foreign conversion
+    may change the other input; retain ordinary pair admission for it.
+    Check left then right finite/nonempty, then check the paired shape.
+    """
+    if (
+        type(left) is not np.ndarray
+        or type(right) is not np.ndarray
+        or left.size > _SCALAR_VALIDATION_LIMIT
+        or right.size > _SCALAR_VALIDATION_LIMIT
+        or left.ndim != 1
+        or right.ndim != 1
+        or left.dtype != np.dtype(np.float64)
+        or right.dtype != np.dtype(np.float64)
+    ):
+        return None
+    left_items = left.tolist()
+    if not all(map(math.isfinite, left_items)):
+        raise ValueError(f"{field} left input must contain only finite values")
+    if not left_items:
+        raise ValueError(f"{field} left input must not be empty")
+    right_items = right.tolist()
+    if not all(map(math.isfinite, right_items)):
+        raise ValueError(f"{field} right input must contain only finite values")
+    if not right_items:
+        raise ValueError(f"{field} right input must not be empty")
+    if len(left_items) != len(right_items):
+        raise ValueError(f"{field} inputs must have identical shape")
+    return left_items, right_items
+
+
 def portable_dot(
     left: np.ndarray | Sequence[float], right: np.ndarray | Sequence[float]
 ) -> float:
     """Return a fixed-order dot product for equal non-empty finite sequences."""
 
+    short = _short_paired_items(left, right, field="portable dot")
+    if short is not None:
+        return math.fsum(starmap(operator.mul, zip(*short, strict=True)))
     left_array, right_array = _paired_samples(left, right, field="portable dot")
     return math.fsum(
         starmap(
@@ -200,6 +241,15 @@ def portable_covariance(
 ) -> float:
     """Return population covariance using fixed-order portable reductions."""
 
+    short = _short_paired_items(left, right, field="portable covariance")
+    if short is not None:
+        left_items, right_items = short
+        size = len(left_items)
+        left_mean = math.fsum(left_items) / float(size)
+        right_mean = math.fsum(right_items) / float(size)
+        return _covariance_sum_from_items(
+            left_items, right_items, left_mean, right_mean
+        ) / float(size)
     left_array, right_array = _paired_samples(left, right, field="portable covariance")
     left_mean = portable_mean(left_array)
     right_mean = portable_mean(right_array)
@@ -272,6 +322,21 @@ def portable_correlation(
 ) -> float:
     """Return population correlation for two non-degenerate finite sequences."""
 
+    short = _short_paired_items(left, right, field="portable correlation")
+    if short is not None:
+        left_items, right_items = short
+        size = len(left_items)
+        left_mean = math.fsum(left_items) / float(size)
+        left_variance = _variance_from_mean(left_items, left_mean, size)
+        right_mean = math.fsum(right_items) / float(size)
+        right_variance = _variance_from_mean(right_items, right_mean, size)
+        denominator = math.sqrt(left_variance * right_variance)
+        if denominator == 0.0:
+            raise ValueError("portable correlation requires non-zero variance")
+        covariance = _covariance_sum_from_items(
+            left_items, right_items, left_mean, right_mean
+        ) / float(size)
+        return covariance / denominator
     left_array, right_array = _paired_samples(left, right, field="portable correlation")
     left_variance = portable_variance(left_array)
     right_variance = portable_variance(right_array)

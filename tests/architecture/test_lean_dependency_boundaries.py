@@ -715,3 +715,30 @@ def test_credit_published_workflow_delegates_to_same_gym_bundle_and_normalizer()
                 "trade_rl.integrations",
             )
         )
+
+
+def test_credit_seed_study_reuses_store_and_verified_comparison():
+    directory = PACKAGE / "evaluation" / "experiments"
+    imports = collect_imports(directory / "credit_study.py")
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.experiments.credit_study_samples",
+        "trade_rl.evaluation.runs.credit_published",
+        "trade_rl.strategies.rl.credit_bundle",
+    } <= imports
+    assert "trade_rl.evaluation.comparison.bootstrap" in collect_imports(
+        directory / "credit_study_samples.py"
+    )
+    for name in ("credit_study.py", "credit_study_samples.py"):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / name)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.integrations",
+                "trade_rl.evaluation.experiments.hyperliquid_study",
+            )
+        )

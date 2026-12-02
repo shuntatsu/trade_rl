@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
@@ -54,6 +54,7 @@ def _expect_keys(
     *,
     label: str,
 ) -> None:
+    _as_dict(payload, field=label)
     if set(payload) != expected:
         missing = sorted(expected - set(payload))
         extra = sorted(set(payload) - expected)
@@ -63,24 +64,74 @@ def _expect_keys(
 
 
 def _as_dict(value: object, *, field: str) -> dict[str, object]:
-    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+    if type(value) is not dict or any(type(key) is not str for key in value):
         raise ArtifactIntegrityError(f"{field} must be a JSON object")
     return cast(dict[str, object], value)
 
 
+def _require_native_json_tree(value: object, *, field: str) -> None:
+    """Admit decoded JSON values before invoking canonical conversion."""
+    pending: list[tuple[int | None, Iterator[object]]] = [(None, iter((value,)))]
+    active: set[int] = set()
+    while pending:
+        owner, children = pending[-1]
+        try:
+            child = next(children)
+        except StopIteration:
+            pending.pop()
+            if owner is not None:
+                active.remove(owner)
+            continue
+        if (
+            child is None
+            or type(child) is bool
+            or type(child) is int
+            or type(child) is float
+            or type(child) is str
+        ):
+            continue
+        if type(child) is dict:
+            if any(type(key) is not str for key in child):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON strings"
+                )
+            descendants = iter(child.values())
+        elif type(child) is list:
+            descendants = iter(child)
+        else:
+            # Inspect actual types, not caller-controlled instance hooks.
+            if issubclass(type(child), str):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON strings"
+                )
+            if issubclass(type(child), (int, float)):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON numbers"
+                )
+            raise ContractViolationError(f"{field} must contain native JSON values")
+        identity = id(child)
+        if identity in active:
+            raise ContractViolationError(f"{field} contains a JSON cycle")
+        active.add(identity)
+        pending.append((identity, descendants))
+
+
+def _comparison_factor_effect_from_payload(value: object) -> dict[str, object]:
+    effect = _as_dict(value, field="factor_effect")
+    # Retain the existing owner-specific embedded reference diagnostic.
+    if type(effect.get("analysis_digest")) is not str:
+        raise ContractViolationError("factor_effect digest reference mismatch")
+    _require_native_json_tree(effect, field="factor_effect")
+    return effect
+
+
 def _as_list(value: object, *, field: str) -> list[object]:
-    if not isinstance(value, list):
+    if type(value) is not list:
         raise ArtifactIntegrityError(f"{field} must be a JSON array")
     return cast(list[object], value)
 
 
 def _as_string(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ArtifactIntegrityError(f"{field} must be a non-empty string")
-    return value
-
-
-def _as_native_schema_string(value: object, *, field: str) -> str:
     if type(value) is not str or not value:
         raise ArtifactIntegrityError(f"{field} must be a non-empty string")
     return value
@@ -423,6 +474,7 @@ def _resolved_from_payload(payload: object, *, field: str) -> ResolvedRunConfig:
 
 
 def _study_plan_from_payload(payload: dict[str, object]) -> StudyPlan:
+    _as_dict(payload, field="plan.json")
     schema_version = payload.get("schema_version")
     if type(schema_version) is not str or not schema_version:
         raise ArtifactIntegrityError("schema_version must be a non-empty string")
@@ -724,7 +776,7 @@ def _definition_from_payload(payload: dict[str, object]) -> ExperimentDefinition
             candidate_config=_resolved_from_payload(
                 payload["candidate_config"], field="candidate_config"
             ),
-            schema_version=_as_native_schema_string(
+            schema_version=_as_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -781,7 +833,7 @@ def _verification_from_payload(payload: dict[str, object]) -> ControlledVerifica
             ),
             changed_paths=tuple(changed_paths),
             violations=_as_string_tuple(payload["violations"], field="violations"),
-            schema_version=_as_native_schema_string(
+            schema_version=_as_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -808,34 +860,23 @@ def _comparison_from_payload(payload: dict[str, object]) -> ExperimentComparison
         },
         label="ExperimentComparison",
     )
+    # The comparison owner already admits exact native digest/schema strings
+    # before any caller hooks. Pass them through without text coercion so its
+    # existing field-specific ContractViolationError cause is preserved.
     try:
         return ExperimentComparison(
-            study_digest=_as_string(payload["study_digest"], field="study_digest"),
-            experiment_digest=_as_string(
-                payload["experiment_digest"], field="experiment_digest"
+            study_digest=cast(str, payload["study_digest"]),
+            experiment_digest=cast(str, payload["experiment_digest"]),
+            baseline_evidence_digest=cast(str, payload["baseline_evidence_digest"]),
+            candidate_evidence_digest=cast(str, payload["candidate_evidence_digest"]),
+            verification_digest=cast(str, payload["verification_digest"]),
+            baseline_analysis_digest=cast(str, payload["baseline_analysis_digest"]),
+            candidate_analysis_digest=cast(str, payload["candidate_analysis_digest"]),
+            factor_effect_digest=cast(str, payload["factor_effect_digest"]),
+            factor_effect=_comparison_factor_effect_from_payload(
+                payload["factor_effect"]
             ),
-            baseline_evidence_digest=_as_string(
-                payload["baseline_evidence_digest"], field="baseline_evidence_digest"
-            ),
-            candidate_evidence_digest=_as_string(
-                payload["candidate_evidence_digest"], field="candidate_evidence_digest"
-            ),
-            verification_digest=_as_string(
-                payload["verification_digest"], field="verification_digest"
-            ),
-            baseline_analysis_digest=_as_string(
-                payload["baseline_analysis_digest"], field="baseline_analysis_digest"
-            ),
-            candidate_analysis_digest=_as_string(
-                payload["candidate_analysis_digest"], field="candidate_analysis_digest"
-            ),
-            factor_effect_digest=_as_string(
-                payload["factor_effect_digest"], field="factor_effect_digest"
-            ),
-            factor_effect=_as_dict(payload["factor_effect"], field="factor_effect"),
-            schema_version=_as_string(
-                payload["schema_version"], field="schema_version"
-            ),
+            schema_version=cast(str, payload["schema_version"]),
         )
     except ContractViolationError as error:
         raise ArtifactIntegrityError(
@@ -877,7 +918,7 @@ def _decision_from_payload(payload: dict[str, object]) -> ExperimentDecision:
             rationale=_as_string(payload["rationale"], field="rationale"),
             decided_by=_as_string(payload["decided_by"], field="decided_by"),
             decided_at=_as_datetime(payload["decided_at"], field="decided_at"),
-            schema_version=_as_native_schema_string(
+            schema_version=_as_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -909,7 +950,7 @@ def _failure_from_payload(payload: dict[str, object]) -> ExperimentFailure:
             reason=_as_string(payload["reason"], field="reason"),
             recorded_by=_as_string(payload["recorded_by"], field="recorded_by"),
             recorded_at=_as_datetime(payload["recorded_at"], field="recorded_at"),
-            schema_version=_as_native_schema_string(
+            schema_version=_as_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -952,7 +993,7 @@ def _freeze_from_payload(payload: dict[str, object]) -> StudyFreeze:
             rationale=_as_string(payload["rationale"], field="rationale"),
             frozen_by=_as_string(payload["frozen_by"], field="frozen_by"),
             frozen_at=_as_datetime(payload["frozen_at"], field="frozen_at"),
-            schema_version=_as_native_schema_string(
+            schema_version=_as_string(
                 payload["schema_version"], field="schema_version"
             ),
         )
@@ -1012,7 +1053,8 @@ def _analysis_binding_from_payload(
         {"schema_version", "evidence_fingerprint", "analysis", "analysis_digest"},
         label="analysis binding",
     )
-    if payload["schema_version"] != _ANALYSIS_BINDING_SCHEMA:
+    schema_version = payload["schema_version"]
+    if type(schema_version) is not str or schema_version != _ANALYSIS_BINDING_SCHEMA:
         raise ArtifactIntegrityError("unsupported analysis binding schema")
     fingerprint = _as_string(
         payload["evidence_fingerprint"], field="evidence_fingerprint"
@@ -1020,9 +1062,14 @@ def _analysis_binding_from_payload(
     if fingerprint != expected_evidence_fingerprint:
         raise ArtifactIntegrityError("analysis binding references another EvidenceSet")
     analysis = _as_dict(payload["analysis"], field="analysis")
-    if analysis.get("schema_version") != _WITHIN_ANALYSIS_SCHEMA:
+    analysis_schema = analysis.get("schema_version")
+    if type(analysis_schema) is not str or analysis_schema != _WITHIN_ANALYSIS_SCHEMA:
         raise ArtifactIntegrityError("unsupported within-EvidenceSet analysis schema")
     inner_digest = _as_string(analysis.get("analysis_digest"), field="analysis_digest")
+    try:
+        _require_native_json_tree(analysis, field="analysis")
+    except ContractViolationError as error:
+        raise ArtifactIntegrityError(str(error)) from error
     inner_body = dict(analysis)
     inner_body.pop("analysis_digest", None)
     if content_digest(inner_body) != inner_digest:

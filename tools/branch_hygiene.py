@@ -370,7 +370,7 @@ class GitHubApi:
             except _WorkflowRosterChanged:
                 if attempt == max_attempts - 1:
                     raise
-                # GitHub status transitions can shift total_count while paging.
+                # Filtered/recent observations may disagree during GitHub status transitions.
                 # Restart every status/page; total retry delay is bounded at 25.4 s.
                 # Persistent inconsistency still aborts *before* any ref deletion.
                 time.sleep(0.2 * (2**attempt))
@@ -378,6 +378,7 @@ class GitHubApi:
 
     def _active_workflow_branch_names_once(self) -> frozenset[str]:
         names: set[str] = set()
+        run_observations: dict[int, tuple[str, str]] = {}
         for status in ("requested", "waiting", "pending", "queued", "in_progress"):
             page = 1
             expected_total: int | None = None
@@ -408,12 +409,16 @@ class GitHubApi:
                     expected_total = count
                 elif count != expected_total:
                     raise _WorkflowRosterChanged(
-                        "workflow run total_count changed between pages"
+                        "workflow run total_count changed between pages "
+                        f"(status={status}, page={page}, "
+                        f"initial_total_count={expected_total}, total_count={count})"
                     )
                 remaining = count - (page - 1) * 100
                 if remaining < 0 or len(runs) != min(100, remaining):
                     raise _WorkflowRosterChanged(
-                        "workflow run pagination is incomplete or exceeds total_count"
+                        "workflow run pagination is incomplete or exceeds total_count "
+                        f"(status={status}, page={page}, total_count={count}, "
+                        f"expected_rows={min(100, remaining)}, returned_rows={len(runs)})"
                     )
                 for run in runs:
                     if not isinstance(run, dict):
@@ -429,16 +434,100 @@ class GitHubApi:
                             "workflow run status differs from requested status"
                         )
                     head_branch = run.get("head_branch")
-                    if not isinstance(head_branch, str) or not head_branch.strip():
+                    if type(head_branch) is not str or not _valid_branch_name(
+                        head_branch
+                    ):
                         raise RuntimeError(
-                            "unfinished workflow run is missing its head_branch"
+                            "unfinished workflow run has missing or malformed head_branch"
                         )
+                    previous = run_observations.get(run_id)
+                    if previous is not None:
+                        # Status transition while reading distinct status rosters:
+                        # do not publish even a union of the partial observations.
+                        raise _WorkflowRosterChanged(
+                            f"workflow run id {run_id} appeared in both "
+                            f"{previous[0]} and {status} (page={page})"
+                        )
+                    run_observations[run_id] = (status, head_branch)
                     names.add(head_branch)
                 # A full page cannot prove exhaustion, even if total_count agrees.
                 if len(seen_run_ids) == count and len(runs) < 100:
                     break
                 page += 1
+        self._require_recent_workflow_consistency(run_observations)
         return frozenset(names)
+
+    def _require_recent_workflow_consistency(
+        self, filtered: dict[int, tuple[str, str]]
+    ) -> None:
+        """Corroborate the filtered roster with one unfiltered recent page.
+
+        Even a count-consistent filtered response can omit a visible active run.
+        This bounded negative check cannot prove completeness outside the page
+        or atomicity across the separate observations.
+        """
+        payload = self._request_json(
+            "GET", "actions/runs", query={"per_page": "100", "page": "1"}
+        )
+        if not isinstance(payload, dict):
+            raise RuntimeError("recent workflow list is not an object")
+        runs = payload.get("workflow_runs")
+        count = payload.get("total_count")
+        if not isinstance(runs, list):
+            raise RuntimeError("recent workflow_runs is not a list")
+        if type(count) is not int or count < 0:
+            raise RuntimeError("recent workflow total_count is missing or invalid")
+        if len(runs) != min(100, count) or count < len(filtered):
+            raise _WorkflowRosterChanged(
+                "recent workflow page count disagrees "
+                f"(total_count={count}, expected_rows={min(100, count)}, "
+                f"returned_rows={len(runs)}, filtered_runs={len(filtered)})"
+            )
+        seen: set[int] = set()
+        for run in runs:
+            if not isinstance(run, dict):
+                raise RuntimeError("recent workflow run entry is not an object")
+            run_id = run.get("id")
+            if type(run_id) is not int or run_id <= 0:
+                raise RuntimeError("recent workflow run id is missing or invalid")
+            if run_id in seen:
+                raise RuntimeError("duplicate recent workflow run id")
+            seen.add(run_id)
+            status = run.get("status")
+            if type(status) is not str or status not in (
+                "requested",
+                "waiting",
+                "pending",
+                "queued",
+                "in_progress",
+                "completed",
+            ):
+                raise RuntimeError("recent workflow run status is unknown")
+            prior = filtered.get(run_id)
+            if status == "completed":
+                if prior is not None:
+                    raise _WorkflowRosterChanged(
+                        f"recent workflow run id {run_id} now completed "
+                        f"(filtered_status={prior[0]})"
+                    )
+                continue
+            head_branch = run.get("head_branch")
+            if type(head_branch) is not str or not _valid_branch_name(head_branch):
+                raise RuntimeError(
+                    "recent unfinished workflow run has missing or malformed head_branch"
+                )
+            if prior != (status, head_branch):
+                raise _WorkflowRosterChanged(
+                    f"recent active workflow run id {run_id} disagrees with filtered roster "
+                    f"(recent_status={status}, "
+                    f"filtered_status={prior[0] if prior is not None else 'absent'})"
+                )
+
+        if count <= 100 and not filtered.keys() <= seen:
+            missing = min(filtered.keys() - seen)
+            raise _WorkflowRosterChanged(
+                f"recent complete workflow page omits filtered workflow run id {missing}"
+            )
 
     def delete_branches_with_leases(self, branches: Sequence[BranchInfo]) -> None:
         if not branches:
@@ -632,6 +721,8 @@ RETIRED_MERGED_PRESERVED_PREFIXES = (
     "coordination/",
     "task/",
     "lease/",
+    # A merged PR does not close a Coordinator Task or reconcile its lease.
+    "agent/",
 )
 
 

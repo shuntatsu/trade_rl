@@ -117,7 +117,7 @@ def _expect_exact_keys(
 
 
 def _require_mapping(value: object, *, field: str) -> dict[str, object]:
-    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+    if type(value) is not dict or any(type(key) is not str for key in value):
         raise ValueError(f"{field} must be a JSON object")
     return cast(dict[str, object], value)
 
@@ -134,7 +134,7 @@ def _string_sequence(
     field: str,
     allow_empty: bool = False,
 ) -> tuple[str, ...]:
-    if not isinstance(value, list):
+    if type(value) is not list:
         raise ValueError(f"{field} must be a string array")
     values = tuple(_require_text(item, field=field) for item in value)
     if not allow_empty and not values:
@@ -150,7 +150,7 @@ def _string_tuple(
     field: str,
     allow_empty: bool = False,
 ) -> tuple[str, ...]:
-    if not isinstance(value, tuple):
+    if type(value) is not tuple:
         raise ValueError(f"{field} must be a string tuple")
     values = tuple(_require_text(item, field=field) for item in value)
     if not allow_empty and not values:
@@ -185,7 +185,7 @@ def _canonical_ppo_seed_roster(
 
 
 def _seed_policy(value: object, *, schema_version: str) -> tuple[int, ...]:
-    if not isinstance(value, list):
+    if type(value) is not list:
         raise ValueError("ppo_seeds must be an integer array")
     seeds = tuple(_int_value(item, field="ppo_seeds") for item in value)
     return _canonical_ppo_seed_roster(
@@ -519,7 +519,7 @@ class CanonicalM2BootstrapConfig:
 
         if not set(self.baseline.fit_symbol_names).issubset(symbols):
             raise ValueError("fit_symbol_names must be a subset of symbols")
-        if not isinstance(self.ppo_seeds, tuple):
+        if type(self.ppo_seeds) is not tuple:
             raise ValueError("ppo_seeds must be an integer tuple")
         ppo_seeds = _canonical_ppo_seed_roster(
             tuple(_int_value(seed, field="ppo_seeds") for seed in self.ppo_seeds),
@@ -664,6 +664,7 @@ class CanonicalM2BootstrapConfig:
 
 
 def _parse_config(raw: Mapping[str, object]) -> CanonicalM2BootstrapConfig:
+    raw = _require_mapping(raw, field="bootstrap config")
     raw_schema = raw.get("schema_version")
     if type(raw_schema) is not str:
         raise ValueError("schema_version must be a native string")

@@ -172,18 +172,57 @@ def _covariance_from_means(
     left_array: np.ndarray, right_array: np.ndarray, left_mean: float, right_mean: float
 ) -> float:
     """Reduce two admitted stable samples using their current-window means."""
+    return _covariance_sum_from_items(
+        _float_values(left_array),
+        _float_values(right_array),
+        left_mean,
+        right_mean,
+    ) / float(left_array.size)
+
+
+def _covariance_sum_from_items(
+    left: Iterable[float],
+    right: Iterable[float],
+    left_mean: float,
+    right_mean: float,
+) -> float:
+    """Canonical ordered scalar product sum for admitted, stable samples."""
     return math.fsum(
         (left_value - left_mean) * (right_value - right_mean)
-        for left_value, right_value in zip(
-            _float_values(left_array), _float_values(right_array), strict=True
-        )
-    ) / float(left_array.size)
+        for left_value, right_value in zip(left, right, strict=True)
+    )
 
 
 def _covariance_with_reference_mean(
     left: np.ndarray, right: np.ndarray, right_mean: float
 ) -> float:
-    """Reuse only the reference mean of a stable owned pair window."""
+    """Reuse the reference mean and short admitted items of an owned pair."""
+    if (
+        type(left) is np.ndarray
+        and type(right) is np.ndarray
+        and left.dtype == right.dtype == np.dtype(np.float64)
+        and left.ndim == right.ndim == 1
+        and left.shape == right.shape
+        and 0 < left.size <= _SCALAR_VALIDATION_LIMIT
+        and type(right_mean) is float
+    ):
+        # The owned samples cannot change between admission and reduction.
+        # Preserve left-before-right validation, then the original mean and
+        # product order. Never admit unequal or empty samples via this path.
+        left_items = left.tolist()
+        if not all(map(math.isfinite, left_items)):
+            raise ValueError(
+                "portable covariance left input must contain only finite values"
+            )
+        right_items = right.tolist()
+        if not all(map(math.isfinite, right_items)):
+            raise ValueError(
+                "portable covariance right input must contain only finite values"
+            )
+        left_mean = math.fsum(left_items) / float(left.size)
+        return _covariance_sum_from_items(
+            left_items, right_items, left_mean, right_mean
+        ) / float(left.size)
     left_array, right_array = _paired_samples(left, right, field="portable covariance")
     return _covariance_from_means(
         left_array, right_array, portable_mean(left_array), right_mean

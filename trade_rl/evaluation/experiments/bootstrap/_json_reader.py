@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from trade_rl.artifacts.canonical import strict_json_loads
-from trade_rl.artifacts.verified_file import read_regular_file_snapshot
+from trade_rl.evaluation.experiments._json_io import read_m2_json_snapshot
 
 
 def _read_json_object(
@@ -17,10 +17,11 @@ def _read_json_object(
 
     The descriptor remains the no-follow read authority. The pathname
     recheck detects disappearance or replacement; it is not a filesystem
-    transaction, a byte budget, or authentication of historical contents.
+    transaction or authentication of historical contents. The M2 per-file
+    byte limit is enforced before opening the snapshot.
     """
     invalid_error = invalid_json_message or f"{label} is invalid JSON"
-    encoded = read_regular_file_snapshot(path, field=label)
+    encoded = read_m2_json_snapshot(path, field=label)
 
     try:
         decoded = strict_json_loads(encoded.decode("utf-8"))

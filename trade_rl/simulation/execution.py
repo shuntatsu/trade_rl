@@ -34,6 +34,7 @@ from trade_rl.simulation.margin import (
     STRICT_CROSS_MARGIN,
     CrossMarginPolicy,
     CrossMarginSnapshot,
+    FixedMarginSchedule,
 )
 from trade_rl.simulation.orders.model import (
     OrderBookState,
@@ -306,6 +307,7 @@ def _runtime_execution_policy_digest(
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
     variable_session_opens: bool = False,
+    margin_schedule_digest: str | None = None,
 ) -> str:
     """Single owner of the historical native digest composition."""
     if market_order_profile_digest is not None:
@@ -386,6 +388,22 @@ def _runtime_execution_policy_digest(
                 "duration_semantics": "explicit_utc_open_gap_and_processing_act365f",
             }
         )
+    if margin_schedule_digest is not None:
+        if cost.margin_mode != STRICT_CROSS_MARGIN:
+            raise ValueError("margin schedule requires cross_strict")
+        if (
+            type(margin_schedule_digest) is not str
+            or margin_schedule_digest == "0" * 64
+        ):
+            raise ValueError("margin schedule digest must be a non-null SHA-256")
+        require_sha256(margin_schedule_digest, field="margin schedule digest")
+        digest = content_digest(
+            {
+                "schema_version": "tiered_cross_margin_execution_v1",
+                "base_policy_digest": digest,
+                "margin_schedule_digest": margin_schedule_digest,
+            }
+        )
     return digest
 
 
@@ -461,6 +479,7 @@ def runtime_execution_policy_digest(
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
     variable_session_opens: bool = False,
+    margin_schedule_digest: str | None = None,
 ) -> str:
     """Compute native execution identity from independently admitted metadata.
 
@@ -562,6 +581,7 @@ def runtime_execution_policy_digest(
         native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         native_session_linear_carry=native_session_linear_carry,
         variable_session_opens=variable_session_opens,
+        margin_schedule_digest=margin_schedule_digest,
     )
 
 
@@ -923,6 +943,7 @@ class MarketExecutor:
         *,
         rule_stress: ExecutionRuleStress | None = None,
         market_order_profile: MarketOrderProfile | None = None,
+        margin_schedule: FixedMarginSchedule | None = None,
         execution_observer: Callable[[StatefulExecutionObservation], None]
         | None = None,
         execution_trace_observer: Callable[[StatefulExecutionObservation], None]
@@ -1003,6 +1024,14 @@ class MarketExecutor:
                 "native fixed execution requires a verified Dataset identity"
             )
         self.cost = cost or ExecutionCostConfig()
+        if (
+            margin_schedule is not None
+            and type(margin_schedule) is not FixedMarginSchedule
+        ):
+            raise ValueError("margin schedule must be a native fixed schedule")
+        self._margin_schedule = margin_schedule
+        if margin_schedule is not None:
+            self.initial_margin_policy
         self.rule_stress = (
             rule_stress if rule_stress is not None else ExecutionRuleStress()
         )
@@ -1041,6 +1070,7 @@ class MarketExecutor:
                 bool,
                 bool,
                 bool,
+                str | None,
             ]
             | None
         ) = None
@@ -1076,11 +1106,22 @@ class MarketExecutor:
 
     @property
     def initial_margin_policy(self) -> CrossMarginPolicy | None:
+        schedule = self._margin_schedule
+        if schedule is not None:
+            if self.cost.margin_mode != STRICT_CROSS_MARGIN:
+                raise ValueError("margin schedule requires cross_strict")
+            schedule.require_dataset(
+                dataset_id=self.dataset.dataset_id,
+                symbols=self.dataset.symbols,
+                first_ns=int(self.dataset.timestamps[0].astype(np.int64)),
+                last_ns=int(self.dataset.timestamps[-1].astype(np.int64)),
+            )
         if self.cost.margin_mode == STRICT_CROSS_MARGIN:
             return CrossMarginPolicy(
                 self.cost.max_leverage,
                 self.cost.maintenance_margin_rate,
                 self.cost.collateral_haircut,
+                schedule=schedule,
             )
         return None
 
@@ -2198,6 +2239,10 @@ class MarketExecutor:
             if self.dataset.funding_price_rate is not None
             else None
         )
+        schedule_digest = None
+        if self._margin_schedule is not None:
+            self.initial_margin_policy
+            schedule_digest = self._margin_schedule.digest
         cache_inputs = (
             self.cost,
             self.rule_stress,
@@ -2210,6 +2255,7 @@ class MarketExecutor:
             self.native_calendar_month_linear_carry,
             self.native_session_linear_carry,
             self.dataset.native_variable_session,
+            schedule_digest,
         )
         previous_inputs = self._execution_policy_digest_cache_inputs
         cached_digest = self._execution_policy_digest_cache
@@ -2227,6 +2273,7 @@ class MarketExecutor:
             and previous_inputs[8] == self.native_calendar_month_linear_carry
             and previous_inputs[9] == self.native_session_linear_carry
             and previous_inputs[10] == self.dataset.native_variable_session
+            and previous_inputs[11] == schedule_digest
         ):
             return cached_digest
 
@@ -2245,6 +2292,7 @@ class MarketExecutor:
             native_calendar_month_linear_carry=self.native_calendar_month_linear_carry,
             native_session_linear_carry=self.native_session_linear_carry,
             variable_session_opens=self.dataset.native_variable_session,
+            margin_schedule_digest=schedule_digest,
         )
 
         self._execution_policy_digest_cache_inputs = cache_inputs

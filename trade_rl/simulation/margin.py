@@ -1,7 +1,7 @@
 """Opt-in strict single-collateral signed-notional cross margin.
 
-This is a simulation accounting contract, not venue leverage brackets or a
-wallet/liability ledger. Comparisons use exact rational values of the admitted
+This is a simulation accounting contract, not a venue-authenticated bracket
+source or wallet/liability ledger. Comparisons use exact rational values of the admitted
 binary64 amounts; diagnostics are rounded only after decisions are made.
 """
 
@@ -14,6 +14,8 @@ from fractions import Fraction
 import numpy as np
 
 from trade_rl._array_snapshot import checked_array_input
+from trade_rl._validation import require_sha256
+from trade_rl.artifacts.hashing import content_digest
 
 STRICT_CROSS_MARGIN = "cross_strict"
 
@@ -45,6 +47,201 @@ def _represented(value: Fraction, name: str) -> float:
 
 
 @dataclass(frozen=True, slots=True)
+class MarginBracket:
+    """Progressive marginal quote-notional rates, not whole-position steps."""
+
+    upper_notional: float | None
+    initial_margin_rate: float
+    maintenance_margin_rate: float
+
+    def __post_init__(self) -> None:
+        for name in (
+            "upper_notional",
+            "initial_margin_rate",
+            "maintenance_margin_rate",
+        ):
+            value = getattr(self, name)
+            if name == "upper_notional" and value is None:
+                continue
+            number = _native(value, f"margin bracket {name}")
+            if type(value) is int and number != value:
+                raise ValueError(f"margin bracket {name} must be exactly representable")
+            object.__setattr__(self, name, float(number))
+        upper = self.upper_notional
+        if upper is not None and upper <= 0:
+            raise ValueError("margin bracket upper notional must be positive")
+        if not 0 < self.initial_margin_rate <= 1 or not (
+            0 <= self.maintenance_margin_rate <= self.initial_margin_rate
+        ):
+            raise ValueError("margin bracket requires 0 <= maintenance <= initial <= 1")
+
+
+def _validate_brackets(brackets: tuple[MarginBracket, ...]) -> None:
+    if (
+        type(brackets) is not tuple
+        or not brackets
+        or any(type(bracket) is not MarginBracket for bracket in brackets)
+    ):
+        raise ValueError("margin bracket schedule must be a nonempty native tuple")
+    lower = 0.0
+    initial = maintenance = 0.0
+    for index, bracket in enumerate(brackets):
+        upper = bracket.upper_notional
+        if (upper is None) != (index == len(brackets) - 1):
+            raise ValueError(
+                "margin bracket schedule requires one final unbounded tier"
+            )
+        if upper is not None and upper <= lower:
+            raise ValueError("margin bracket bounds must strictly increase")
+        if (
+            bracket.initial_margin_rate < initial
+            or bracket.maintenance_margin_rate < maintenance
+        ):
+            raise ValueError("margin bracket marginal rates must be nondecreasing")
+        if upper is not None:
+            lower = upper
+        initial = bracket.initial_margin_rate
+        maintenance = bracket.maintenance_margin_rate
+
+
+def _bracket_requirements(
+    notional: Fraction, brackets: tuple[MarginBracket, ...]
+) -> tuple[Fraction, Fraction]:
+    lower = initial = maintenance = Fraction(0)
+    for bracket in brackets:
+        upper = (
+            notional
+            if bracket.upper_notional is None
+            else min(notional, Fraction.from_float(bracket.upper_notional))
+        )
+        width = upper - lower
+        initial += width * Fraction.from_float(bracket.initial_margin_rate)
+        maintenance += width * Fraction.from_float(bracket.maintenance_margin_rate)
+        if upper == notional:
+            break
+        lower = upper
+    return initial, maintenance
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolMarginBrackets:
+    """One net-position symbol with independently declared long/short tiers."""
+
+    symbol: str
+    long: tuple[MarginBracket, ...]
+    short: tuple[MarginBracket, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.symbol) is not str
+            or not self.symbol
+            or self.symbol.strip() != self.symbol
+        ):
+            raise ValueError("margin schedule symbol must be a nonempty native string")
+        _validate_brackets(self.long)
+        _validate_brackets(self.short)
+
+
+@dataclass(frozen=True, slots=True)
+class FixedMarginSchedule:
+    """Caller-pinned static schedule for one Dataset and one quote/collateral unit.
+
+    Provenance and validity are declarations, not external authentication.
+    The final tier is unbounded so existing exposure has a maintenance value
+    even after a price jump. Dynamic venue rules require a separate protocol.
+    """
+
+    dataset_id: str
+    quote_currency: str
+    source_sha256: str
+    known_at_ns: int
+    effective_from_ns: int
+    valid_until_ns: int
+    symbols: tuple[SymbolMarginBrackets, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("dataset_id", "source_sha256"):
+            value = getattr(self, name)
+            if type(value) is not str or value == "0" * 64:
+                raise ValueError(f"margin schedule {name} must be a non-null digest")
+            require_sha256(value, field=f"margin schedule {name}")
+        unit = self.quote_currency
+        if (
+            type(unit) is not str
+            or not unit
+            or not unit.isascii()
+            or not unit.isalnum()
+            or unit != unit.upper()
+        ):
+            raise ValueError("margin schedule requires an explicit quote currency")
+        for value in (self.known_at_ns, self.effective_from_ns, self.valid_until_ns):
+            if type(value) is not int or not -(2**63) < value < 2**63:
+                raise ValueError("margin schedule times must be exact UTC nanoseconds")
+        if max(self.known_at_ns, self.effective_from_ns) >= self.valid_until_ns:
+            raise ValueError("margin schedule validity interval is empty")
+        if (
+            type(self.symbols) is not tuple
+            or not self.symbols
+            or any(type(row) is not SymbolMarginBrackets for row in self.symbols)
+        ):
+            raise ValueError("margin schedule requires a nonempty native symbol roster")
+        if len({row.symbol for row in self.symbols}) != len(self.symbols):
+            raise ValueError("margin schedule symbol roster contains duplicates")
+
+    @property
+    def digest(self) -> str:
+        return content_digest(
+            {
+                "schema_version": "fixed_progressive_margin_schedule_v1",
+                "schedule": self,
+            }
+        )
+
+    def require_dataset(
+        self, *, dataset_id: str, symbols: tuple[str, ...], first_ns: int, last_ns: int
+    ) -> None:
+        if dataset_id != self.dataset_id or symbols != tuple(
+            row.symbol for row in self.symbols
+        ):
+            raise ValueError(
+                "margin schedule does not match Dataset identity and ordered symbols"
+            )
+        if (
+            max(self.known_at_ns, self.effective_from_ns) > first_ns
+            or last_ns >= self.valid_until_ns
+        ):
+            raise ValueError(
+                "margin schedule does not cover the complete Dataset time window"
+            )
+
+    def _validate_policy(self, *, leverage: Fraction, haircut: Fraction) -> None:
+        for row in self.symbols:
+            for bracket in (*row.long, *row.short):
+                if Fraction.from_float(bracket.initial_margin_rate) * leverage < 1:
+                    raise ValueError(
+                        "margin schedule initial rate exceeds allowed leverage"
+                    )
+                if Fraction.from_float(bracket.maintenance_margin_rate) > haircut:
+                    raise ValueError(
+                        "margin schedule maintenance slope exceeds collateral haircut"
+                    )
+
+    def _requirements(self, values: list[Fraction]) -> tuple[Fraction, Fraction]:
+        if len(values) != len(self.symbols):
+            raise ValueError(
+                "margin schedule requires the complete ordered position vector"
+            )
+        initial = maintenance = Fraction(0)
+        for value, row in zip(values, self.symbols, strict=True):
+            i, m = _bracket_requirements(
+                abs(value), row.long if value >= 0 else row.short
+            )
+            initial += i
+            maintenance += m
+        return initial, maintenance
+
+
+@dataclass(frozen=True, slots=True)
 class CrossMarginSnapshot:
     gross_notional: float
     collateral_equity: float
@@ -62,6 +259,7 @@ class CrossMarginPolicy:
     max_leverage: float
     maintenance_margin_rate: float
     collateral_haircut: float
+    schedule: FixedMarginSchedule | None = None
 
     def __post_init__(self) -> None:
         leverage = _native(self.max_leverage, "max_leverage")
@@ -81,6 +279,11 @@ class CrossMarginPolicy:
             raise ValueError(
                 "strict cross collateral haircut must cover maintenance rate"
             )
+
+        if self.schedule is not None:
+            if type(self.schedule) is not FixedMarginSchedule:
+                raise ValueError("margin schedule must be a native fixed schedule")
+            self.schedule._validate_policy(leverage=leverage, haircut=haircut)
 
     def assess(
         self, *, cash: float, position_values: np.ndarray
@@ -106,8 +309,13 @@ class CrossMarginPolicy:
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             represented_equity = float(cash + raw.sum())
         collateral = min(collateral, _native(represented_equity, "represented equity"))
-        initial = gross / Fraction.from_float(float(self.max_leverage))
-        maintenance = gross * Fraction.from_float(float(self.maintenance_margin_rate))
+        if self.schedule is None:
+            initial = gross / Fraction.from_float(float(self.max_leverage))
+            maintenance = gross * Fraction.from_float(
+                float(self.maintenance_margin_rate)
+            )
+        else:
+            initial, maintenance = self.schedule._requirements(values)
         available = collateral - initial
         return CrossMarginSnapshot(
             gross_notional=_represented(gross, "gross notional"),
@@ -153,6 +361,9 @@ class CrossMarginPolicy:
 __all__ = [
     "STRICT_CROSS_MARGIN",
     "CrossMarginPolicy",
+    "MarginBracket",
+    "SymbolMarginBrackets",
+    "FixedMarginSchedule",
     "CrossMarginSnapshot",
     "InitialMarginAdmissionError",
 ]

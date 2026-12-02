@@ -770,7 +770,13 @@ class BookState:
             cash=float(self.cash), position_values=self.position_values
         )
         self.margin_used = snapshot.initial_requirement
-        self.maintenance_margin = float(policy.maintenance_margin_rate)
+        self.maintenance_margin = (
+            float(policy.maintenance_margin_rate)
+            if policy.schedule is None
+            else snapshot.maintenance_requirement / snapshot.gross_notional
+            if snapshot.gross_notional > 0.0
+            else 0.0
+        )
         self.maintenance_requirement = snapshot.maintenance_requirement
         self.margin_deficit = snapshot.maintenance_deficit
         if snapshot.maintenance_breached and not self.insolvent:

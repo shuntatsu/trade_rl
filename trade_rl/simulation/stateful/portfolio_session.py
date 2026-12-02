@@ -20,6 +20,7 @@ from trade_rl.simulation.execution import (
     ExecutionResult,
     MarketExecutor,
 )
+from trade_rl.simulation.margin import FixedMarginSchedule
 from trade_rl.simulation.native_transition import (
     PendingContinuationStatus,
     _execute_native_pending_transition,
@@ -101,6 +102,7 @@ class SharedPortfolioSession:
         execution_cost: ExecutionCostConfig | None = None,
         risk: PreTradeRisk | None = None,
         market_order_profile: MarketOrderProfile | None = None,
+        margin_schedule: FixedMarginSchedule | None = None,
         settle_terminal_position: bool = False,
         terminal_reserve_bars: int | None = None,
         insolvency_valuation: Literal["floor_zero", "retain_debt"] = "floor_zero",
@@ -194,6 +196,7 @@ class SharedPortfolioSession:
             dataset,
             resolved_cost,
             market_order_profile=market_order_profile,
+            margin_schedule=margin_schedule,
             insolvency_valuation=insolvency_valuation,
             strict_spot_cash=strict_spot_cash,
             native_calendar_month=native_calendar_month,

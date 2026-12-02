@@ -689,3 +689,29 @@ def test_credit_bundle_uses_existing_optimizer_evidence_and_native_gym():
                 "trade_rl.strategies.rl.hyperliquid_bundle",
             )
         )
+
+
+def test_credit_published_workflow_delegates_to_same_gym_bundle_and_normalizer():
+    path = PACKAGE / "evaluation" / "runs" / "credit_published.py"
+    imports = collect_imports(path)
+    assert {
+        "trade_rl.evaluation.credit_dataset",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.strategies.rl.credit_bundle",
+        "trade_rl.strategies.rl.credit_replay",
+        "trade_rl.artifacts.atomic_write",
+    } <= imports
+    features = PACKAGE / "strategies" / "rl" / "credit_features.py"
+    assert "trade_rl.strategies.rl.ppo_normalization" in collect_imports(features)
+    for target in (path, features):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(target)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.integrations",
+            )
+        )

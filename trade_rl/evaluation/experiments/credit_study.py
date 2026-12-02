@@ -31,12 +31,12 @@ from trade_rl.evaluation.experiments.credit_study_samples import (
     summarize_credit_samples,
 )
 from trade_rl.evaluation.experiments.store import StudyStore, _pinned_publication_parent
+from trade_rl.evaluation.runs import build_candidate_run_provenance
 from trade_rl.evaluation.runs.credit_published import (
     CreditComparisonPlan,
     build_published_credit_env,
     run_published_credit_comparison,
 )
-from trade_rl.evaluation.runs.provenance import build_candidate_run_provenance
 from trade_rl.simulation.product_accounts.credit_event import _pin
 from trade_rl.strategies.rl.credit_bundle import verify_credit_ppo_bundle_inputs
 

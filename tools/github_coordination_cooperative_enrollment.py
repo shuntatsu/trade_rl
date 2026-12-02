@@ -23,6 +23,7 @@ from tools.agent_repo.coordination.leases import (
 from tools.agent_repo.coordination.model import TaskPacket
 from tools.agent_repo.coordination.registry import (
     REGISTRY_V2,
+    CoordinatorRegistry,
     parse_registry_bytes,
     plan_registry_transition,
 )
@@ -41,10 +42,14 @@ from tools.github_coordination_enrollment_audit import (
     EnrollmentAudit,
     _audit_task_enrollment,
     _read_state,
+    _ReadState,
     _text,
 )
 from tools.github_coordination_ref_cas import _mapping, _sha
-from tools.github_coordination_registry_reader import GitHubRegistryObjectReader
+from tools.github_coordination_registry_reader import (
+    GitHubRegistryObjectReader,
+    GitObjectReadApi,
+)
 from tools.github_workflow_ref_guard import _valid_branch_name
 
 
@@ -100,7 +105,7 @@ def _registry_tree(raw: bytes) -> tuple[str, str, str]:
 
 
 def _require_registry_tree(
-    api: _EnrollmentReadApi, oid: str, raw: bytes, *, parent: str | None = None
+    api: GitObjectReadApi, oid: str, raw: bytes, *, parent: str | None = None
 ) -> None:
     """Check the exact registry-only tree; a candidate must be one direct child."""
     blob, sub, root = _registry_tree(raw)
@@ -168,7 +173,47 @@ class CooperativeEnrollmentPreview:
     observed_at_us: int
 
 
-def preview_cooperative_enrollment(
+@dataclass(frozen=True)
+class _PreparedEnrollment:
+    api: _EnrollmentReadApi
+    source: _ReadState
+    before: CoordinatorRegistry
+    preview: CooperativeEnrollmentPreview
+
+    def require_clock(self, minimum_us: int) -> int:
+        finished = _clock()
+        observed_us = _utc_us(finished)
+        if observed_us < minimum_us:
+            raise ValueError("owner clock regressed during enrollment")
+        rebuilt = plan_registry_transition(
+            self.before,
+            self.preview.audit.projection,
+            expected_before_digest=self.preview.audit.registry_digest,
+            observed_at=finished,
+        )
+        if rebuilt != self.preview.audit.plan:
+            raise ValueError("registry transition changed")
+        return observed_us
+
+    def require_source(self, expected_oid: str) -> None:
+        self.api.identity()
+        projection = self.preview.audit.projection
+        branch = projection.status.lease_branch
+        assert branch is not None
+        if (
+            _read_state(
+                self.api,
+                repository=REPOSITORY,
+                issue_number=projection.issue_number,
+                lease_branch=branch,
+            )
+            != self.source
+        ):
+            raise ValueError("production enrollment source changed")
+        self.api.require_registry_oid(expected_oid)
+
+
+def _prepare_cooperative_enrollment(
     token: str,
     *,
     packet: TaskPacket,
@@ -177,7 +222,7 @@ def preview_cooperative_enrollment(
     expected_issue_node_id: str,
     expected_oid: str,
     candidate_oid: str | None = None,
-) -> CooperativeEnrollmentPreview:
+) -> _PreparedEnrollment:
     """Plan or validate one production Task transition without dispatch.
 
     The expected registry must already exist and be durable v2. A caller may
@@ -279,13 +324,37 @@ def preview_cooperative_enrollment(
     )
     if rebuilt != audit.plan:
         raise ValueError("registry plan changed during final preview")
-    return CooperativeEnrollmentPreview(
+    preview = CooperativeEnrollmentPreview(
         audit=audit,
         candidate_oid=after_oid,
         candidate_tree_oid=_registry_tree(after_raw)[2],
         candidate_commit_verified=after_oid is not None,
         observed_at_us=_utc_us(finished),
     )
+
+    return _PreparedEnrollment(api, source, before, preview)
+
+
+def preview_cooperative_enrollment(
+    token: str,
+    *,
+    packet: TaskPacket,
+    lease: LeaseRecord,
+    status: TaskStatusRecord,
+    expected_issue_node_id: str,
+    expected_oid: str,
+    candidate_oid: str | None = None,
+) -> CooperativeEnrollmentPreview:
+    """Plan or validate one production Task transition without dispatch."""
+    return _prepare_cooperative_enrollment(
+        token,
+        packet=packet,
+        lease=lease,
+        status=status,
+        expected_issue_node_id=expected_issue_node_id,
+        expected_oid=expected_oid,
+        candidate_oid=candidate_oid,
+    ).preview
 
 
 __all__ = ["CooperativeEnrollmentPreview", "preview_cooperative_enrollment"]

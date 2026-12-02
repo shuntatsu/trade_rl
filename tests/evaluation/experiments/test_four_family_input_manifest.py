@@ -701,3 +701,44 @@ def test_verify_bytes_rejects_foreign_decode_before_hook(input_manifest) -> None
 
     with pytest.raises(TypeError, match="raw must be bytes"):
         verify_bytes(DecodeTrap(input_manifest.to_bytes()), expected=input_manifest)
+
+
+@pytest.mark.parametrize(("opening", "closing"), [(b"[", b"]"), (b'{"x":', b"}")])
+def test_verify_bytes_classifies_decoder_recursion(input_manifest, opening, closing):
+    raw = opening * 10000 + b"0" + closing * 10000
+    with pytest.raises(
+        ContractViolationError, match="manifest is not valid UTF-8 JSON"
+    ) as caught:
+        verify_bytes(raw, expected=input_manifest)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert (
+        verify_bytes(input_manifest.to_bytes(), expected=input_manifest)
+        is input_manifest
+    )
+
+
+@pytest.mark.parametrize("raw", [b"[[[0]]]", b'{"x":{"x":0}}'])
+def test_verify_bytes_classifies_canonical_recursion(input_manifest, monkeypatch, raw):
+    # Fault injection isolates exception classification from runtime stack depth.
+    from trade_rl.evaluation.experiments import four_family_input_manifest as module
+
+    failure = RecursionError("synthetic serializer recursion exhaustion")
+    expected_decoded = json.loads(raw)
+    calls = []
+
+    def exhaust(value):
+        calls.append(value)
+        raise failure
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "canonical_json_bytes", exhaust)
+        with pytest.raises(
+            ContractViolationError, match="manifest contains a non-canonical value"
+        ) as caught:
+            verify_bytes(raw, expected=input_manifest)
+    assert caught.value.__cause__ is failure
+    assert calls == [expected_decoded]
+    assert (
+        verify_bytes(input_manifest.to_bytes(), expected=input_manifest)
+        is input_manifest
+    )

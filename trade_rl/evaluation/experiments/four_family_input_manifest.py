@@ -506,11 +506,11 @@ def _parse_strict_json(raw: bytes) -> object:
             object_pairs_hook=object_pairs,
             parse_constant=reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ContractViolationError("manifest is not valid UTF-8 JSON") from error
     try:
         encoded = canonical_json_bytes(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, RecursionError) as error:
         raise ContractViolationError(
             "manifest contains a non-canonical value"
         ) from error

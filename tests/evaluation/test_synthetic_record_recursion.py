@@ -1,0 +1,68 @@
+"""Malformed synthetic marker exception taxonomy, without executing an attempt."""
+
+from pathlib import Path
+
+import pytest
+
+from trade_rl.evaluation.runs import synthetic_value_attempt as owner
+from trade_rl.evaluation.runs.synthetic_value_costaware_attempt import (
+    load_synthetic_cost_aware_attempt,
+)
+
+
+def _load(root: Path, *, cost_aware: bool) -> None:
+    pins = dict(
+        expected_result_sha256="a" * 64,
+        expected_model_sha256="b" * 64,
+        expected_dataset_id="c" * 64,
+    )
+    if cost_aware:
+        load_synthetic_cost_aware_attempt(
+            root, expected_forecast_sha256="d" * 64, **pins
+        )
+    else:
+        owner.load_synthetic_value_attempt(root, **pins)
+
+
+@pytest.mark.parametrize("cost_aware", [False, True])
+@pytest.mark.parametrize("opening,closing", [(b"[", b"]"), (b'{"x":', b"}")])
+def test_marker_decoder_recursion(
+    tmp_path: Path, cost_aware: bool, opening: bytes, closing: bytes
+) -> None:
+    path = tmp_path / "complete" / "record.json"
+    path.parent.mkdir()
+    raw = opening * 10000 + b"0" + closing * 10000
+    path.write_bytes(raw)
+    with pytest.raises(
+        ValueError, match="invalid attempt JSON: complete/record.json"
+    ) as exc:
+        _load(tmp_path, cost_aware=cost_aware)
+    assert isinstance(exc.value.__cause__, RecursionError)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("cost_aware", [False, True])
+def test_marker_canonical_recursion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cost_aware: bool
+) -> None:
+    path = tmp_path / "complete" / "record.json"
+    path.parent.mkdir()
+    raw = b'{"test":0}'
+    path.write_bytes(raw)
+    fault = RecursionError("injected canonical recursion")
+
+    def fail(value: object) -> bytes:
+        assert value == {"test": 0}
+        raise fault
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(owner, "canonical_json_bytes", fail)
+        with pytest.raises(
+            ValueError,
+            match="attempt JSON exceeds canonical recursion limit: complete/record.json",
+        ) as exc:
+            _load(tmp_path, cost_aware=cost_aware)
+    assert exc.value.__cause__ is fault
+    assert path.read_bytes() == raw
+    with pytest.raises(ValueError, match="complete marker differs"):
+        _load(tmp_path, cost_aware=cost_aware)

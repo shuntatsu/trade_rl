@@ -1,7 +1,7 @@
 """Synthetic source-clock admission oracles; never acquire market data."""
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -92,3 +92,50 @@ def test_exact_utc_aliases_keep_existing_config_digest(
     assert np.datetime64(actual.data_start.replace(tzinfo=None), "ns") == (
         np.datetime64("2024-01-01T00:00:00", "ns")
     )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "data_start",
+        "data_stop_exclusive",
+        "final_evaluation_start",
+        "final_evaluation_stop_exclusive",
+    ],
+)
+@pytest.mark.parametrize("mode", ["substitute", "raise"])
+def test_direct_bootstrap_clock_rejects_datetime_subclass_before_hooks(
+    tmp_path: Path, field: str, mode: str
+) -> None:
+    config = load_canonical_m2_bootstrap_config(_write(tmp_path, _v3_payload()))
+    expected = getattr(config, field)
+    assert type(expected) is datetime
+
+    class ForeignClock(datetime):
+        def astimezone(self, tz=None):
+            if mode == "raise":
+                pytest.fail("foreign datetime normalization executed")
+            return expected
+
+    foreign = ForeignClock.fromtimestamp(expected.timestamp() + 3600, tz=timezone.utc)
+    assert foreign.timestamp() != expected.timestamp()
+    with pytest.raises(ValueError, match=rf"{field} must be a datetime"):
+        replace(config, **{field: foreign})
+
+
+def test_direct_native_bootstrap_clock_preserves_offset_alias_digest(
+    tmp_path: Path,
+) -> None:
+    config = load_canonical_m2_bootstrap_config(_write(tmp_path, _v3_payload()))
+    offset = timezone(timedelta(hours=9))
+    fields = (
+        "data_start",
+        "data_stop_exclusive",
+        "final_evaluation_start",
+        "final_evaluation_stop_exclusive",
+    )
+    changed = replace(
+        config, **{field: getattr(config, field).astimezone(offset) for field in fields}
+    )
+    assert changed.to_payload() == config.to_payload()
+    assert changed.digest == config.digest

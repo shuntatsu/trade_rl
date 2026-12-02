@@ -30,6 +30,7 @@ from trade_rl.simulation.stateful.credit_session import (
 if TYPE_CHECKING:
     from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
     from trade_rl.strategies.rl.credit_env import CreditPortfolioGymEnv
+    from trade_rl.strategies.rl.credit_features import CreditFeatureTransform
 
 _BINDING = "credit_event_binding"
 
@@ -236,17 +237,45 @@ def build_published_credit_gym(
     limits: CreditLimitPolicy,
     config: CreditTargetSessionConfig,
     exposure_grid: ExposureActionGrid,
+    fit_features: bool = False,
+    feature_transform: CreditFeatureTransform | None = None,
 ) -> CreditPortfolioGymEnv:
     """Verify both publications before allocating the credit Gym context."""
-    from trade_rl.strategies.rl.credit_env import CreditPortfolioGymEnv
-
-    artifact, _, tape = load_published_credit_inputs(
+    if type(fit_features) is not bool or (
+        fit_features and feature_transform is not None
+    ):
+        raise ValueError("credit feature fit and frozen transform modes are exclusive")
+    artifact, dataset, tape = load_published_credit_inputs(
         dataset_artifact_root=dataset_artifact_root,
         expected_dataset_artifact_digest=expected_dataset_artifact_digest,
         tape_payload=tape_payload,
         expected_tape_digest=expected_tape_digest,
         policy=policy,
         limits=limits,
+    )
+    from trade_rl.strategies.rl.credit_env import CreditPortfolioGymEnv
+    from trade_rl.strategies.rl.credit_features import (
+        CreditFeatureView,
+        fit_credit_feature_transform,
+    )
+
+    if fit_features:
+        feature_transform = fit_credit_feature_transform(
+            dataset,
+            tape,
+            dataset_artifact_digest=artifact.artifact_digest,
+            config=config,
+        )
+    view = (
+        None
+        if feature_transform is None
+        else CreditFeatureView(
+            dataset,
+            tape,
+            artifact.artifact_digest,
+            feature_transform,
+            config,
+        )
     )
     return CreditPortfolioGymEnv(
         tape,
@@ -257,4 +286,5 @@ def build_published_credit_gym(
         expected_tape_digest=expected_tape_digest,
         expected_policy_digest=policy.digest,
         published_dataset_artifact_digest=artifact.artifact_digest,
+        feature_view=view,
     )

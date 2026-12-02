@@ -553,6 +553,28 @@ def _obv_flow_required(
     )
 
 
+def _native_ratio_prices_safe(prices: np.ndarray) -> bool:
+    """Admit ratios with no exceptional float64 division; bound scan workspace."""
+    if (
+        type(prices) is not np.ndarray
+        or prices.dtype != np.dtype(np.float64)
+        or prices.ndim != 1
+    ):
+        return False
+    # Positive finite operands within this conservative envelope produce
+    # normal finite ratios (1e-200 to 1e200). Admission alone uses all rows;
+    # no ratio or log is computed until its window is causally usable.
+    for begin in range(0, len(prices), 8192):
+        sample = prices[begin : begin + 8192]
+        if (
+            not np.isfinite(sample).all()
+            or np.any(sample < 1e-100)
+            or np.any(sample > 1e100)
+        ):
+            return False
+    return True
+
+
 def calculate_feature_events(
     spec: FeatureSpec,
     *,
@@ -741,6 +763,54 @@ def calculate_feature_events(
             logged_start = start
             return logged_close
 
+        # Admit only stable native normal price ratios, with a conservative
+        # magnitude envelope excluding exceptional division in every row.
+        reuse_ratio_log = (
+            kind
+            in {
+                FeatureKind.PARKINSON_VOLATILITY,
+                FeatureKind.GARMAN_KLASS_VOLATILITY,
+            }
+            and type(spec) is FeatureSpec
+            and type(spec.lookback) is int
+            and 0 < spec.lookback <= n_bars
+            and all(
+                _native_ratio_prices_safe(a)
+                for a in (
+                    (high, low)
+                    if kind is FeatureKind.PARKINSON_VOLATILITY
+                    else (high, low, close, open_price)
+                )
+            )
+        )
+        ratio_windows: dict[str, tuple[int, np.ndarray]] = {}
+
+        def ratio_log(
+            key: str,
+            numerator: np.ndarray,
+            denominator: np.ndarray,
+            start: int,
+            stop: int,
+        ) -> np.ndarray:
+            """Borrow only this invocation's last admitted ratio-log window."""
+            prior = ratio_windows.get(key) if reuse_ratio_log else None
+            if (
+                prior is not None
+                and start == prior[0] + 1
+                and prior[1].size == stop - start
+            ):
+                sample = prior[1]
+                sample[:-1] = sample[1:]
+                sample[-1] = math.log(
+                    float(numerator[stop - 1] / denominator[stop - 1])
+                )
+                ratio_windows[key] = (start, sample)
+                return sample
+            sample = portable_log(numerator[start:stop] / denominator[start:stop])
+            if reuse_ratio_log:
+                ratio_windows[key] = (start, sample)
+            return sample
+
         # Only ordinary finite positive price extrema are interchangeable
         # with the legacy NumPy reductions. The stable-input contract allows
         # native scalar iteration; custom input paths retain their old reads.
@@ -857,16 +927,14 @@ def calculate_feature_events(
                 if _window_is_valid(
                     usable, start, index + 1, usable_start=usable_start
                 ):
-                    log_range = portable_log(
-                        high[start : index + 1] / low[start : index + 1]
-                    )
+                    log_range = ratio_log("range", high, low, start, index + 1)
                     if kind is FeatureKind.PARKINSON_VOLATILITY:
                         variance = float(portable_mean(np.square(log_range))) / (
                             4.0 * math.log(2.0)
                         )
                     else:
-                        log_body = portable_log(
-                            close[start : index + 1] / open_price[start : index + 1]
+                        log_body = ratio_log(
+                            "body", close, open_price, start, index + 1
                         )
                         terms = 0.5 * np.square(log_range) - (
                             2.0 * math.log(2.0) - 1.0

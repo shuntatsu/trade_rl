@@ -181,8 +181,33 @@ def test_native_study_run_decision_roundtrips():
 
 
 class _SchemaAlias(str):
+    def __new__(cls, value, expected):
+        result = super().__new__(cls, value)
+        result.expected = expected
+        return result
+
+    def __eq__(self, other):
+        return self.expected == other
+
     def __ne__(self, other):
-        return False
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.expected)
+
+
+class _AllTextHooksTrap(str):
+    def __eq__(self, other):
+        raise AssertionError("foreign equality hook")
+
+    def __ne__(self, other):
+        raise AssertionError("foreign inequality hook")
+
+    def __hash__(self):
+        raise AssertionError("foreign hash hook")
+
+    def __bool__(self):
+        raise AssertionError("foreign truthiness hook")
 
 
 def _wire_digest(payload):
@@ -214,18 +239,21 @@ def _binding_payload(
 
 
 @pytest.mark.parametrize("where", ["outer", "inner"])
-@pytest.mark.parametrize("kind", ["alias", "comparison"])
+@pytest.mark.parametrize("kind", ["alias", "comparison", "class"])
 def test_analysis_binding_rejects_schema_hooks(where, kind):
-    schema = _SchemaAlias("unregistered-schema")
-    binding = _binding_payload(**{f"{where}_schema": schema})
-    if kind == "comparison":
+    registered = {
+        "outer": "controlled_evidence_analysis_binding_v1",
+        "inner": "controlled_evidence_analysis_v1",
+    }[where]
+    if kind == "alias":
+        schema = _SchemaAlias("unregistered-schema", registered)
+        binding = _binding_payload(**{f"{where}_schema": schema})
+    else:
+        binding = _binding_payload()
         owner = binding if where == "outer" else binding["analysis"]
-
-        class _ComparisonTrap(str):
-            def __ne__(self, other):
-                raise AssertionError("foreign schema comparison")
-
-        owner["schema_version"] = _ComparisonTrap("unregistered-schema")
+        owner["schema_version"] = (
+            _AllTextHooksTrap(registered) if kind == "comparison" else _ClassTrap()
+        )
     with pytest.raises(ArtifactIntegrityError, match="schema"):
         codec._analysis_binding_from_payload(
             binding, expected_evidence_fingerprint="a" * 64
@@ -241,13 +269,32 @@ def test_analysis_binding_preserves_native_digest():
     assert restored.analysis_digest == binding["analysis_digest"]
 
 
-@pytest.mark.parametrize("field", ["study_digest", "schema_version"])
-def test_comparison_reader_preserves_owner_diagnostic_before_class_hook(field):
+@pytest.mark.parametrize(
+    "field",
+    [
+        "study_digest",
+        "experiment_digest",
+        "verification_digest",
+        "baseline_evidence_digest",
+        "candidate_evidence_digest",
+        "baseline_analysis_digest",
+        "candidate_analysis_digest",
+        "factor_effect_digest",
+        "schema_version",
+    ],
+)
+@pytest.mark.parametrize("kind", ["class", "truthiness", "comparison"])
+def test_comparison_reader_preserves_owner_diagnostic_before_hooks(field, kind):
     from tests.evaluation.experiments.test_comparison_schema_identity import _comparison
     from trade_rl.evaluation.experiments.errors import ContractViolationError
 
     payload = _comparison().to_payload()
-    payload[field] = _ClassTrap()
+    native = payload[field]
+    payload[field] = {
+        "class": _ClassTrap,
+        "truthiness": lambda: _TextTrap(native),
+        "comparison": lambda: _AllTextHooksTrap(native),
+    }[kind]()
     with pytest.raises(
         ArtifactIntegrityError, match="comparison.json violates"
     ) as caught:
@@ -256,5 +303,5 @@ def test_comparison_reader_preserves_owner_diagnostic_before_class_hook(field):
     assert str(caught.value.__cause__) == (
         "unsupported ExperimentComparison schema"
         if field == "schema_version"
-        else "study_digest must be a lowercase SHA-256 digest"
+        else f"{field} must be a lowercase SHA-256 digest"
     )

@@ -26,7 +26,8 @@ def contract_sha256(value: object, *, field: str) -> str:
 
 
 def contract_aware_datetime(value: object, *, field: str) -> datetime:
-    if not isinstance(value, datetime):
+    """Reject datetime aliases before inspecting or serializing timestamps."""
+    if type(value) is not datetime:
         raise ContractViolationError(f"{field} must be timezone-aware")
     try:
         return require_aware_datetime(value, field=field)

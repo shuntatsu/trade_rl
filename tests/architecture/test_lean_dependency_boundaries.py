@@ -744,6 +744,33 @@ def test_credit_seed_study_reuses_store_and_verified_comparison():
         )
 
 
+def test_credit_controlled_experiment_reuses_study_and_has_no_final_authority():
+    directory = PACKAGE / "evaluation" / "experiments"
+    imports = collect_imports(directory / "credit_experiment.py")
+    assert {
+        "trade_rl.evaluation.experiments.credit_study",
+        "trade_rl.evaluation.experiments.credit_experiment_contract",
+        "trade_rl.evaluation.experiments.store",
+    } <= imports
+    for filename in ("credit_experiment.py", "credit_experiment_contract.py"):
+        assert not any(
+            within_module(name, prefix)
+            for name in collect_imports(directory / filename)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.final_test",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.evaluation.runs",
+                "trade_rl.integrations",
+                "trade_rl.evaluation.experiments.hyperliquid_experiment",
+                "trade_rl.evaluation.experiments.hyperliquid_experiment_contract",
+            )
+        )
+
+
 def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
     directory = PACKAGE / "simulation" / "product_accounts"
     imports = collect_imports(directory / "credit_borrowing.py")

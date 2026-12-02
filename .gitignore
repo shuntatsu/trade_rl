@@ -254,3 +254,6 @@ deploy/market-store/.env
 /CLAUDE.local.md
 /.claude/CLAUDE.local.md
 /.claude/settings.local.json
+
+# Dedicated local PPO evidence service credentials; never commit.
+deploy/ppo-evidence/.env

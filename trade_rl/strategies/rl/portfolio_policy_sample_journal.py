@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -151,7 +151,11 @@ class PortfolioPolicySampleJournal:
         policy_version: str,
         policy_version_semantics: str,
         expected_action_counts: tuple[int, ...] | None = None,
+        _record_writer: Callable[[Path, bytes], Path] | None = None,
     ) -> None:
+        if _record_writer is not None and not callable(_record_writer):
+            raise TypeError("record writer must be callable")
+        self._record_writer = _record_writer
         import gymnasium as gym
         import numpy as np
 
@@ -293,9 +297,12 @@ class PortfolioPolicySampleJournal:
                 "policy_version_semantics": resolved_version_semantics,
                 "samples_directory": "samples",
             }
-            atomic_write_bytes(
-                self.root / "manifest.json", canonical_json_bytes(manifest)
+            writer = (
+                atomic_write_bytes
+                if self._record_writer is None
+                else self._record_writer
             )
+            writer(self.root / "manifest.json", canonical_json_bytes(manifest))
             self._hook_callback = cast(Any, self._on_forward)
             self._handle = policy.register_forward_hook(self._hook_callback)
             expected_layout = (
@@ -414,7 +421,12 @@ class PortfolioPolicySampleJournal:
                         f"sample record already exists: {destination}"
                     )
                 payload = canonical_json_bytes(record)
-                atomic_write_bytes(destination, payload)
+                writer = (
+                    atomic_write_bytes
+                    if self._record_writer is None
+                    else self._record_writer
+                )
+                writer(destination, payload)
                 self._sample_count = sample_id
                 self._latest_sample_reference = PortfolioPolicySampleReference(
                     sample_id=sample_id,

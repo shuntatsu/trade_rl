@@ -1014,3 +1014,24 @@ def test_publish_failure_cleans_only_owned_staging_and_leaves_no_final(
     assert not root.exists()
     assert sentinel.read_bytes() == b"preserve"
     assert tuple(tmp_path.glob(".comparison.staging-*")) == (unowned_stage,)
+
+
+@pytest.mark.parametrize("domain", [_DIGEST_DOMAIN, _DIGEST_DOMAIN_V2])
+@pytest.mark.parametrize("opening,closing", [(b"[", b"]"), (b'{"x":', b"}")])
+def test_loader_classifies_decoder_recursion(
+    tmp_path: Path, domain: bytes, opening: bytes, closing: bytes
+) -> None:
+    root = tmp_path / "comparison"
+    root.mkdir()
+    raw = opening * 10000 + b"0" + closing * 10000
+    path = root / "comparison.json"
+    path.write_bytes(raw)
+    digest = hashlib.sha256(domain + raw).hexdigest()
+
+    with pytest.raises(
+        ValueError, match="comparison artifact is not valid JSON"
+    ) as exc:
+        load_ridge_comparison_artifact(root, expected_digest=digest)
+
+    assert isinstance(exc.value.__cause__, RecursionError)
+    assert path.read_bytes() == raw

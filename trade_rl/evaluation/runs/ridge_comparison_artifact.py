@@ -1895,7 +1895,7 @@ def load_ridge_comparison_artifact(
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError("comparison artifact is not valid JSON") from error
     if not isinstance(payload, dict) or payload.get("schema_version") != matched_schema:
         raise ValueError("comparison artifact digest domain differs from its schema")

@@ -643,7 +643,7 @@ def _verified_bytes(
 def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
     try:
         raw = strict_json_loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError(f"malformed candidate {label} JSON") from error
     except ValueError as error:
         raise ValueError(f"candidate {label} JSON: {error}") from error

@@ -71,3 +71,14 @@ def test_ppo_runtime_requires_published_credit_raw_and_feature_fit():
     assert '"test_published_raw_mode_real_bundle_comparison"' in job
     assert "assert len(published_credit) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_credit_seed_study():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/experiments/test_credit_study.py" in job
+    assert '"test_credit_study"' in job
+    assert '"test_real_credit_seed_study_preparation_run_and_reverification"' in job
+    assert "assert len(credit_study) == 1" in job
+    assert "credit_study[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

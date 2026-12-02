@@ -213,9 +213,9 @@ class ControlledVerification:
                 require_sha256(value, field=field)
             except ValueError as error:
                 raise ArtifactIntegrityError(str(error)) from error
-        if not isinstance(self.factor, ControlledFactor):
+        if type(self.factor) is not ControlledFactor:
             raise ArtifactIntegrityError("verification factor is unsupported")
-        if not isinstance(self.status, ControlledVerificationStatus):
+        if type(self.status) is not ControlledVerificationStatus:
             raise ArtifactIntegrityError("verification status is unsupported")
         if type(self.changed_paths) is not tuple or any(
             type(path) is not tuple or any(type(part) is not str for part in path)

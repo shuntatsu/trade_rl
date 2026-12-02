@@ -303,12 +303,10 @@ def _validate_runs(
 ) -> tuple[tuple[int, ...], tuple[str, ...], dict[int, dict[tuple[str, str], _Cell]]]:
     if len(loaded_runs) < 2:
         raise ArtifactIntegrityError("analysis requires at least two seed Runs")
-    seeds = tuple(sorted(loaded_runs))
-    if any(
-        isinstance(seed, bool) or not isinstance(seed, int) or seed < 0
-        for seed in seeds
-    ):
+    roster = tuple(loaded_runs)
+    if any(type(seed) is not int or seed < 0 for seed in roster):
         raise ArtifactIntegrityError("analysis seed roster is malformed")
+    seeds = tuple(sorted(roster))
     matrices: dict[int, dict[tuple[str, str], _Cell]] = {}
     expected_symbols: tuple[str, ...] | None = None
     for seed in seeds:

@@ -304,7 +304,7 @@ class ResolvedRunConfig:
                     self.ppo_minimum_hold_bars,
                     field="ppo_minimum_hold_bars",
                 )
-                if not isinstance(self.ppo_settle_terminal_position, bool):
+                if type(self.ppo_settle_terminal_position) is not bool:
                     raise ContractViolationError(
                         "ppo_settle_terminal_position must be boolean"
                     )
@@ -329,8 +329,9 @@ class ResolvedRunConfig:
                 _RESOLVED_RUN_CONFIG_V6,
                 _RESOLVED_RUN_CONFIG_V7,
             }:
-                if self.pretrade_risk_config is not None and not isinstance(
-                    self.pretrade_risk_config, PreTradeRiskConfig
+                if (
+                    self.pretrade_risk_config is not None
+                    and type(self.pretrade_risk_config) is not PreTradeRiskConfig
                 ):
                     raise ContractViolationError(
                         "pretrade_risk_config must be a PreTradeRiskConfig or null"

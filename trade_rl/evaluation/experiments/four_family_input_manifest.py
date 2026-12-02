@@ -528,10 +528,13 @@ def verify_bytes(
 ) -> FourFamilyPostFreezeInputManifest:
     """Verify exact bytes against a separately retained typed declaration.
 
+    Only native bytes are accepted; caller-defined decoding or equality hooks
+    must not participate in exact byte verification.
+
     The returned object is the caller-supplied expected value. This does not
     reconstruct or trust a manifest supplied only by the serialized bytes.
     """
-    if not isinstance(raw, bytes):
+    if type(raw) is not bytes:
         raise TypeError("raw must be bytes")
     if type(expected) is not FourFamilyPostFreezeInputManifest:
         raise TypeError("expected must be FourFamilyPostFreezeInputManifest")

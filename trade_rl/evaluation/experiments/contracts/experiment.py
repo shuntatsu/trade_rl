@@ -55,13 +55,13 @@ class ExperimentDefinition:
             self.baseline_evidence_digest,
             field="baseline_evidence_digest",
         )
-        if not isinstance(self.factor, ControlledFactor):
+        if type(self.factor) is not ControlledFactor:
             raise ContractViolationError("factor is unsupported")
         candidate_requested_config_digest = contract_sha256(
             self.candidate_requested_config_digest,
             field="candidate_requested_config_digest",
         )
-        if not isinstance(self.candidate_config, ResolvedRunConfig):
+        if type(self.candidate_config) is not ResolvedRunConfig:
             raise ContractViolationError("candidate_config must be a ResolvedRunConfig")
         if self.candidate_config.supervised_forecast_horizon_hours != 24:
             raise ContractViolationError(

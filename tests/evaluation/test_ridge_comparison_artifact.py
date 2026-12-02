@@ -1070,6 +1070,7 @@ def test_loader_classifies_semantic_canonical_recursion(
     script = """
 import json
 import sys
+import traceback
 from pathlib import Path
 
 from trade_rl.evaluation.runs import load_ridge_comparison_artifact
@@ -1082,11 +1083,25 @@ try:
 except ValueError as error:
     assert str(error) == "comparison artifact exceeds canonical recursion limit"
     assert isinstance(error.__cause__, RecursionError)
+    # Distinguish recursion in derived-field validation from a premature
+    # whole-payload canonicalization producing the same exception message.
+    expected_frame = {
+        "metrics": "_validate_arm",
+        "closed_trades": "_validate_diagnostics",
+    }[sys.argv[3]]
+    semantic_frames = {
+        frame.f_code.co_name
+        for frame, _ in traceback.walk_tb(error.__cause__.__traceback__)
+        if frame.f_globals.get("__name__")
+        == "trade_rl.evaluation.runs.ridge_comparison_artifact"
+    }
+    assert expected_frame in semantic_frames, semantic_frames
+    assert "_validate_payload" in semantic_frames, semantic_frames
 else:
     raise AssertionError("malformed derived field was accepted")
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(root), digest],
+        [sys.executable, "-c", script, str(root), digest, field],
         cwd=Path(__file__).resolve().parents[2],
         capture_output=True,
         text=True,

@@ -35,6 +35,7 @@ class CreditPolicyReplay:
     expected_end_index: int
     end_index: int
     settlement_complete: bool
+    manifest_digest: str | None = None
 
     @property
     def full_window(self) -> bool:
@@ -51,8 +52,10 @@ class CreditPolicyReplay:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "local_credit_policy_replay_v1",
+        result: dict[str, object] = {
+            "schema": "local_credit_policy_replay_v1"
+            if self.manifest_digest is None
+            else "local_credit_frozen_policy_replay_v1",
             "environment_digest": self.environment_digest,
             "actions": [list(a) for a in self.actions],
             "step_digests": list(self.step_digests),
@@ -70,6 +73,9 @@ class CreditPolicyReplay:
             "full_window": self.full_window,
             "comparable": self.comparable,
         }
+        if self.manifest_digest is not None:
+            result["manifest_digest"] = self.manifest_digest
+        return result
 
     @property
     def digest(self) -> str:

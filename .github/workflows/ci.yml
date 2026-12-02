@@ -347,6 +347,10 @@ jobs:
           assert len(credit) == 1, "credit Gym actual PPO test missing"
           assert not any(credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit Gym actual PPO test did not pass"
           print("Credit Gym actual PPO: passed, no skips")
+          credit_bundle = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_bundle" and case.attrib.get("name") == "test_real_credit_bundle_fit_and_verified_later_replay"]
+          assert len(credit_bundle) == 1, "credit PPO bundle test missing"
+          assert not any(credit_bundle[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit PPO bundle test did not pass"
+          print("Credit PPO bundle: passed, no skips")
           PY
 
 

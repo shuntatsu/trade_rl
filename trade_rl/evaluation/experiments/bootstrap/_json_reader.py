@@ -25,7 +25,7 @@ def _read_json_object(
 
     try:
         decoded = strict_json_loads(encoded.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError(invalid_error) from error
     if not isinstance(decoded, dict) or any(
         not isinstance(key, str) for key in decoded

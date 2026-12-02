@@ -851,7 +851,7 @@ class StudyStore:
             raise ArtifactIntegrityError(str(error)) from error
         try:
             raw = strict_json_loads(encoded.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
             raise ArtifactIntegrityError("Study artifact JSON is malformed") from error
         except ValueError as error:
             raise ArtifactIntegrityError(f"Study artifact JSON: {error}") from error

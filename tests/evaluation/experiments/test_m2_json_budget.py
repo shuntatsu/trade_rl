@@ -11,6 +11,23 @@ from trade_rl.evaluation.experiments.evidence import _read_manifest
 from trade_rl.evaluation.experiments.store import StudyStore
 
 
+def test_production_json_budget_accepts_actual_exact_size(tmp_path: Path) -> None:
+    from trade_rl.evaluation.experiments import _json_io
+
+    limit = 64 * 1024 * 1024
+    assert _json_io.MAX_M2_JSON_BYTES == limit
+    path = tmp_path / "exact-size.bin"
+    # Exercise the real descriptor read at the policy limit, independently
+    # of JSON parsing/decoded heap size.
+    with path.open("wb") as handle:
+        handle.truncate(limit)
+    assert len(_json_io.read_m2_json_snapshot(path, field="metadata")) == limit
+    with path.open("ab") as handle:
+        handle.write(b"x")
+    with pytest.raises(ValueError, match="byte limit"):
+        _json_io.read_m2_json_snapshot(path, field="metadata")
+
+
 @pytest.mark.parametrize("reader", ["store", "bootstrap", "evidence"])
 def test_oversized_initial_json_rejected_before_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
@@ -101,6 +118,14 @@ def test_json_budget_counts_wire_bytes_and_accepts_exact_limit(
     assert store.read_json("manifest.json") == value
     assert _json_reader._read_json_object(path, label="bootstrap config") == value
     assert _read_manifest(store.root) == value
+    monkeypatch.setattr(_json_io, "MAX_M2_JSON_BYTES", len(expected) - 1)
+    with pytest.raises(ArtifactIntegrityError, match="byte limit"):
+        store.read_json("manifest.json")
+    with pytest.raises(ValueError, match="byte limit"):
+        _json_reader._read_json_object(path, label="bootstrap config")
+    with pytest.raises(ArtifactIntegrityError, match="byte limit"):
+        _read_manifest(store.root)
+    assert path.read_bytes() == expected
 
 
 def test_evidence_writer_rejects_oversized_manifest_before_publication(
@@ -114,3 +139,27 @@ def test_evidence_writer_rejects_oversized_manifest_before_publication(
         _published_evidence(tmp_path, monkeypatch)
     assert not (tmp_path / "study/evidence/baseline").exists()
     assert not list((tmp_path / "study").glob(".baseline.staging-*"))
+
+
+def test_evidence_manifest_exact_limit_and_one_byte_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.evaluation.experiments.test_evidence_identity import _published_evidence
+    from trade_rl.evaluation.experiments import _json_io
+
+    # Independently measure native wire length using the synthetic fixture
+    # before configuring the test boundary.
+    with monkeypatch.context() as local:
+        store, _, _ = _published_evidence(tmp_path / "calibration", local)
+        limit = (store.root / "evidence/baseline/manifest.json").stat().st_size
+    with monkeypatch.context() as local:
+        local.setattr(_json_io, "MAX_M2_JSON_BYTES", limit)
+        store, _, result = _published_evidence(tmp_path / "exact", local)
+        path = store.root / "evidence/baseline/manifest.json"
+        assert path.stat().st_size == limit
+        assert _read_manifest(path.parent)["fingerprint"] == result.fingerprint
+    with monkeypatch.context() as local:
+        local.setattr(_json_io, "MAX_M2_JSON_BYTES", limit - 1)
+        with pytest.raises(ValueError, match="EvidenceSet manifest.*byte limit"):
+            _published_evidence(tmp_path / "over", local)
+        assert not (tmp_path / "over/study/evidence/baseline").exists()

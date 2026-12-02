@@ -367,3 +367,100 @@ def test_loaded_semantic_digest_binds_original_snapshot_not_replaced_files(
     assert (
         inspect_candidate_run_artifact(root).artifact_digest != expected.artifact_digest
     )
+
+
+@pytest.mark.parametrize("name", ["summary.json", "provenance.json"])
+def test_candidate_oversized_metadata_refused_before_open_or_npz(
+    tmp_path, monkeypatch, name
+):
+    from trade_rl.artifacts import verified_file
+
+    root = tmp_path / "run"
+    _write_root(root, compressed=True)
+    target = root / name
+    with target.open("wb") as handle:
+        handle.truncate(64 * 1024 * 1024 + 1)
+    real_open = verified_file.open_regular_binary
+
+    def checked_open(path, *, field):
+        if path in {target, root / "returns.npz"}:
+            pytest.fail(f"oversized metadata reached forbidden open: {path.name}")
+        return real_open(path, field=field)
+
+    monkeypatch.setattr(verified_file, "open_regular_binary", checked_open)
+    with pytest.raises(ValueError, match="byte limit"):
+        load_candidate_run_artifact(root)
+
+
+def test_candidate_metadata_combined_limit_preserves_raw_identity(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from trade_rl.evaluation.runs import artifact
+
+    root = tmp_path / "run"
+    _write_root(root, compressed=True)
+    summary = (root / "summary.json").read_bytes()
+    provenance = (root / "provenance.json").read_bytes()
+    exact = len(summary) + len(provenance)
+    monkeypatch.setattr(
+        artifact, "_MAX_CANDIDATE_METADATA_BYTES", exact - 1, raising=False
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        inspect_candidate_run_artifact(root)
+    monkeypatch.setattr(artifact, "_MAX_CANDIDATE_METADATA_BYTES", exact)
+    observed = inspect_candidate_run_artifact(root)
+    assert observed.summary_file_size == len(summary)
+    assert observed.provenance_file_size == len(provenance)
+    assert observed.summary_file_sha256 == hashlib.sha256(summary).hexdigest()
+    assert observed.provenance_file_sha256 == hashlib.sha256(provenance).hexdigest()
+    assert observed.artifact_digest == load_candidate_run_artifact(root).artifact_digest
+
+
+@pytest.mark.parametrize("name", ["summary.json", "provenance.json", "returns.npz"])
+def test_candidate_snapshot_refuses_growth_during_first_read(
+    tmp_path, monkeypatch, name
+):
+    import os
+    from contextlib import contextmanager
+
+    from trade_rl.artifacts import verified_file
+
+    if os.name != "posix":
+        pytest.skip("requires concurrent regular-file append under POSIX")
+    root = tmp_path / "run"
+    _write_root(root, compressed=True)
+    target = root / name
+    initial = target.stat().st_size
+    original_open = verified_file.open_regular_binary
+    grew = False
+    consumed = []
+
+    class GrowingRead:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def read(self, size=-1):
+            nonlocal grew
+            if not grew:
+                grew = True
+                with target.open("ab") as writer:
+                    writer.write(b" " * 4096)
+            data = self.handle.read(size)
+            consumed.append(len(data))
+            return data
+
+    @contextmanager
+    def injected_open(path, *, field):
+        with original_open(path, field=field) as handle:
+            yield GrowingRead(handle) if path == target else handle
+
+    monkeypatch.setattr(verified_file, "open_regular_binary", injected_open)
+    with pytest.raises(ValueError, match="changed during read"):
+        load_candidate_run_artifact(root)
+    assert grew
+    assert sum(consumed) <= initial + 1

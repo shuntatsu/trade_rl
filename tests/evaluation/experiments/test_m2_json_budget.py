@@ -40,10 +40,10 @@ def test_oversized_initial_json_rejected_before_open(
         handle.truncate(64 * 1024 * 1024 + 1)
     original_open = verified_file.open_regular_binary
 
-    def refuse_open(path: Path, *, field: str):
+    def refuse_open(path: Path, *, field: str, buffering: int = -1):
         if path == target:
             pytest.fail("oversized JSON reached descriptor open")
-        return original_open(path, field=field)
+        return original_open(path, field=field, buffering=buffering)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", refuse_open)
     error = ValueError if reader == "bootstrap" else ArtifactIntegrityError

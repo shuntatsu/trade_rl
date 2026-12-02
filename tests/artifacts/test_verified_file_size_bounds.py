@@ -121,3 +121,54 @@ def test_verified_snapshot_preserves_exact_and_negative_size_digest_contracts(
         error = "snapshot size" if scenario == "short" else "snapshot"
         with pytest.raises(ValueError, match=error):
             invoke()
+
+
+@pytest.mark.parametrize("length", [7, 1024 * 1024, 1024 * 1024 + 1])
+def test_regular_snapshot_growth_limits_actual_descriptor_offset(
+    tmp_path, monkeypatch, length
+):
+    import os
+
+    path = tmp_path / "snapshot.bin"
+    initial = b"x" * length
+    path.write_bytes(initial)
+    original = verified_file.open_regular_binary
+    offsets = []
+    grew = False
+
+    class GrowingRead:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def read(self, size=-1):
+            nonlocal grew
+            if not grew:
+                grew = True
+                with path.open("ab") as writer:
+                    writer.write(b" " * 131072)
+            chunk = self.handle.read(size)
+            offsets.append(os.lseek(self.fileno(), 0, os.SEEK_CUR))
+            return chunk
+
+    @contextmanager
+    def injected_open(source, *, field, **options):
+        with original(source, field=field, **options) as handle:
+            yield GrowingRead(handle)
+
+    monkeypatch.setattr(verified_file, "open_regular_binary", injected_open)
+    with pytest.raises(ValueError, match="changed during read"):
+        verified_file.read_regular_file_snapshot(path, field="snapshot")
+    assert grew
+    assert offsets
+    assert max(offsets) == len(initial) + 1
+
+
+@pytest.mark.parametrize("length", [0, 7, 1024 * 1024, 1024 * 1024 + 1])
+def test_regular_snapshot_raw_chunk_boundaries_preserve_exact_bytes(tmp_path, length):
+    path = tmp_path / "snapshot.bin"
+    payload = (b"abc" * (length // 3 + 1))[:length]
+    path.write_bytes(payload)
+    assert verified_file.read_regular_file_snapshot(path, field="snapshot") == payload

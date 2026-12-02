@@ -113,8 +113,10 @@ def test_study_read_rejects_in_place_mutation_during_read(
             return raw
 
     @contextmanager
-    def changing_open(path: Path, *, field: str) -> Iterator[MutatingRead]:
-        with real_open(path, field=field) as handle:
+    def changing_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[MutatingRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield MutatingRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", changing_open)
@@ -153,8 +155,10 @@ def test_study_read_maps_unlinked_leaf_during_read_to_integrity_error(
             return raw
 
     @contextmanager
-    def changing_open(path: Path, *, field: str) -> Iterator[UnlinkDuringRead]:
-        with real_open(path, field=field) as handle:
+    def changing_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[UnlinkDuringRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield UnlinkDuringRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", changing_open)

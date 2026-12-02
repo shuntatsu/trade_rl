@@ -45,8 +45,10 @@ def test_study_json_read_checks_descriptor_byte_count(
             return data
 
     @contextmanager
-    def faulty_open(path: Path, *, field: str) -> Iterator[FaultRead]:
-        with real_open(path, field=field) as handle:
+    def faulty_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[FaultRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield FaultRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", faulty_open)
@@ -88,8 +90,10 @@ def test_study_json_concurrent_growth_bounds_descriptor_read(
             return data
 
     @contextmanager
-    def growing_open(path: Path, *, field: str) -> Iterator[GrowingRead]:
-        with real_open(path, field=field) as handle:
+    def growing_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[GrowingRead]:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield GrowingRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", growing_open)

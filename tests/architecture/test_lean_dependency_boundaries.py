@@ -487,3 +487,35 @@ def test_product_gym_reuses_the_numeric_session_without_legacy_wallet_or_runtime
             "trade_rl.integrations",
         )
     )
+
+
+def test_product_ppo_bundle_reuses_artifact_and_gym_boundaries_without_eager_runtime():
+    path = PACKAGE / "strategies" / "rl" / "hyperliquid_bundle.py"
+    imports = collect_imports(path)
+    assert "trade_rl.strategies.rl.hyperliquid_env" in imports
+    assert "trade_rl.artifacts.verified_file" in imports
+    assert "trade_rl.artifacts.atomic_write" in imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "torch",
+            "stable_baselines3",
+            "trade_rl.evaluation",
+            "trade_rl.integrations",
+        )
+    )
+    command = (
+        "import sys; "
+        "import trade_rl.strategies.rl.hyperliquid_bundle; "
+        "assert 'torch' not in sys.modules; "
+        "assert not any(name.startswith('stable_baselines3') for name in sys.modules)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

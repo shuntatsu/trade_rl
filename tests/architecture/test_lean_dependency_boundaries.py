@@ -658,3 +658,34 @@ def test_credit_gym_reuses_native_weight_session_and_replay_reuses_gym():
                 "trade_rl.strategies.rl.hyperliquid_env",
             )
         )
+
+
+def test_credit_bundle_uses_existing_optimizer_evidence_and_native_gym():
+    directory = PACKAGE / "strategies" / "rl"
+    imports = collect_imports(directory / "credit_bundle.py")
+    assert {
+        "trade_rl.strategies.rl.credit_env",
+        "trade_rl.strategies.rl.credit_replay",
+        "trade_rl.strategies.rl.credit_training_journal",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+        "trade_rl.artifacts.verified_file",
+    } <= imports
+    for name in (
+        "credit_bundle.py",
+        "credit_bundle_contract.py",
+        "credit_training_journal.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / name)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies.rl.hyperliquid_bundle",
+            )
+        )

@@ -225,6 +225,10 @@ class FuturesMarginAccount:
         require_sha256(self.dataset_id, field="dataset ID")
         revision(self.mark_index)
         self._require_schedule()
+        if self.account.collateral_scope is not None and self.hyperliquid_rules is None:
+            raise ValueError(
+                "scoped futures reservations require native Hyperliquid rules"
+            )
         if (
             type(self.funded_symbols) is not tuple
             or any(type(name) is not str for name in self.funded_symbols)
@@ -494,6 +498,9 @@ class FuturesMarginAccount:
             "reservation_semantics": "full_opening_notional_plus_fee_no_unfilled_close_credit",
             "fill_mark_semantics": "current_explicit_mark_and_actual_price",
         }
+        if self.account.collateral_scope is not None:
+            payload["schema"] = "linear_futures_collateral_scope_reservation_policy_v1"
+            payload["collateral_scope"] = self.account.collateral_scope
         if self.hyperliquid_rules is not None:
             return content_digest(
                 {

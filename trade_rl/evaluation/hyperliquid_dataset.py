@@ -8,6 +8,7 @@ cycle. Hashes establish content correspondence, not real venue authentication.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from trade_rl._validation import require_sha256
 from trade_rl.artifacts.hashing import content_digest
@@ -20,6 +21,14 @@ from trade_rl.data.identity import parse_identity_json
 from trade_rl.data.market import MarketDataset
 from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
 from trade_rl.simulation.product_accounts.hyperliquid import HyperliquidRules
+
+if TYPE_CHECKING:
+    from trade_rl.simulation.product_accounts.isolated import (
+        HyperliquidCollateralPolicy,
+    )
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        HyperliquidCollateralSession,
+    )
 
 _BINDING_KEY = "hyperliquid_event_binding"
 _BINDING_SCHEMA = "hyperliquid_event_dataset_binding_v1"
@@ -176,3 +185,41 @@ def load_published_hyperliquid_inputs(
         raise ValueError("published Dataset artifact digest mismatch")
     _verify_correspondence(dataset, tape, rules)
     return artifact, dataset, tape
+
+
+def build_published_hyperliquid_collateral_session(
+    *,
+    dataset_artifact_root: str | Path,
+    expected_dataset_artifact_digest: str,
+    tape_payload: object,
+    expected_tape_digest: str,
+    policy: HyperliquidCollateralPolicy,
+    expected_policy_digest: str,
+) -> HyperliquidCollateralSession:
+    """Admit both independent publications before constructing scoped state."""
+    from trade_rl.simulation.product_accounts.isolated import (
+        HyperliquidCollateralPolicy,
+    )
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        HyperliquidCollateralSession,
+    )
+
+    if (
+        type(policy) is not HyperliquidCollateralPolicy
+        or policy.digest != expected_policy_digest
+    ):
+        raise ValueError("published collateral policy digest differs")
+    artifact, _, tape = load_published_hyperliquid_inputs(
+        dataset_artifact_root=dataset_artifact_root,
+        expected_dataset_artifact_digest=expected_dataset_artifact_digest,
+        tape_payload=tape_payload,
+        expected_tape_digest=expected_tape_digest,
+        rules=policy.rules,
+    )
+    return HyperliquidCollateralSession.open(
+        tape,
+        policy,
+        expected_tape_digest=expected_tape_digest,
+        expected_policy_digest=expected_policy_digest,
+        published_dataset_artifact_digest=artifact.artifact_digest,
+    )

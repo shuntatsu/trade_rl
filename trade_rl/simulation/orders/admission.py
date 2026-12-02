@@ -11,6 +11,7 @@ from typing import Protocol
 import numpy as np
 
 from trade_rl.simulation.accounting import BookState
+from trade_rl.simulation.margin import CrossMarginPolicy
 from trade_rl.simulation.orders.model import (
     OrderDomainError,
     OrderIntent,
@@ -29,6 +30,7 @@ _TOLERANCE = 1e-12
 
 class _AdmissionBookView(Protocol):
     quantities: np.ndarray
+    cash: float
     insolvent: bool
 
     @property
@@ -242,6 +244,7 @@ class OrderAdmissionPolicy:
     expected_execution_policy_digest: str
     allow_short: bool
     max_leverage: float
+    margin_policy: CrossMarginPolicy | None = None
 
     def __post_init__(self) -> None:
         if not self.expected_dataset_id:
@@ -254,6 +257,11 @@ class OrderAdmissionPolicy:
             raise OrderAdmissionError("allow_short must be a boolean")
         if not math.isfinite(self.max_leverage) or self.max_leverage <= 0.0:
             raise OrderAdmissionError("max_leverage must be finite and positive")
+        if self.margin_policy is not None and (
+            type(self.margin_policy) is not CrossMarginPolicy
+            or self.margin_policy.max_leverage != self.max_leverage
+        ):
+            raise OrderAdmissionError("initial margin policy must match leverage")
 
     @staticmethod
     def _reject(reason: str) -> AdmissionDecision:
@@ -479,6 +487,38 @@ class OrderAdmissionPolicy:
             or (leverage_exceeded and not over_cap_reduction)
         ):
             return self._reject("pretrade_leverage_exceeded")
+
+        if self.margin_policy is not None:
+            # Reserve against the projected processing-open book, never use
+            # unexecuted closing proceeds as collateral. Fees and actual
+            # trigger prices are rechecked at the BookState commit boundary.
+            actual = actual_position
+            if actual is None and isinstance(book, BookState):
+                actual = book.exact_quantities[symbol]
+            closing = (
+                actual is not None
+                and actual * admitted_exact < 0
+                and abs(admitted_exact) <= abs(actual)
+                and (
+                    (current > 0 and admitted_quantity < 0)
+                    or (current < 0 and admitted_quantity > 0)
+                )
+                and abs(admitted_quantity) <= abs(current)
+            )
+            if not closing:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    cash_leg = (
+                        float(admitted_quantity) * float(price) * float(multiplier)
+                    )
+                    cash_after = float(book.cash) - cash_leg
+                if not math.isfinite(cash_after) or cash_leg == 0.0:
+                    return self._reject("unrepresentable_notional")
+                state = self.margin_policy.assess(
+                    cash=cash_after,
+                    position_values=projected_values,
+                )
+                if not state.initial_sufficient or state.maintenance_breached:
+                    return self._reject("insufficient_initial_margin")
 
         return AdmissionDecision(
             accepted=True,

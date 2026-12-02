@@ -218,7 +218,10 @@ class SharedPortfolioSession:
                 native_session_linear_carry=executor.native_session_linear_carry,
             )
         risk_controller = (
-            PreTradeRisk.default_for_execution(max_leverage=executor.cost.max_leverage)
+            PreTradeRisk.default_for_execution(
+                max_leverage=executor.cost.max_leverage,
+                allow_leverage=executor.initial_margin_policy is not None,
+            )
             if risk is None
             else risk
         )

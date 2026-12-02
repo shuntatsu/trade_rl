@@ -10,6 +10,7 @@ from fractions import Fraction
 import numpy as np
 
 from trade_rl._array_snapshot import checked_array_input
+from trade_rl.simulation.margin import CrossMarginPolicy, CrossMarginSnapshot
 from trade_rl.simulation.quantities import (
     accepted_fill_quantity,
     exact_quantity,
@@ -761,6 +762,21 @@ class BookState:
         if value > 0.0 and requirement > 0.0 and value < requirement - _TOLERANCE:
             self.terminate(EconomicTerminationReason.MARGIN_CALL)
 
+    def apply_cross_margin(self, policy: CrossMarginPolicy) -> CrossMarginSnapshot:
+        """Commit diagnostics only after the strict margin valuation succeeds."""
+        if type(policy) is not CrossMarginPolicy:
+            raise ValueError("strict margin requires a native policy")
+        snapshot = policy.assess(
+            cash=float(self.cash), position_values=self.position_values
+        )
+        self.margin_used = snapshot.initial_requirement
+        self.maintenance_margin = float(policy.maintenance_margin_rate)
+        self.maintenance_requirement = snapshot.maintenance_requirement
+        self.margin_deficit = snapshot.maintenance_deficit
+        if snapshot.maintenance_breached and not self.insolvent:
+            self.terminate(EconomicTerminationReason.MARGIN_CALL)
+        return snapshot
+
     def terminate(self, reason: EconomicTerminationReason | str) -> None:
         resolved = EconomicTerminationReason(reason)
         self.insolvent = True
@@ -835,6 +851,7 @@ class BookState:
         lot_count: int | None = None,
         valuation_prices: np.ndarray | None = None,
         require_spot_cash: bool = False,
+        margin_policy: CrossMarginPolicy | None = None,
     ) -> None:
         if (
             isinstance(symbol_index, bool)
@@ -866,6 +883,7 @@ class BookState:
             turnover=turnover,
             valuation_prices=valuation_prices,
             require_spot_cash=require_spot_cash,
+            margin_policy=margin_policy,
         )
 
     def _record_execution(
@@ -878,6 +896,7 @@ class BookState:
         turnover: float,
         valuation_prices: np.ndarray | None = None,
         require_spot_cash: bool = False,
+        margin_policy: CrossMarginPolicy | None = None,
     ) -> None:
         prices = _finite_vector(fill_prices, field_name="fill_prices")
         targets = np.array([project_quantity(value) for value in exact_targets])
@@ -948,6 +967,20 @@ class BookState:
             marks=marks,
             multipliers=multipliers,
         )
+        if margin_policy is not None:
+            if type(margin_policy) is not CrossMarginPolicy or require_spot_cash:
+                raise ValueError("strict cross margin and Spot cash are exclusive")
+            position_values = _require_representable_position_values(
+                quantities=targets,
+                marks=marks,
+                multipliers=multipliers,
+            )
+            margin_policy.require_fill(
+                cash_after=cash_after,
+                position_values=position_values,
+                exact_targets=exact_targets,
+                delta=delta,
+            )
         if not all(math.isfinite(value) for value in (turnover_after, cost_after)):
             raise ValueError("proposed execution must preserve finite account values")
         self.cash = cash_after

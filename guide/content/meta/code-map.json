@@ -50,7 +50,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "f87bbf3e5f65c60d2ca7ff8138fb6ecaa7ee5f1285118aff854652af6b5f5441"
+      "sha256": "806c7cc45bfa455f1c356ff5b3a9d26df592e564fc44f86ba8f8460b16c90ae1"
     },
     {
       "path": "docs/architecture/package-boundaries.md",
@@ -240,7 +240,7 @@
       "id": "market-executor",
       "symbol": "trade_rl.simulation.execution.MarketExecutor",
       "kind": "class",
-      "source_sha256": "34a777e0cadb7ab8b8c052bc045b243ed772d8d8ebc9064ae517b04241624d45",
+      "source_sha256": "cc45aef7076461b62bb55d289395cfa0c9ebd822b1fc06dd7bb8c4daf6e41e7e",
       "label_ja": "約定・会計の所有者",
       "description_ja": "注文、fill、各種コスト、資金調達、borrow、margin、BookState更新を共通の経済モデルで処理します。約定に紐づく非ゼロの料率・費用が浮動小数点の境界でゼロになる場合は帳簿更新前に拒否し、真のゼロ費用や正の極小費用は区別します。 任意のfill_cash_observerは旧ledgerとは別に、実約定直前・直後のcash・exact quantity・費用を通知し、非注文cash flowは含みません。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],
@@ -287,7 +287,7 @@
       "id": "shared-portfolio-policy-replay",
       "symbol": "trade_rl.evaluation.replay.run_shared_portfolio_replay",
       "kind": "function",
-      "source_sha256": "e63a0edf73d3cd755ff21215bda677ce610036bb509b20fcd874da2bd648fcdf",
+      "source_sha256": "87e3e626c65e14eadeb283f9496bba295de25bad8dae2ca92776d60faa8b2aa0",
       "label_ja": "全銘柄portfolio policyの共通replay",
       "description_ja": "既定は各native barでpolicyを一度呼び、全symbolの目標を共通risk/execution/accountingへ渡します。明示のactor indexでは判断のない区間にrisk検査付き残注文継続を使い、予定と実actorを別のv3台帳へ記録します。既存の終端予約・HOLD・債務保持・observer契約と既定の台帳は維持します。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],
@@ -304,7 +304,7 @@
       "id": "shared-portfolio-session",
       "symbol": "trade_rl.simulation.stateful.portfolio_session.SharedPortfolioSession",
       "kind": "class",
-      "source_sha256": "e46bfa0d33008e7a8bb880c84382e26db63f298a77200ac94e7765a09c9f0a31",
+      "source_sha256": "5262023c2026fd283e7c6ba00de15fba96380d87de0390df10991651e36dd147",
       "label_ja": "native barごとにportfolio状態を継続",
       "description_ja": "同じBookState・MarketExecutor・native indexを継続し、book viewはcloneを返します。新規判断のない区間は決定論的な成行残注文を現在markでrisk再検査し、許容時はIDと残量を維持、拒否時は通常のHOLD・hard riskへ戻します。終端予約、observer、失敗後の再試行拒否は既存契約のままです。 明示の固定足・暦月linear carryでは契約数量単位Datasetと宣言済み単一終端funding eventを受理し、実経過時間の借入・現金利息を共通会計で処理します。各モードの実行identityは別で、暦月の疎なactor・market profile・rule stressは拒否します。 明示sessionキャリーでは休場と処理足を区別し、既存のgap/processing会計を再利用します。",
       "variables": [],

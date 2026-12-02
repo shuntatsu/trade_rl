@@ -497,6 +497,7 @@ def test_candidate_metadata_decoder_classifies_recursion(
 
 @pytest.fixture
 def bounded_candidate_recursion_limit() -> Iterator[None]:
+    # Fix the supported Python 3.12 test budget, not a production depth cap.
     previous = sys.getrecursionlimit()
     sys.setrecursionlimit(1000)
     try:
@@ -591,6 +592,7 @@ def test_loaded_candidate_digest_classifies_recursion(
     loaded = load_candidate_run_artifact(root)
     original = loaded.artifact_digest
     assert inspect_candidate_run_artifact(root).artifact_digest == original
+    previous = sys.getrecursionlimit()
     sys.setrecursionlimit(250)
     try:
         with pytest.raises(
@@ -600,6 +602,6 @@ def test_loaded_candidate_digest_classifies_recursion(
             _ = loaded.artifact_digest
         assert isinstance(caught.value.__cause__, RecursionError)
     finally:
-        sys.setrecursionlimit(1000)
+        sys.setrecursionlimit(previous)
     assert loaded.artifact_digest == original
     assert path.read_bytes() == payload

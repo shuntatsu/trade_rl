@@ -878,7 +878,7 @@ def _comparison_from_payload(payload: dict[str, object]) -> ExperimentComparison
             ),
             schema_version=cast(str, payload["schema_version"]),
         )
-    except ContractViolationError as error:
+    except (ContractViolationError, RecursionError) as error:
         raise ArtifactIntegrityError(
             "comparison.json violates ExperimentComparison contract"
         ) from error
@@ -1043,6 +1043,16 @@ def _analysis_binding(
     return {**payload, "analysis_digest": content_digest(payload)}
 
 
+def _persisted_analysis_digest(payload: dict[str, object]) -> str:
+    """Classify recursion exhaustion while hashing a decoded analysis tree."""
+    try:
+        return content_digest(payload)
+    except RecursionError as error:
+        raise ArtifactIntegrityError(
+            "analysis binding exceeds canonical JSON recursion limit"
+        ) from error
+
+
 def _analysis_binding_from_payload(
     payload: dict[str, object],
     *,
@@ -1072,14 +1082,14 @@ def _analysis_binding_from_payload(
         raise ArtifactIntegrityError(str(error)) from error
     inner_body = dict(analysis)
     inner_body.pop("analysis_digest", None)
-    if content_digest(inner_body) != inner_digest:
+    if _persisted_analysis_digest(inner_body) != inner_digest:
         raise ArtifactIntegrityError("within-EvidenceSet analysis digest mismatch")
     binding_digest = _as_string(
         payload["analysis_digest"], field="analysis binding digest"
     )
     binding_body = dict(payload)
     binding_body.pop("analysis_digest", None)
-    if content_digest(binding_body) != binding_digest:
+    if _persisted_analysis_digest(binding_body) != binding_digest:
         raise ArtifactIntegrityError("analysis binding digest mismatch")
     return _AnalysisBinding(
         evidence_fingerprint=fingerprint,

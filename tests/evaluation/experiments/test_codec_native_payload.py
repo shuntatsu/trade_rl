@@ -2,12 +2,13 @@
 
 import hashlib
 import json
+import sys
 from datetime import UTC, datetime
 
 import pytest
 
 from tests.evaluation.experiments.test_contracts import resolved_config, study_plan
-from trade_rl.artifacts.canonical import canonical_json_bytes
+from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.evaluation.experiments import codec
 from trade_rl.evaluation.experiments.contracts import (
     ExperimentDecision,
@@ -453,3 +454,58 @@ def test_native_nested_evidence_reader_preserves_wire_identity(reader):
         )
         assert _wire_digest(restored.analysis) == _wire_digest(analysis)
         assert restored.analysis_digest == payload["analysis_digest"]
+
+
+@pytest.mark.parametrize("reader", ["comparison", "analysis"])
+@pytest.mark.parametrize("kind", ["array", "object"])
+def test_decoded_deep_evidence_has_integrity_error(reader, kind):
+    from tests.evaluation.experiments.test_comparison_schema_identity import _comparison
+
+    # Exercise the real decoder followed by the real recursive canonicalizer.
+    # A scoped limit models platforms where conversion exhausts recursion
+    # before the decoder. The input is small and the process limit is restored.
+    depth = 600
+    nested = "[" * depth + "0" + "]" * depth
+    if kind == "object":
+        nested = '{"x":' * depth + "0" + "}" * depth
+    if reader == "comparison":
+        payload = _comparison().to_payload()
+        payload["factor_effect"]["deep"] = None
+    else:
+        payload = _binding_payload()
+        payload["analysis"]["deep"] = None
+    wire = json.dumps(payload).replace('"deep": null', '"deep": ' + nested)
+    old_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(1000)
+        decoded = strict_json_loads(wire)
+        assert type(decoded) is dict
+        sys.setrecursionlimit(400)
+        with pytest.raises(ArtifactIntegrityError) as caught:
+            if reader == "comparison":
+                codec._comparison_from_payload(decoded)
+            else:
+                codec._analysis_binding_from_payload(
+                    decoded, expected_evidence_fingerprint="a" * 64
+                )
+    finally:
+        sys.setrecursionlimit(old_limit)
+    assert type(caught.value.__cause__) is RecursionError
+    expected = (
+        "comparison.json violates ExperimentComparison contract"
+        if reader == "comparison"
+        else "analysis binding exceeds canonical JSON recursion limit"
+    )
+    assert str(caught.value) == expected
+    # Normal schema/identity validation still works after the failed read.
+    if reader == "comparison":
+        valid = _comparison()
+        assert codec._comparison_from_payload(valid.to_payload()).digest == valid.digest
+    else:
+        valid_binding = _binding_payload()
+        assert (
+            codec._analysis_binding_from_payload(
+                valid_binding, expected_evidence_fingerprint="a" * 64
+            ).analysis_digest
+            == valid_binding["analysis_digest"]
+        )

@@ -464,3 +464,29 @@ def test_candidate_snapshot_refuses_growth_during_first_read(
         load_candidate_run_artifact(root)
     assert grew
     assert sum(consumed) <= initial + 1
+
+
+@pytest.mark.parametrize("filename", ["summary.json", "provenance.json"])
+@pytest.mark.parametrize("nested", ["array", "object"])
+def test_candidate_metadata_decoder_classifies_recursion(
+    tmp_path: Path, filename: str, nested: str
+) -> None:
+    root = tmp_path / "artifact"
+    _write_root(root, compressed=True)
+    original = inspect_candidate_run_artifact(root)
+    path = root / filename
+    valid = path.read_bytes()
+    if nested == "array":
+        payload = b'{"nested":' + b"[" * 10_000 + b"0" + b"]" * 10_000 + b"}"
+    else:
+        payload = b'{"nested":' + b'{"a":' * 10_000 + b"0" + b"}" * 10_001
+    # Independent stdlib witness: the synthetic wire exceeds decoder capacity.
+    with pytest.raises(RecursionError):
+        json.loads(payload)
+    path.write_bytes(payload)
+    with pytest.raises(ValueError, match="malformed candidate .* JSON") as caught:
+        inspect_candidate_run_artifact(root)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert path.read_bytes() == payload
+    path.write_bytes(valid)
+    assert inspect_candidate_run_artifact(root) == original

@@ -1,5 +1,7 @@
 """Malformed synthetic marker exception taxonomy, without executing an attempt."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,3 +68,44 @@ def test_marker_canonical_recursion(
     assert path.read_bytes() == raw
     with pytest.raises(ValueError, match="complete marker differs"):
         _load(tmp_path, cost_aware=cost_aware)
+
+
+@pytest.mark.parametrize("cost_aware", [False, True])
+def test_marker_actual_canonical_recursion(tmp_path: Path, cost_aware: bool) -> None:
+    path = tmp_path / "complete" / "record.json"
+    path.parent.mkdir()
+    raw = b'{"x":' * 300 + b"0" + b"}" * 300
+    path.write_bytes(raw)
+
+    # Limit only the child interpreter, with a successful decode control.
+    script = """
+import json
+import sys
+from pathlib import Path
+
+from tests.evaluation.test_synthetic_record_recursion import _load
+
+root = Path(sys.argv[1])
+cost_aware = sys.argv[2] == "1"
+sys.setrecursionlimit(500)
+raw = (root / "complete" / "record.json").read_bytes()
+assert type(json.loads(raw.decode("utf-8"))) is dict
+try:
+    _load(root, cost_aware=cost_aware)
+except ValueError as error:
+    assert str(error) == (
+        "attempt JSON exceeds canonical recursion limit: complete/record.json"
+    )
+    assert isinstance(error.__cause__, RecursionError)
+else:
+    raise AssertionError("malformed marker was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(int(cost_aware))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == raw

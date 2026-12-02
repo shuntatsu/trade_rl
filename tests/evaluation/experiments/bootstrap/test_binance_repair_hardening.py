@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from tests.evaluation.experiments.bootstrap.test_binance_repair import (
     _freeze,
     _open_ms,
 )
+from trade_rl.evaluation.experiments.bootstrap import binance
 from trade_rl.evaluation.experiments.bootstrap.binance import (
     _inspect_frozen_binance_source,
 )
@@ -179,3 +182,121 @@ def test_resolution_accepts_reordered_members_and_whitespace(tmp_path: Path) -> 
     wire = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     assert observed.vision_resolution_digest == hashlib.sha256(wire).hexdigest()
     assert observed.vision_resolution_digest == frozen.vision_resolution_digest
+
+
+@pytest.mark.parametrize("extra", ([0], {"x": 0}), ids=("array", "object"))
+def test_resolution_classifies_post_decode_recursion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: object
+) -> None:
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(_open_ms(9, 4),))
+    path = root / "vision-resolution.json"
+    original = path.read_bytes()
+    payload = _resolution(root)
+    payload["extra"] = extra
+    malformed = json.dumps(payload).encode()
+    path.write_bytes(malformed)
+    canonical = binance.canonical_json_bytes
+    failure = RecursionError("synthetic canonical recursion")
+
+    def fail_observed(value: object) -> bytes:
+        if isinstance(value, dict) and value == payload:
+            raise failure
+        return canonical(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(binance, "canonical_json_bytes", fail_observed)
+        with pytest.raises(ValueError, match="Vision resolution.*recursion") as caught:
+            _inspect_frozen_binance_source(_config(), root)
+    assert caught.value.__cause__ is failure
+    assert path.read_bytes() == malformed
+    path.write_bytes(original)
+    assert _inspect_frozen_binance_source(_config(), root).vision_resolution_digest == (
+        frozen.vision_resolution_digest
+    )
+
+
+def test_resolution_does_not_classify_generated_side_recursion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(_open_ms(9, 4),))
+    path = root / "vision-resolution.json"
+    original = path.read_bytes()
+    build_expected = binance._vision_resolution_payload
+    canonical = binance.canonical_json_bytes
+    failure = RecursionError("internal generated resolution recursion")
+    generated: list[object] = []
+
+    def capture_expected(*args, **kwargs):
+        value = build_expected(*args, **kwargs)
+        generated.append(value)
+        return value
+
+    def fail_generated(value: object) -> bytes:
+        if generated and value is generated[-1]:
+            raise failure
+        return canonical(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(binance, "_vision_resolution_payload", capture_expected)
+        patch.setattr(binance, "canonical_json_bytes", fail_generated)
+        with pytest.raises(RecursionError) as caught:
+            _inspect_frozen_binance_source(_config(), root)
+    assert caught.value is failure
+    assert len(generated) == 1
+    assert path.read_bytes() == original
+    assert _inspect_frozen_binance_source(_config(), root).vision_resolution_digest == (
+        frozen.vision_resolution_digest
+    )
+
+
+def test_resolution_real_post_decode_object_recursion(tmp_path: Path) -> None:
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(_open_ms(9, 4),))
+    path = root / "vision-resolution.json"
+    original = path.read_bytes()
+    wire = json.dumps(_resolution(root), separators=(",", ":")).encode()
+    malformed = wire[:-1] + b',"extra":' + b'{"x":' * 300 + b"0" + b"}" * 301
+    path.write_bytes(malformed)
+    # Isolate stack settings from pytest. Assert the real decoder succeeds
+    # and the real canonical conversion exhausts the stack before testing
+    # the inspector; this is not a fixed application-level depth limit.
+    script = """\
+import sys
+from pathlib import Path
+from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+from trade_rl.evaluation.experiments.bootstrap.binance import _inspect_frozen_binance_source
+from tests.evaluation.experiments.bootstrap.test_binance_repair import _config
+root = Path(sys.argv[1])
+path = root / "vision-resolution.json"
+raw = path.read_bytes()
+sys.setrecursionlimit(500)
+observed = strict_json_loads(raw.decode("utf-8"))
+assert type(observed) is dict
+try:
+    canonical_json_bytes(observed)
+except RecursionError:
+    pass
+else:
+    raise AssertionError("fixture did not trigger actual canonical recursion")
+try:
+    _inspect_frozen_binance_source(_config(), root)
+except ValueError as error:
+    assert "Vision resolution exceeds canonical JSON recursion limit" in str(error)
+    assert type(error.__cause__) is RecursionError
+else:
+    raise AssertionError("actual recursive resolution was not rejected")
+assert path.read_bytes() == raw
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(root)],
+        cwd=Path(__file__).resolve().parents[4],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert path.read_bytes() == malformed
+    path.write_bytes(original)
+    assert _inspect_frozen_binance_source(_config(), root).vision_resolution_digest == (
+        frozen.vision_resolution_digest
+    )

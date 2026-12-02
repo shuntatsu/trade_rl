@@ -222,3 +222,136 @@ def test_nonpositive_equity_finishes_observed_window_with_invalid_residual():
     assert r.after.account.credit.account.liability_value_quote > 0
     assert r.after.account.credit.account.equity_quote < 0
     assert s.remaining_actor_events == 0
+
+
+def test_weight_projection_uses_current_mark_and_actual_fill_guard():
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+
+    tape, policy, limits = _tape(prices=(100, 110, 110, 110, 110))
+    config = _config(
+        price_buffer_rate=F(1, 5),
+        risk_config=PreTradeRiskConfig(
+            max_gross=0.5, max_abs_weight=0.5, max_turnover=None
+        ),
+    )
+    s = _session(tape, policy, limits, config)
+    r = s.step_weights((1.0, None))
+    assert r.requested_targets == (F(5), None)
+    assert r.weight_decision is not None
+    assert r.weight_decision.approved_weights == (0.5, 0.0)
+    assert r.transitions[0].event.fills[0].filled_quantity == 4
+    assert r.after.account.credit.account.balance("AAA").free == 4
+    hold = s.step_weights((None, None))
+    assert hold.requested_targets == (None, None)
+    assert not hold.transitions[0].submitted_orders
+    final = s.step_weights((None, None))
+    assert final.settlement_complete
+    assert final.after.account.credit.account.balance("USDT").free == 1000
+    assert final.payload()["schema"] == "local_credit_weight_step_v1"
+
+
+def test_weight_risk_drawdown_overrides_hold_and_raw_targets_cannot_bypass():
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+
+    tape, policy, limits = _tape(count=6, prices=(100, 100, 60, 60, 60, 60))
+    s = _session(
+        tape,
+        policy,
+        limits,
+        _config(
+            risk_config=PreTradeRiskConfig(
+                max_gross=1.0,
+                max_abs_weight=1.0,
+                max_turnover=None,
+                drawdown_start=0.1,
+                drawdown_stop=0.2,
+            )
+        ),
+    )
+    before = s.state.digest
+    with pytest.raises(ValueError, match="weight"):
+        s.step((F(10), None))
+    assert s.state.digest == before
+    s.step_weights((0.5, None))
+    r = s.step_weights((None, None))
+    assert r.max_drawdown == F(1, 5)
+    assert r.after.account.credit.account.equity_quote == 800
+    stop = s.step_weights((None, None))
+    assert stop.requested_targets == (F(0), None)
+    assert "drawdown_deleveraging" in stop.weight_decision.reasons
+    assert stop.after.account.credit.account.balance("AAA").free == 0
+    assert stop.reward == 0
+
+
+def test_weight_target_invalid_input_fails_without_mutation_and_legacy_is_opt_in():
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+
+    legacy = _session()
+    with pytest.raises(ValueError, match="weight"):
+        legacy.step_weights((0.2, None))
+    assert (
+        legacy.step((None, None)).payload()["schema"] == "local_credit_target_step_v1"
+    )
+    s = _session(config=_config(risk_config=PreTradeRiskConfig()))
+    before = s.state.digest
+    for targets in (
+        (True, None),
+        (1, None),
+        (float("nan"), None),
+        (11.0, None),
+        (0.5,),
+        [0.5, None],
+    ):
+        with pytest.raises(ValueError):
+            s.step_weights(targets)
+        assert s.state.digest == before
+
+
+def test_weight_decision_is_invariant_to_future_prices_and_replays():
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+
+    config = _config(
+        price_buffer_rate=F(1, 2),
+        risk_config=PreTradeRiskConfig(
+            max_gross=1.0, max_abs_weight=1.0, max_turnover=None
+        ),
+    )
+    a, p, limits = _tape(prices=(100, 100, 90, 90, 90))
+    b, p2, l2 = _tape(prices=(100, 140, 150, 160, 170))
+    s, twin, other = (
+        _session(a, p, limits, config),
+        _session(a, p, limits, config),
+        _session(b, p2, l2, config),
+    )
+    r, r2 = s.step_weights((0.5, -0.1)), other.step_weights((0.5, -0.1))
+    assert r.weight_decision == r2.weight_decision
+    assert r.requested_targets == r2.requested_targets
+    assert r.transitions[0].submitted_orders == r2.transitions[0].submitted_orders
+    assert r.digest == twin.step_weights((0.5, -0.1)).digest
+    for targets in ((None, None), (0.0, 0.0)):
+        assert s.step_weights(targets).digest == twin.step_weights(targets).digest
+
+
+def test_weight_hold_preserves_exact_fractional_debt_without_round_trip():
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+
+    t, p, limits = _tape(rates=(F(0), F(365, 100), F(0)))
+    s = _session(
+        t,
+        p,
+        limits,
+        _config(
+            risk_config=PreTradeRiskConfig(
+                max_gross=1.0, max_abs_weight=1.0, max_turnover=None
+            )
+        ),
+    )
+    s.step_weights((-0.5, None))
+    hold = s.step_weights((None, None))
+    assert hold.after.account.credit.account.balance("AAA").debt == F(101, 20)
+    assert not hold.transitions[0].submitted_orders
+    final = s.step_weights((None, None))
+    assert final.requested_targets == (None, None)
+    assert final.terminated and not final.objective_endpoint_valid
+    assert not final.transitions[0].submitted_orders
+    assert final.after.account.credit.account.balance("AAA").debt > 0

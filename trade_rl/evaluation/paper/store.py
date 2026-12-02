@@ -56,23 +56,26 @@ def _record(row: sqlite3.Row) -> dict[str, Any]:
     body = row["body"]
     if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != row["sha256"]:
         raise ValueError("paper event digest mismatch")
-    event = json.loads(body)
-    if (
-        not isinstance(event, dict)
-        or set(event) != {"schema", "sequence", "parent", "key", "kind", "payload"}
-        or event.get("schema") != _EVENT
-    ):
-        raise ValueError("paper event schema mismatch")
-    if (
-        type(event["sequence"]) is not int
-        or event["sequence"] != row["sequence"]
-        or event["key"] != row["event_key"]
-    ):
-        raise ValueError("paper event row identity mismatch")
-    _identity(event["key"], event["kind"], event["payload"])
-    _digest(event["parent"])
-    if canonical_json_bytes(event) != body:
-        raise ValueError("paper event bytes are not canonical")
+    try:
+        event = json.loads(body)
+        if (
+            not isinstance(event, dict)
+            or set(event) != {"schema", "sequence", "parent", "key", "kind", "payload"}
+            or event.get("schema") != _EVENT
+        ):
+            raise ValueError("paper event schema mismatch")
+        if (
+            type(event["sequence"]) is not int
+            or event["sequence"] != row["sequence"]
+            or event["key"] != row["event_key"]
+        ):
+            raise ValueError("paper event row identity mismatch")
+        _identity(event["key"], event["kind"], event["payload"])
+        _digest(event["parent"])
+        if canonical_json_bytes(event) != body:
+            raise ValueError("paper event bytes are not canonical")
+    except RecursionError as error:
+        raise ValueError("paper event exceeds JSON recursion limit") from error
     return {"sha256": row["sha256"], "event": event}
 
 
@@ -130,15 +133,18 @@ class PaperJournal:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != self.protocol_sha256:
             raise ValueError("paper protocol digest mismatch")
-        value = json.loads(raw)
-        if (
-            not isinstance(value, dict)
-            or set(value) != {"schema", "protocol"}
-            or value["schema"] != _PROTOCOL
-            or not isinstance(value["protocol"], dict)
-            or canonical_json_bytes(value) != raw
-        ):
-            raise ValueError("paper protocol schema or canonical bytes mismatch")
+        try:
+            value = json.loads(raw)
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"schema", "protocol"}
+                or value["schema"] != _PROTOCOL
+                or not isinstance(value["protocol"], dict)
+                or canonical_json_bytes(value) != raw
+            ):
+                raise ValueError("paper protocol schema or canonical bytes mismatch")
+        except RecursionError as error:
+            raise ValueError("paper protocol exceeds JSON recursion limit") from error
 
     @contextmanager
     def _connection(self, *, writable: bool) -> Iterator[sqlite3.Connection]:

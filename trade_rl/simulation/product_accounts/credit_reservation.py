@@ -114,6 +114,48 @@ class CreditReservationSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class CreditFillLimits:
+    """Decision-bound exact ceilings for non-reducing ordinary credit fills."""
+
+    max_gross: Fraction
+    max_abs_weight: Fraction
+
+    def __post_init__(self) -> None:
+        amount(self.max_gross, "credit fill gross ceiling", nonnegative=True)
+        amount(self.max_abs_weight, "credit fill symbol ceiling", nonnegative=True)
+        if not self.max_abs_weight <= self.max_gross <= 10:
+            raise ValueError("invalid credit fill risk limits")
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "max_gross": str(self.max_gross),
+            "max_abs_weight": str(self.max_abs_weight),
+        }
+
+    def require(
+        self, before: CreditOrderAccount, after: CreditOrderAccount, symbol_index: int
+    ) -> None:
+        old = before.credit.account.balances[symbol_index + 1]
+        new = after.credit.account.balances[symbol_index + 1]
+        previous, current = old.free - old.debt, new.free - new.debt
+        # Drift may leave the account outside the decision envelope.
+        # A true same-side reduction remains possible; a reversal is not one.
+        if abs(current) < abs(previous) and previous * current >= ZERO:
+            return
+        ledger = after.credit.account
+        equity = ledger.equity_quote
+        notionals = tuple(abs(b.net_value_quote) for b in ledger.balances[1:])
+        if (
+            equity <= ZERO
+            or sum(notionals, ZERO) > equity * self.max_gross
+            or any(n > equity * self.max_abs_weight for n in notionals)
+        ):
+            raise CreditAdmissionError(
+                "actual credit fill exceeds hard exposure risk limits"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class CreditCapacityFillResult:
     before_digest: str
     order_id: str
@@ -126,10 +168,13 @@ class CreditCapacityFillResult:
     fee_quote: Fraction
     outcome: Literal["filled", "no_capacity", "unaffordable"]
     after: CreditOrderAccount
+    fill_limits: CreditFillLimits | None = None
 
     def payload(self) -> dict[str, object]:
-        return {
-            "schema": "local_credit_capacity_fill_v1",
+        payload: dict[str, object] = {
+            "schema": "local_credit_capacity_fill_v1"
+            if self.fill_limits is None
+            else "local_credit_capacity_risk_fill_v1",
             "before_digest": self.before_digest,
             "after_digest": self.after.digest,
             "order_id": self.order_id,
@@ -142,6 +187,9 @@ class CreditCapacityFillResult:
             "fee_quote": str(self.fee_quote),
             "outcome": self.outcome,
         }
+        if self.fill_limits is not None:
+            payload["fill_limits"] = self.fill_limits.payload()
+        return payload
 
     @property
     def digest(self) -> str:
@@ -578,14 +626,18 @@ class CreditOrderAccount:
         lot_size: Fraction,
         max_executable_quantity: Fraction,
         processing_index: int,
+        fill_limits: CreditFillLimits | None = None,
     ) -> CreditCapacityFillResult:
         """Choose the largest admitted whole-lot fill under explicit capacity.
 
         Post-fill credit and pending commitments need not be monotone when
         repayment, fees and IOC expiry interact. Enumerate the bounded exact
         candidates rather than infer monotonicity or silently shrink the cap.
-        Only classified economic refusals are skipped.
+        Only classified economic refusals are skipped, including the optional
+        post-fill risk check on each candidate's actual marked account.
         """
+        if fill_limits is not None and type(fill_limits) is not CreditFillLimits:
+            raise ValueError("credit fill risk limits must be native")
         self._current(processing_index)
         amount(price, "credit executable price", positive=True)
         amount(fee_rate, "credit executable fee rate", nonnegative=True)
@@ -619,6 +671,8 @@ class CreditOrderAccount:
                     fee_quote=fee,
                     processing_index=processing_index,
                 )
+                if fill_limits is not None:
+                    fill_limits.require(self, after, order.intent.symbol_index)
             except CreditAdmissionError:
                 continue
             return CreditCapacityFillResult(
@@ -633,6 +687,7 @@ class CreditOrderAccount:
                 fee,
                 "filled",
                 after,
+                fill_limits,
             )
         outcome: Literal["no_capacity", "unaffordable"] = (
             "unaffordable" if lots else "no_capacity"
@@ -654,6 +709,7 @@ class CreditOrderAccount:
             ZERO,
             outcome,
             after,
+            fill_limits,
         )
 
     def payload(self) -> dict[str, object]:
@@ -772,7 +828,11 @@ class CreditOrderAccount:
 
 
 def verify_credit_capacity_fill(
-    before: CreditOrderAccount, value: object, *, expected_digest: str
+    before: CreditOrderAccount,
+    value: object,
+    *,
+    expected_digest: str,
+    fill_limits: CreditFillLimits | None = None,
 ) -> CreditCapacityFillResult:
     """Recompute the exact capacity transition from a pinned prior account."""
     p = record(
@@ -790,7 +850,8 @@ def verify_credit_capacity_fill(
             "filled_quantity",
             "fee_quote",
             "outcome",
-        },
+        }
+        | ({"fill_limits"} if fill_limits is not None else set()),
         field="credit capacity fill",
     )
     if type(before) is not CreditOrderAccount or p["before_digest"] != before.digest:
@@ -802,6 +863,7 @@ def verify_credit_capacity_fill(
         lot_size=fraction(p["lot_size"], "lot size"),
         max_executable_quantity=fraction(p["max_executable_quantity"], "capacity"),
         processing_index=revision(p["processing_index"]),
+        fill_limits=fill_limits,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

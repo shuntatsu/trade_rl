@@ -27,7 +27,9 @@ def test_evidence_semantic_digest_recursion_is_integrity_error(
     script = """
 import json
 import sys
+import traceback
 from pathlib import Path
+sys.path.insert(0, sys.argv[2])
 from trade_rl.evaluation.experiments.evidence import load_evidence_set
 from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
 from trade_rl.artifacts.canonical import strict_json_loads
@@ -39,13 +41,25 @@ assert isinstance(strict_json_loads(raw.decode('utf-8')), dict)
 try:
     load_evidence_set(root)
 except ArtifactIntegrityError as error:
-    assert 'semantic config' in str(error)
+    assert str(error) == "EvidenceSet semantic config exceeds canonical JSON recursion limit"
     assert isinstance(error.__cause__, RecursionError)
+    frames = {
+        (frame.f_globals.get("__name__"), frame.f_code.co_name)
+        for frame, _ in traceback.walk_tb(error.__cause__.__traceback__)
+    }
+    assert ("trade_rl.evaluation.experiments.evidence", "_parse_evidence") in frames
+    assert any(name == "content_digest" for _, name in frames), frames
 else:
     raise AssertionError('malformed manifest accepted')
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path)],
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(tmp_path),
+            str(Path(__file__).resolve().parents[3]),
+        ],
         cwd=Path(__file__).resolve().parents[3],
         capture_output=True,
         text=True,

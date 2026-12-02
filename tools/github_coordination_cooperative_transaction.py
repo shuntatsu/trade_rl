@@ -8,13 +8,17 @@ No API here grants full roster, epoch reassignment, deletion or global authority
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import stat
+from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from tools.agent_repo.coordination.github_state import TaskStatusRecord
-from tools.agent_repo.coordination.leases import LeaseRecord
+from tools.agent_repo.coordination.leases import LeaseRecord, LeaseTiming
 from tools.agent_repo.coordination.model import TaskPacket
 from tools.agent_repo.coordination.registry import (
     REGISTRY_V2,
@@ -31,6 +35,10 @@ from tools.github_coordination_cooperative_bootstrap import (
 from tools.github_coordination_cooperative_enrollment import (
     _prepare_cooperative_enrollment,
     _require_registry_tree,
+)
+from tools.github_coordination_disposable_e2e import (
+    _reject_duplicate_keys,
+    _reject_nonfinite_json_constant,
 )
 from tools.github_coordination_ref_cas import (
     _UPDATE_REF_MUTATION,
@@ -235,16 +243,262 @@ def execute_cooperative_enrollment(
         os.close(directory_fd)
 
 
+_MAX_JOURNAL_BYTES = 1024 * 1024
+_JOURNAL_STAGES = ("PREPARED", "DISPATCH-INTENT", "ACKNOWLEDGED", "VERIFIED")
+_INTENT_FIELDS = frozenset(
+    {
+        "repository",
+        "ref",
+        "before_oid",
+        "after_oid",
+        "before_registry_digest",
+        "after_registry_digest",
+        "task_id",
+        "task_contract_digest",
+        "issue_node_id",
+        "lease_epoch",
+        "lease_timing",
+        "lease_branch",
+        "lease_head_sha",
+        "main_sha",
+    }
+)
+
+
+def _canonical_record(row: dict[str, Any]) -> bytes:
+    return json.dumps(
+        row, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+@dataclass(frozen=True)
+class _EnrollmentJournal:
+    intent: dict[str, Any]
+    operation: str | None
+    observed_times: tuple[int, ...]
+    stage: str
+    digest: str
+    identity: tuple[int, ...]
+
+
+def _read_enrollment_journal(
+    directory: int, name: str, *, before: str, after: str
+) -> _EnrollmentJournal:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        identity = _file_identity(info)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or info.st_size > _MAX_JOURNAL_BYTES
+        ):
+            raise ValueError("enrollment journal is not a private regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(_MAX_JOURNAL_BYTES + 1)
+        if (
+            len(raw) != info.st_size
+            or len(raw) > _MAX_JOURNAL_BYTES
+            or not raw.endswith(b"\n")
+            or _file_identity(os.fstat(fd)) != identity
+            or _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            != identity
+        ):
+            raise ValueError("enrollment journal is incomplete or changed during read")
+    finally:
+        os.close(fd)
+
+    try:
+        rows = [
+            _mapping(
+                json.loads(
+                    line,
+                    object_pairs_hook=_reject_duplicate_keys,
+                    parse_constant=_reject_nonfinite_json_constant,
+                ),
+                "enrollment journal record",
+            )
+            for line in raw.splitlines()
+        ]
+        canonical = b"".join(_canonical_record(row) + b"\n" for row in rows)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError):
+        raise ValueError("enrollment journal JSON is invalid") from None
+    if (
+        not 1 <= len(rows) <= len(_JOURNAL_STAGES)
+        or tuple(row.get("stage") for row in rows) != _JOURNAL_STAGES[: len(rows)]
+        or raw != canonical
+    ):
+        raise ValueError("enrollment journal stages or canonical bytes differ")
+    first = rows[0]
+    if set(first) != _INTENT_FIELDS | {"stage", "observed_at_us"}:
+        raise ValueError("enrollment journal intent fields differ")
+    intent = {key: first[key] for key in _INTENT_FIELDS}
+    if (
+        intent["repository"] != REPOSITORY
+        or intent["ref"] != REGISTRY_REF
+        or intent["before_oid"] != before
+        or intent["after_oid"] != after
+        or type(intent["lease_epoch"]) is not int
+        or intent["lease_epoch"] < 1
+    ):
+        raise ValueError("enrollment journal intent identity differs")
+    for key in (
+        "before_registry_digest",
+        "after_registry_digest",
+        "task_contract_digest",
+    ):
+        if type(intent[key]) is not str or not re.fullmatch(
+            r"[0-9a-f]{64}", intent[key]
+        ):
+            raise ValueError("enrollment journal digest differs")
+    for key in ("task_id", "issue_node_id", "lease_branch"):
+        value = intent[key]
+        if type(value) is not str or not value.strip():
+            raise ValueError("enrollment journal text identity differs")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("enrollment journal text is not UTF-8") from None
+    for key in ("lease_head_sha", "main_sha"):
+        _sha(intent[key], "journal source SHA", allow_zero=False)
+    raw_timing = _mapping(intent["lease_timing"], "journal lease timing")
+    if set(raw_timing) != {"heartbeat_us", "expires_us"}:
+        raise ValueError("enrollment journal lease timing fields differ")
+    timing = LeaseTiming(raw_timing["heartbeat_us"], raw_timing["expires_us"])
+
+    times: list[int] = []
+
+    def check_time(value: object) -> None:
+        if (
+            type(value) is not int
+            or not timing.heartbeat_us <= value < timing.expires_us
+            or (times and value < times[-1])
+        ):
+            raise ValueError("enrollment journal observation clock differs")
+        times.append(value)
+
+    check_time(first["observed_at_us"])
+    if len(rows) >= 2:
+        check_time(rows[1].get("observed_at_us"))
+        expected_dispatch = {
+            "stage": "DISPATCH-INTENT",
+            **intent,
+            "observed_at_us": times[-1],
+        }
+        if _canonical_record(rows[1]) != _canonical_record(expected_dispatch):
+            raise ValueError("enrollment dispatch intent differs")
+    if len(rows) >= 3 and rows[2] != {
+        "stage": "ACKNOWLEDGED",
+        "mutation_id": f"coordination-enrollment:{before}:{after}",
+    }:
+        raise ValueError("enrollment acknowledgement identity differs")
+    operation = None
+    if len(rows) == 4:
+        if set(rows[3]) != {"stage", "receipt"}:
+            raise ValueError("enrollment verified stage fields differ")
+        receipt = _mapping(rows[3]["receipt"], "enrollment verified receipt")
+        operation = receipt.get("operation")
+        if type(operation) is not str or operation not in ("create", "update"):
+            raise ValueError("enrollment receipt operation differs")
+        check_time(receipt.get("observed_at_us"))
+        expected_receipt = {
+            "schema": "cooperative_enrollment_cas_observation_v1",
+            **intent,
+            "operation": operation,
+            "observed_at_us": times[-1],
+            "enrollment_persisted": True,
+            "registry_readback_verified": True,
+            "source_readback_verified": True,
+            **_FLAGS,
+        }
+        if _canonical_record(receipt) != _canonical_record(expected_receipt):
+            raise ValueError("enrollment verified receipt differs")
+    return _EnrollmentJournal(
+        intent=intent,
+        operation=operation,
+        observed_times=tuple(times),
+        stage=rows[-1]["stage"],
+        digest=hashlib.sha256(raw).hexdigest(),
+        identity=identity,
+    )
+
+
 def inspect_cooperative_enrollment(
-    token: str, *, expected_oid: str, candidate_oid: str
+    token: str,
+    *,
+    expected_oid: str,
+    candidate_oid: str,
+    journal_directory: Path | None = None,
 ) -> dict[str, object]:
     """Read-only recovery even after expiry; never attribute an observed ref.
 
-    Validate the immutable candidate transition without using a current lease
-    clock. A valid historical transition does not establish timely dispatch.
-    No journal is altered and no observed outcome authorizes retry/rollback.
+    Without a journal, inspect only the immutable transition (legacy receipt).
+    With a private POSIX journal directory, bind the exact retained intent and
+    stage prefix to the canonical transition and check for local read drift.
+    Neither path authenticates historical clock/dispatch or authorizes retry.
     """
     before, after = _pair(expected_oid, candidate_oid)
+    if journal_directory is None:
+        return _inspect_enrollment_transition(token, before=before, after=after)
+    if (
+        type(journal_directory) is not type(Path())
+        or not hasattr(os, "O_DIRECTORY")
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_NONBLOCK")
+    ):
+        raise ValueError(
+            "enrollment inspection requires a native private POSIX directory"
+        )
+    directory = os.open(journal_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = f"{before}.jsonl"
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("enrollment journal directory is not private")
+        journal = _read_enrollment_journal(directory, name, before=before, after=after)
+        result = _inspect_enrollment_transition(
+            token, before=before, after=after, journal=journal
+        )
+        final_journal = _read_enrollment_journal(
+            directory, name, before=before, after=after
+        )
+        current = journal_directory.lstat()
+        if final_journal != journal or (
+            current.st_dev,
+            current.st_ino,
+            current.st_mode,
+            current.st_uid,
+        ) != (info.st_dev, info.st_ino, info.st_mode, info.st_uid):
+            raise ValueError("enrollment journal changed during inspection")
+        return {
+            **result,
+            "schema": "cooperative_enrollment_journal_reconciliation_v1",
+            "journal_stage": journal.stage,
+            "journal_sha256": journal.digest,
+            "journal_intent_matches_candidate": True,
+        }
+    finally:
+        os.close(directory)
+
+
+def _inspect_enrollment_transition(
+    token: str, *, before: str, after: str, journal: _EnrollmentJournal | None = None
+) -> dict[str, object]:
     api = _BootstrapApi(token)
 
     def observe() -> tuple[str, str]:
@@ -277,6 +531,42 @@ def inspect_cooperative_enrollment(
     )
     if plan.after_registry != proposed:
         raise ValueError("reconciliation candidate differs from canonical transition")
+    if journal is not None:
+        entry = changes[0]
+        status = entry.status
+        timing = entry.lease_timing
+        assert timing is not None
+        expected_intent = {
+            "repository": REPOSITORY,
+            "ref": REGISTRY_REF,
+            "before_oid": before,
+            "after_oid": after,
+            "before_registry_digest": plan.before_digest,
+            "after_registry_digest": plan.after_digest,
+            "task_id": status.task_id,
+            "task_contract_digest": status.task_contract_digest,
+            "issue_node_id": entry.issue_node_id,
+            "lease_epoch": status.lease_epoch,
+            "lease_timing": timing.canonical_payload(),
+            "lease_branch": status.lease_branch,
+            "lease_head_sha": status.head_sha,
+            "main_sha": status.base_sha,
+        }
+        if _canonical_record(journal.intent) != _canonical_record(expected_intent) or (
+            journal.operation is not None and journal.operation != plan.operation
+        ):
+            raise ValueError("enrollment journal differs from canonical transition")
+        previous = old.get(status.task_id)
+        if previous is not None:
+            prior_timing = previous.lease_timing
+            assert prior_timing is not None
+            if any(
+                not prior_timing.heartbeat_us <= value < prior_timing.expires_us
+                for value in journal.observed_times
+            ):
+                raise ValueError(
+                    "journal observation differs from prior lease lifetime"
+                )
     if observe() != first:
         raise ValueError("registry or main changed during reconciliation")
     ref = first[1]

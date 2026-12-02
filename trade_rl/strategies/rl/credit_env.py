@@ -1,0 +1,375 @@
+"""Offline credit Gym adapter; the exact weight session owns all money."""
+
+from __future__ import annotations
+
+from fractions import Fraction
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from trade_rl.artifacts.hashing import content_digest
+from trade_rl.simulation.product_accounts.credit_event import (
+    CreditEventPolicy,
+    CreditEventState,
+)
+from trade_rl.simulation.product_accounts.credit_margin import CreditLimitPolicy
+from trade_rl.simulation.product_accounts.credit_tape import CreditEventTape
+from trade_rl.simulation.stateful.credit_session import (
+    CreditTargetSession,
+    CreditTargetSessionConfig,
+    CreditTargetStep,
+)
+from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+
+OBSERVATION_SCHEMA = "local_credit_gym_observation_v1"
+ASSET_FIELDS = (
+    "free_units",
+    "principal_units",
+    "interest_units",
+    "net_value_per_capital",
+    "mark_price",
+    "buy_price",
+    "sell_price",
+    "observed_executable_quantity",
+    "observed_fee_rate",
+    "next_annual_borrow_rate",
+    "lot_size",
+    "remaining_debt_limit_units",
+    "liquidation_execution_fee_rate",
+    "liquidation_fee_rate",
+)
+ACCOUNT_FIELDS = (
+    "quote_free_per_capital",
+    "quote_principal_per_capital",
+    "quote_interest_per_capital",
+    "quote_remaining_debt_limit_per_capital",
+    "quote_next_annual_borrow_rate",
+    "equity_per_capital",
+    "liability_per_capital",
+    "aggregate_debt_headroom_per_capital",
+    "max_debt_to_equity",
+    "minimum_equity_per_debt",
+    "within_credit_limits",
+    "liquidation_attempted",
+    "fees_per_capital",
+    "peak_equity_per_capital",
+    "max_drawdown",
+    "elapsed_seconds",
+    "remaining_actor_events",
+    "terminated",
+)
+
+
+class IncompleteCreditSettlement(RuntimeError):
+    """Residual inventory/debt is retained, not presented as a learning success."""
+
+    def __init__(self, result: CreditTargetStep) -> None:
+        super().__init__(
+            "credit terminal settlement incomplete; residual ledger retained"
+        )
+        self.result = result
+
+
+class CreditPortfolioGymEnv(gym.Env):
+    metadata = {"render_modes": []}
+    observation_schema = OBSERVATION_SCHEMA
+
+    def __init__(
+        self,
+        tape: CreditEventTape,
+        policy: CreditEventPolicy,
+        limits: CreditLimitPolicy,
+        *,
+        expected_tape_digest: str,
+        expected_policy_digest: str,
+        config: CreditTargetSessionConfig,
+        exposure_grid: ExposureActionGrid,
+        published_dataset_artifact_digest: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._tape, self._policy, self._limits = tape, policy, limits
+        self._config, self._grid = config, exposure_grid
+        self._expected_tape_digest = expected_tape_digest
+        self._expected_policy_digest = expected_policy_digest
+        self._published_dataset_artifact_digest = published_dataset_artifact_digest
+        session = self._new_session()
+        risk = config.risk_config
+        if (
+            risk is None
+            or type(exposure_grid) is not ExposureActionGrid
+            or exposure_grid.symbols != tuple(r.asset for r in policy.rules)
+            or any(w > risk.max_abs_weight for w in exposure_grid.max_abs_weights)
+        ):
+            raise ValueError("credit Gym requires a matching weight risk/grid context")
+        self._session_digest = session.digest
+        self._environment_digest = content_digest(self.context_payload())
+        self.action_space = spaces.MultiDiscrete(
+            np.asarray(
+                exposure_grid.action_counts,
+                dtype=np.int64,
+            )
+        )
+        bound = np.finfo(np.float32).max
+        self.observation_space = spaces.Box(
+            low=-bound, high=bound, shape=self._observation_shape(), dtype=np.float32
+        )
+        self._session: CreditTargetSession | None = None
+        self._done = True
+
+    def _new_session(self) -> CreditTargetSession:
+        return CreditTargetSession(
+            self._tape,
+            self._policy,
+            self._limits,
+            config=self._config,
+            expected_tape_digest=self._expected_tape_digest,
+            expected_policy_digest=self._expected_policy_digest,
+            published_dataset_artifact_digest=self._published_dataset_artifact_digest,
+        )
+
+    def _observation_shape(self) -> tuple[int]:
+        return (len(ASSET_FIELDS) * len(self._grid.symbols) + len(ACCOUNT_FIELDS),)
+
+    def context_payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_gym_context_v1",
+            "observation_schema": OBSERVATION_SCHEMA,
+            "asset_fields": list(ASSET_FIELDS),
+            "account_fields": list(ACCOUNT_FIELDS),
+            "tape_digest": self._tape.digest,
+            "event_policy_digest": self._policy.digest,
+            "credit_limit_policy_digest": self._limits.digest,
+            "config": self._config.payload(),
+            "exposure_grid": self._grid.payload(),
+            "published_dataset_artifact_digest": self._published_dataset_artifact_digest,
+            "session_digest": self._session_digest,
+        }
+
+    def semantic_payload(self) -> dict[str, object]:
+        """Product semantics independent of separately verified event identities."""
+        self._require_context()
+        context = self.context_payload()
+        for field in ("tape_digest", "event_policy_digest", "session_digest"):
+            del context[field]
+        context["schema"] = "local_credit_gym_semantics_v1"
+        context["published_mode"] = (
+            context.pop("published_dataset_artifact_digest") is not None
+        )
+        # The respective tape constructor checks Dataset identity and rule
+        # validity. Only those window-specific fields may differ.
+        policy = self._policy.payload()
+        rules = []
+        for rule in self._policy.rules:
+            payload = rule.payload()
+            for field in ("dataset_id", "valid_from_index", "valid_until_index"):
+                del payload[field]
+            rules.append(payload)
+        policy["rules"] = rules
+        context["event_policy"] = policy
+        return context
+
+    @property
+    def time_window_ns(self) -> tuple[int, int]:
+        self._require_context()
+        return self._tape.events[0].timestamp_ns, self._tape.events[-1].timestamp_ns
+
+    def _require_context(self) -> None:
+        if (
+            type(self._tape) is not CreditEventTape
+            or type(self._policy) is not CreditEventPolicy
+            or type(self._limits) is not CreditLimitPolicy
+            or type(self._config) is not CreditTargetSessionConfig
+            or type(self._grid) is not ExposureActionGrid
+            or type(self._expected_tape_digest) is not str
+            or self._expected_tape_digest != self._tape.digest
+            or type(self._expected_policy_digest) is not str
+            or self._expected_policy_digest != self._policy.digest
+            or self.observation_schema != OBSERVATION_SCHEMA
+            or content_digest(self.context_payload()) != self._environment_digest
+        ):
+            raise ValueError("credit Gym context drift")
+        action, observation = self.action_space, self.observation_space
+        bound = np.finfo(np.float32).max
+        if (
+            type(action) is not spaces.MultiDiscrete
+            or action.dtype != np.dtype(np.int64)
+            or action.shape != (len(self._grid.symbols),)
+            or not np.array_equal(action.nvec, self._grid.action_counts)
+            or not np.array_equal(
+                action.start, np.zeros(len(self._grid.symbols), dtype=np.int64)
+            )
+            or type(observation) is not spaces.Box
+            or observation.dtype != np.dtype(np.float32)
+            or observation.shape != self._observation_shape()
+            or observation.low.shape != observation.shape
+            or observation.high.shape != observation.shape
+            or not np.all(observation.low == -bound)
+            or not np.all(observation.high == bound)
+        ):
+            raise ValueError("credit Gym space drift")
+        if self._session is not None and (
+            type(self._session) is not CreditTargetSession
+            or self._session.digest != self._session_digest
+        ):
+            raise ValueError("credit Gym session context drift")
+
+    @property
+    def environment_digest(self) -> str:
+        self._require_context()
+        return self._environment_digest
+
+    @property
+    def state(self) -> CreditEventState:
+        if self._session is None:
+            raise RuntimeError("credit Gym must be reset")
+        return self._session.state
+
+    @property
+    def initial_quote(self) -> Fraction:
+        self._require_context()
+        return self._config.initial_quote
+
+    @property
+    def event_window(self) -> tuple[int, int]:
+        self._require_context()
+        return self._tape.events[0].index, self._tape.events[-1].index
+
+    @property
+    def flat_action(self) -> tuple[int, ...]:
+        self._require_context()
+        return tuple(row.index(0.0) + 1 for row in self._grid.signed_targets)
+
+    def decode_action(self, action: object) -> tuple[int, ...]:
+        self._require_context()
+        return self._grid.decode(action)
+
+    def fresh(self) -> CreditPortfolioGymEnv:
+        self._require_context()
+        return CreditPortfolioGymEnv(
+            self._tape,
+            self._policy,
+            self._limits,
+            expected_tape_digest=self._expected_tape_digest,
+            expected_policy_digest=self._expected_policy_digest,
+            config=self._config,
+            exposure_grid=self._grid,
+            published_dataset_artifact_digest=self._published_dataset_artifact_digest,
+        )
+
+    def _observe(self, *, terminated: bool) -> np.ndarray:
+        assert self._session is not None
+        session = self._session
+        state, event = session.state, session.current_event
+        account = state.account.credit.account
+        capital = self._config.initial_quote
+        limits = state.account.credit.policy
+        values: list[Fraction | int] = []
+        for b, row, rule, cap, rate in zip(
+            account.balances[1:],
+            event.rows,
+            state.policy.rules,
+            limits.limits[1:],
+            state.annual_rates[1:],
+            strict=True,
+        ):
+            values.extend(
+                (
+                    b.free,
+                    b.principal,
+                    b.interest,
+                    b.net_value_quote / capital,
+                    b.mark_price_quote,
+                    row.buy_price,
+                    row.sell_price,
+                    row.executable_quantity,
+                    row.taker_fee_rate,
+                    rate,
+                    rule.lot_size,
+                    max(Fraction(0), cap.max_debt_units - b.debt),
+                    rule.execution_fee_rate,
+                    rule.liquidation_fee_rate,
+                )
+            )
+        quote = account.balances[0]
+        equity, liability = account.equity_quote, account.liability_value_quote
+        # These are observed static-limit headrooms, not promises of future fills
+        # or a second margin authority. The account still admits each actual loan.
+        values.extend(
+            (
+                quote.free / capital,
+                quote.principal / capital,
+                quote.interest / capital,
+                max(Fraction(0), limits.limits[0].max_debt_units - quote.debt)
+                / capital,
+                state.annual_rates[0],
+                equity / capital,
+                liability / capital,
+                max(Fraction(0), limits.max_debt_to_equity * equity - liability)
+                / capital,
+                limits.max_debt_to_equity,
+                state.policy.rules[0].minimum_equity_per_debt,
+                int(state.account.credit.within_limits),
+                int(state.account.liquidation_attempted),
+                account.fees_quote / capital,
+                session.peak_equity / capital,
+                session.max_drawdown,
+                Fraction(event.timestamp_ns - self._tape.events[0].timestamp_ns, 10**9),
+                session.remaining_actor_events,
+                int(terminated),
+            )
+        )
+        try:
+            with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+                observation = np.asarray([float(v) for v in values], dtype=np.float32)
+        except OverflowError as error:
+            raise ValueError("credit observation is not representable") from error
+        if not self.observation_space.contains(observation) or any(
+            v != 0 and x == 0 for v, x in zip(values, observation, strict=True)
+        ):
+            raise ValueError("credit observation is not representable in Gym schema")
+        return observation
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, object] | None = None
+    ) -> tuple[np.ndarray, dict[str, object]]:
+        self._require_context()
+        if options is not None and (type(options) is not dict or options):
+            raise ValueError("credit Gym reset options are unsupported")
+        super().reset(seed=seed)
+        self._done = True
+        self._session = self._new_session()
+        observation = self._observe(terminated=False)
+        self._done = False
+        return observation, {
+            "observation_schema": self.observation_schema,
+            "environment_digest": self.environment_digest,
+            "tape_digest": self._tape.digest,
+        }
+
+    def step(
+        self, action: object
+    ) -> tuple[np.ndarray, float, bool, bool, dict[str, object]]:
+        if self._done or self._session is None:
+            raise RuntimeError("credit Gym requires reset")
+        codes = self.decode_action(action)
+        targets = tuple(
+            None if code == 0 else row[code - 1]
+            for row, code in zip(self._grid.signed_targets, codes, strict=True)
+        )
+        result = self._session.step_weights(targets)
+        # If observation or endpoint validation fails after the atomic session
+        # commit, the episode cannot accept another action until reset.
+        self._done = True
+        if result.terminated and not result.objective_endpoint_valid:
+            raise IncompleteCreditSettlement(result)
+        observation = self._observe(terminated=result.terminated)
+        info: dict[str, object] = {
+            "step_digest": result.digest,
+            "state_digest": result.after.digest,
+            "step_receipt": result.payload(),
+            "settlement_complete": result.settlement_complete,
+            "objective_endpoint_valid": result.objective_endpoint_valid,
+        }
+        self._done = result.terminated
+        return observation, float(result.reward), result.terminated, False, info

@@ -33,4 +33,30 @@ def test_ppo_runtime_runs_four_family_actual_ppo_integration() -> None:
     assert MANIFEST_TEST in selected_tests
     assert "tests/evaluation/test_hyperliquid_published_comparison.py" in selected_tests
     assert "tests/evaluation/experiments/test_hyperliquid_study.py" in selected_tests
+    assert (
+        "tests/evaluation/experiments/test_hyperliquid_experiment.py" in selected_tests
+    )
     assert PROBABILITY_PROBE_TEST not in selected_tests
+
+
+def test_ppo_runtime_requires_credit_gym_actual_learning():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '--junitxml="$RUNNER_TEMP/ppo-runtime.xml"' in job
+    assert '"test_credit_gym"' in job
+    assert '"test_real_sb3_ppo_learning_and_checkpoint_smoke"' in job
+    assert "assert len(credit) == 1" in job
+    assert "credit[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_credit_bundle_actual_training():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_credit_bundle"' in job
+    assert '"test_real_credit_bundle_fit_and_verified_later_replay"' in job
+    assert "assert len(credit_bundle) == 1" in job
+    assert "credit_bundle[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

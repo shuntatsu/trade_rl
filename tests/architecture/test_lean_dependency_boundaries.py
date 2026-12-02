@@ -771,6 +771,40 @@ def test_credit_controlled_experiment_reuses_study_and_has_no_final_authority():
         )
 
 
+def test_scoped_futures_reuse_native_accounts_and_pinned_event_owner():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    assert {
+        "trade_rl.simulation.product_accounts.futures",
+        "trade_rl.simulation.product_accounts.reservation",
+        "trade_rl.simulation.product_accounts.hyperliquid",
+    } <= collect_imports(directory / "isolated.py")
+    assert {
+        "trade_rl.simulation.product_accounts.event",
+        "trade_rl.simulation.product_accounts.isolated",
+    } <= collect_imports(directory / "isolated_event.py")
+    session = PACKAGE / "simulation" / "stateful" / "hyperliquid_collateral_session.py"
+    assert {
+        "trade_rl.simulation.product_accounts.isolated",
+        "trade_rl.simulation.product_accounts.isolated_event",
+        "trade_rl.simulation.product_accounts.event_tape",
+    } <= collect_imports(session)
+    for path in (directory / "isolated.py", directory / "isolated_event.py", session):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies",
+                "trade_rl.data",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+
+
 def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
     directory = PACKAGE / "simulation" / "product_accounts"
     imports = collect_imports(directory / "credit_borrowing.py")

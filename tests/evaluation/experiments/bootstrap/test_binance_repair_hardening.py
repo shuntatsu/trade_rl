@@ -14,6 +14,7 @@ from tests.evaluation.experiments.bootstrap.test_binance_repair import (
     _freeze,
     _open_ms,
 )
+from trade_rl.evaluation.experiments.bootstrap import binance
 from trade_rl.evaluation.experiments.bootstrap.binance import (
     _inspect_frozen_binance_source,
 )
@@ -179,3 +180,34 @@ def test_resolution_accepts_reordered_members_and_whitespace(tmp_path: Path) -> 
     wire = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     assert observed.vision_resolution_digest == hashlib.sha256(wire).hexdigest()
     assert observed.vision_resolution_digest == frozen.vision_resolution_digest
+
+
+@pytest.mark.parametrize("extra", ([0], {"x": 0}), ids=("array", "object"))
+def test_resolution_classifies_post_decode_recursion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: object
+) -> None:
+    root, _live, frozen = _freeze(tmp_path, missing_primary_opens=(_open_ms(9, 4),))
+    path = root / "vision-resolution.json"
+    original = path.read_bytes()
+    payload = _resolution(root)
+    payload["extra"] = extra
+    malformed = json.dumps(payload).encode()
+    path.write_bytes(malformed)
+    canonical = binance.canonical_json_bytes
+    failure = RecursionError("synthetic canonical recursion")
+
+    def fail_observed(value: object) -> bytes:
+        if isinstance(value, dict) and value == payload:
+            raise failure
+        return canonical(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(binance, "canonical_json_bytes", fail_observed)
+        with pytest.raises(ValueError, match="Vision resolution.*recursion") as caught:
+            _inspect_frozen_binance_source(_config(), root)
+    assert caught.value.__cause__ is failure
+    assert path.read_bytes() == malformed
+    path.write_bytes(original)
+    assert _inspect_frozen_binance_source(_config(), root).vision_resolution_digest == (
+        frozen.vision_resolution_digest
+    )

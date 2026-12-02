@@ -451,9 +451,13 @@ def _inspect_frozen_binance_source(
             resolution_path,
             label="Vision resolution",
         )
-        if canonical_json_bytes(observed_resolution) != canonical_json_bytes(
-            expected_resolution
-        ):
+        try:
+            observed_bytes = canonical_json_bytes(observed_resolution)
+        except RecursionError as error:
+            raise ValueError(
+                "Vision resolution exceeds canonical JSON recursion limit"
+            ) from error
+        if observed_bytes != canonical_json_bytes(expected_resolution):
             raise ValueError("Vision resolution differs from cached primary evidence")
         resolution_payload = observed_resolution
         resolution_digest = content_digest(observed_resolution)

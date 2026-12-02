@@ -210,6 +210,8 @@ class PortfolioPolicySampleJournal:
         ):
             raise ValueError("invalid declared action counts")
         if not np.array_equal(nvec, np.asarray(counts, dtype=nvec.dtype)):
+            if expected_action_counts is None:
+                raise ValueError("each symbol must have exactly four action codes")
             raise ValueError("policy action space differs from declared action counts")
         self._action_counts = counts
         if not np.array_equal(start, np.zeros(len(symbols), dtype=start.dtype)):

@@ -49,7 +49,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "754251f5584e7c38cf0d8ef22dd5cee0ccdb175b5ed20125621e2cd201e7a6fe"
+      "sha256": "e58d478bfafb37d0ca019accae2fcc39b87d9347e53e275a35aa025c9199ff91"
     },
     {
       "path": "docs/architecture/lean-core.md",
@@ -582,7 +582,7 @@
       "id": "portfolio-policy-sample-journal",
       "symbol": "trade_rl.strategies.rl.portfolio_policy_sample_journal.PortfolioPolicySampleJournal",
       "kind": "class",
-      "source_sha256": "e912b0535df05badcae3fb286096e4a29d2fb7e01d5cfc9a361cbdb2baa29d12",
+      "source_sha256": "ed4de68df7ee198c920b7a9ad69b2c7f6614b4ccbd09d129ea1cc02669c8146c",
       "label_ja": "SB3 policy forward sampleのopt-in記録",
       "description_ja": "SB3 policyへ実際に渡ったtensor入力、sampled action code、joint log-probability、critic valueをforward hookで記録します。sample schema v2はforward batch sizeと出力tensorのdtype/shapeも記録します。attach時にlocal/global hook layoutが空であることを要求し、以降の変更はfail closedします。caller宣言のcontext/versionはattestationではなく、trainerやoptimizer update/native transitionとのjoinは提供しません。",
       "variables": [],

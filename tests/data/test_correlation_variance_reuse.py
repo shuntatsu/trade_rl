@@ -195,16 +195,17 @@ def test_cross_asset_correlation_exact_pair_history_and_prefix(lookback, minimum
 
 
 def test_correlation_reuses_variance(monkeypatch):
-    original = numerics._non_empty
+    # Count actual variance reductions, not the particular admission
+    # helper used to validate a sample.
+    original = numerics._variance_from_mean
     calls = 0
 
-    def counted(values, *, field):
+    def counted(values, center, size):
         nonlocal calls
-        if field == "portable variance input":
-            calls += 1
-        return original(values, field=field)
+        calls += 1
+        return original(values, center, size)
 
-    monkeypatch.setattr(numerics, "_non_empty", counted)
+    monkeypatch.setattr(numerics, "_variance_from_mean", counted)
     close = np.array([1.0, 2.0, 3.0, 5.0, 7.0])
     volume = np.array([2.0, 5.0, 6.0, 7.0, 8.0])
     mask = np.ones(5, dtype=bool)

@@ -73,9 +73,36 @@ def portable_log(values: np.ndarray) -> np.ndarray:
     return logged.reshape(array.shape, order="C")
 
 
+def _short_native_items(
+    values: np.ndarray | Sequence[float], *, field: str, nonempty: bool
+) -> list[float] | None:
+    """Admit one bounded list from an unchanged exact native sample.
+
+    Do not dispatch foreign array conversion or bypass the original shape,
+    finite-value and empty checks. Callers keep input storage stable during
+    this synchronous reduction; the list belongs to this invocation only.
+    """
+    if (
+        type(values) is not np.ndarray
+        or values.dtype != np.dtype(np.float64)
+        or values.ndim != 1
+        or values.size > _SCALAR_VALIDATION_LIMIT
+    ):
+        return None
+    items = values.tolist()
+    if not all(map(math.isfinite, items)):
+        raise ValueError(f"{field} must contain only finite values")
+    if nonempty and not items:
+        raise ValueError(f"{field} must not be empty")
+    return items
+
+
 def portable_sum(values: np.ndarray | Sequence[float]) -> float:
     """Sum one finite one-dimensional sequence in fixed order using ``math.fsum``."""
 
+    items = _short_native_items(values, field="portable sum input", nonempty=False)
+    if items is not None:
+        return math.fsum(items)
     array = _sample(values, field="portable sum input")
     return math.fsum(_float_values(array))
 
@@ -93,6 +120,9 @@ def _sum_owned_float_history(values: list[float]) -> float:
 def portable_mean(values: np.ndarray | Sequence[float]) -> float:
     """Return the population mean of one finite non-empty sequence."""
 
+    items = _short_native_items(values, field="portable mean input", nonempty=True)
+    if items is not None:
+        return math.fsum(items) / float(len(items))
     array = _non_empty(values, field="portable mean input")
     return math.fsum(_float_values(array)) / float(array.size)
 
@@ -100,6 +130,10 @@ def portable_mean(values: np.ndarray | Sequence[float]) -> float:
 def portable_variance(values: np.ndarray | Sequence[float]) -> float:
     """Return population variance using one fixed mean and summation order."""
 
+    items = _short_native_items(values, field="portable variance input", nonempty=True)
+    if items is not None:
+        center = math.fsum(items) / float(len(items))
+        return _variance_from_mean(items, center, len(items))
     array = _non_empty(values, field="portable variance input")
     center = portable_mean(array)
     return _variance_from_mean(_float_values(array), center, array.size)
@@ -112,6 +146,10 @@ def _variance_from_mean(values: Iterable[float], center: float, size: int) -> fl
 def _mean_and_variance(values: np.ndarray, *, mean_first: bool) -> tuple[float, float]:
     """Use the same admitted stable native sample for both scalar moments."""
     field = "portable mean input" if mean_first else "portable variance input"
+    short = _short_native_items(values, field=field, nonempty=True)
+    if short is not None:
+        mean = math.fsum(short) / float(len(short))
+        return mean, _variance_from_mean(short, mean, len(short))
     array = _non_empty(values, field=field)
     items = _float_values(array)
     mean = math.fsum(items) / float(array.size)

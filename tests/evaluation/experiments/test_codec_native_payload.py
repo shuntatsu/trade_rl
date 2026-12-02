@@ -1,0 +1,260 @@
+"""In-memory Study codecs must admit native JSON before foreign hooks."""
+
+import hashlib
+import json
+from datetime import UTC, datetime
+
+import pytest
+
+from tests.evaluation.experiments.test_contracts import resolved_config, study_plan
+from trade_rl.artifacts.canonical import canonical_json_bytes
+from trade_rl.evaluation.experiments import codec
+from trade_rl.evaluation.experiments.contracts import (
+    ExperimentDecision,
+    ExperimentDecisionKind,
+)
+from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
+from trade_rl.evaluation.experiments.inspection import inspect_study
+from trade_rl.evaluation.experiments.store import StudyStore
+
+
+class _ClassTrap:
+    @property
+    def __class__(self):
+        raise AssertionError("foreign class hook")
+
+
+class _TextTrap(str):
+    def __bool__(self):
+        raise AssertionError("foreign truthiness hook")
+
+
+class _DecisionAlias(str):
+    def __hash__(self):
+        return hash("KEEP_BASELINE")
+
+    def __eq__(self, other):
+        return other == "KEEP_BASELINE"
+
+
+class _DatetimeAlias(str):
+    def replace(self, *args, **kwargs):
+        return "2026-09-10T00:00:00+00:00"
+
+
+class _ListAlias(list):
+    def __iter__(self):
+        return iter([2, 5])
+
+
+class _ListTrap(list):
+    def __iter__(self):
+        raise AssertionError("foreign list iterator")
+
+
+class _DictTrap(dict):
+    def get(self, *args, **kwargs):
+        raise AssertionError("foreign dict get")
+
+    def __iter__(self):
+        raise AssertionError("foreign dict iterator")
+
+
+def _decision_payload():
+    decision = ExperimentDecision(
+        study_digest="a" * 64,
+        experiment_digest="b" * 64,
+        verification_digest="c" * 64,
+        comparison_digest="d" * 64,
+        decision=ExperimentDecisionKind.KEEP_BASELINE,
+        rationale="synthetic",
+        decided_by="test",
+        decided_at=datetime(2026, 9, 9, tzinfo=UTC),
+    )
+    return json.loads(canonical_json_bytes(decision.to_payload()))
+
+
+@pytest.mark.parametrize("kind", ["alias", "class", "truthiness"])
+def test_decision_reader_rejects_non_native_enum_wire(kind):
+    payload = _decision_payload()
+    payload["decision"] = {
+        "alias": lambda: _DecisionAlias("unregistered-decision"),
+        "class": _ClassTrap,
+        "truthiness": lambda: _TextTrap("KEEP_BASELINE"),
+    }[kind]()
+    with pytest.raises(ArtifactIntegrityError, match="decision"):
+        codec._decision_from_payload(payload)
+
+
+def test_decision_reader_rejects_timestamp_substitution():
+    payload = _decision_payload()
+    payload["decided_at"] = _DatetimeAlias("not-a-timestamp")
+    with pytest.raises(
+        ArtifactIntegrityError,
+        match="decision.json violates ExperimentDecision contract",
+    ) as caught:
+        codec._decision_from_payload(payload)
+    assert type(caught.value.__cause__) is ArtifactIntegrityError
+    assert str(caught.value.__cause__) == "decided_at must be a non-empty string"
+
+
+@pytest.mark.parametrize("kind", ["alias", "iterator", "class"])
+def test_study_reader_rejects_non_native_seed_roster(kind):
+    payload = study_plan().to_payload()
+    payload["ppo_seeds"] = {
+        "alias": lambda: _ListAlias([999]),
+        "iterator": lambda: _ListTrap([2, 5]),
+        "class": _ClassTrap,
+    }[kind]()
+    with pytest.raises(ArtifactIntegrityError, match="ppo_seeds"):
+        codec._study_plan_from_payload(payload)
+
+
+@pytest.mark.parametrize("field", ["signal_name", "fit_cutoff", "feature_names"])
+@pytest.mark.parametrize("kind", ["class", "truthiness"])
+def test_resolved_reader_rejects_text_before_hooks(field, kind):
+    payload = resolved_config().to_payload()
+    value = _ClassTrap() if kind == "class" else _TextTrap("signal")
+    payload[field] = [value, "volatility"] if field == "feature_names" else value
+    with pytest.raises(ArtifactIntegrityError, match=field):
+        codec._resolved_from_payload(payload, field="run")
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        codec._study_plan_from_payload,
+        codec._definition_from_payload,
+        codec._verification_from_payload,
+        codec._comparison_from_payload,
+        codec._decision_from_payload,
+        codec._failure_from_payload,
+        codec._freeze_from_payload,
+        lambda payload: codec._resolved_from_payload(payload, field="run"),
+        lambda payload: codec._analysis_binding_from_payload(
+            payload, expected_evidence_fingerprint="a" * 64
+        ),
+    ],
+)
+def test_codec_roots_reject_foreign_dict_before_access(reader):
+    with pytest.raises(ArtifactIntegrityError, match="JSON object"):
+        reader(_DictTrap())
+
+
+def test_resolved_reader_rejects_dict_key_subclass():
+    payload = resolved_config().to_payload()
+
+    class KeyAlias(str):
+        pass
+
+    payload[KeyAlias("signal_name")] = payload.pop("signal_name")
+    with pytest.raises(ArtifactIntegrityError, match="JSON object"):
+        codec._resolved_from_payload(payload, field="run")
+
+
+def test_public_inspection_rejects_foreign_study_payload(tmp_path, monkeypatch):
+    plan = study_plan()
+    store = StudyStore(tmp_path / "study")
+    with store.mutation_lock():
+        store.publish_json_once("plan.json", plan.to_payload())
+    # Only replace the native read boundary; exercise real inspection and codec.
+    payload = plan.to_payload()
+    payload["ppo_seeds"] = _ListAlias([999])
+    monkeypatch.setattr(StudyStore, "read_json", lambda self, relative: payload)
+    with pytest.raises(ArtifactIntegrityError, match="ppo_seeds"):
+        inspect_study(store.root)
+
+
+def test_native_study_run_decision_roundtrips():
+    for original, reader in (
+        (study_plan().to_payload(), codec._study_plan_from_payload),
+        (
+            resolved_config().to_payload(),
+            lambda p: codec._resolved_from_payload(p, field="run"),
+        ),
+        (_decision_payload(), codec._decision_from_payload),
+    ):
+        encoded = canonical_json_bytes(original)
+        restored = reader(json.loads(encoded))
+        assert canonical_json_bytes(restored.to_payload()) == encoded
+        assert restored.digest == hashlib.sha256(encoded).hexdigest()
+
+
+class _SchemaAlias(str):
+    def __ne__(self, other):
+        return False
+
+
+def _wire_digest(payload):
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _binding_payload(
+    *,
+    outer_schema="controlled_evidence_analysis_binding_v1",
+    inner_schema="controlled_evidence_analysis_v1",
+):
+    analysis = {"schema_version": inner_schema, "seeds": [2, 5]}
+    analysis["analysis_digest"] = _wire_digest(analysis)
+    binding = {
+        "schema_version": outer_schema,
+        "evidence_fingerprint": "a" * 64,
+        "analysis": analysis,
+    }
+    binding["analysis_digest"] = _wire_digest(binding)
+    return binding
+
+
+@pytest.mark.parametrize("where", ["outer", "inner"])
+@pytest.mark.parametrize("kind", ["alias", "comparison"])
+def test_analysis_binding_rejects_schema_hooks(where, kind):
+    schema = _SchemaAlias("unregistered-schema")
+    binding = _binding_payload(**{f"{where}_schema": schema})
+    if kind == "comparison":
+        owner = binding if where == "outer" else binding["analysis"]
+
+        class _ComparisonTrap(str):
+            def __ne__(self, other):
+                raise AssertionError("foreign schema comparison")
+
+        owner["schema_version"] = _ComparisonTrap("unregistered-schema")
+    with pytest.raises(ArtifactIntegrityError, match="schema"):
+        codec._analysis_binding_from_payload(
+            binding, expected_evidence_fingerprint="a" * 64
+        )
+
+
+def test_analysis_binding_preserves_native_digest():
+    binding = _binding_payload()
+    restored = codec._analysis_binding_from_payload(
+        binding, expected_evidence_fingerprint="a" * 64
+    )
+    assert restored.analysis == binding["analysis"]
+    assert restored.analysis_digest == binding["analysis_digest"]
+
+
+@pytest.mark.parametrize("field", ["study_digest", "schema_version"])
+def test_comparison_reader_preserves_owner_diagnostic_before_class_hook(field):
+    from tests.evaluation.experiments.test_comparison_schema_identity import _comparison
+    from trade_rl.evaluation.experiments.errors import ContractViolationError
+
+    payload = _comparison().to_payload()
+    payload[field] = _ClassTrap()
+    with pytest.raises(
+        ArtifactIntegrityError, match="comparison.json violates"
+    ) as caught:
+        codec._comparison_from_payload(payload)
+    assert type(caught.value.__cause__) is ContractViolationError
+    assert str(caught.value.__cause__) == (
+        "unsupported ExperimentComparison schema"
+        if field == "schema_version"
+        else "study_digest must be a lowercase SHA-256 digest"
+    )

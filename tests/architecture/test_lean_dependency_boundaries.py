@@ -519,3 +519,41 @@ def test_product_ppo_bundle_reuses_artifact_and_gym_boundaries_without_eager_run
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_product_published_comparison_delegates_to_shared_replay_and_artifact_admission():
+    path = PACKAGE / "evaluation" / "runs" / "hyperliquid_published.py"
+    imports = collect_imports(path)
+    assert {
+        "trade_rl.evaluation.hyperliquid_dataset",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.strategies.rl.hyperliquid_bundle",
+        "trade_rl.strategies.rl.hyperliquid_replay",
+        "trade_rl.artifacts.atomic_write",
+    } <= imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "torch",
+            "stable_baselines3",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.integrations",
+        )
+    )
+    replay = PACKAGE / "strategies" / "rl" / "hyperliquid_replay.py"
+    imports = collect_imports(replay)
+    assert "trade_rl.strategies.rl.hyperliquid_env" in imports
+    assert not any(
+        within_module(name, prefix)
+        for name in imports
+        for prefix in (
+            "torch",
+            "stable_baselines3",
+            "trade_rl.evaluation",
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.integrations",
+        )
+    )

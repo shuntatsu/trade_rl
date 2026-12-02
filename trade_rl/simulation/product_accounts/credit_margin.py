@@ -28,6 +28,10 @@ _POLICY_SCHEMA = "local_cash_credit_limits_v1"
 _STATE_SCHEMA = "local_cash_credit_margin_account_v1"
 
 
+class CreditAdmissionError(ValueError):
+    """A well-formed voluntary credit transition exceeds economic limits."""
+
+
 @dataclass(frozen=True, slots=True)
 class CreditAssetLimit:
     asset: str
@@ -166,7 +170,7 @@ class CreditMarginAccount:
         # even if a simultaneous repayment could hide the transient new debt.
         before_deficits = self._deficits()
         if borrowed and any(before_deficits):
-            raise ValueError("new borrowing while outside credit limits")
+            raise CreditAdmissionError("new borrowing while outside credit limits")
         after_deficits = after._deficits()
         if not any(after_deficits):
             return after
@@ -181,7 +185,7 @@ class CreditMarginAccount:
             and any(a < b for a, b in zip(after_deficits, before_deficits, strict=True))
         ):
             return after
-        raise ValueError("transition exceeds credit limits")
+        raise CreditAdmissionError("transition exceeds credit limits")
 
     def borrow(self, asset: str, quantity: Fraction) -> CreditMarginAccount:
         return self._admit(self.account.borrow(asset, quantity), borrowed=True)
@@ -227,6 +231,8 @@ class CreditMarginAccount:
         quote_change = amount(-quantity * price - fee_quote, "net quote fill")
         base_shortfall = max(ZERO, -quantity - base.free)
         quote_shortfall = max(ZERO, -quote_change - quote.free)
+        if not auto_borrow and (base_shortfall or quote_shortfall):
+            raise CreditAdmissionError("insufficient asset balance for credit trade")
         candidate = self.account
         borrowed = False
         if auto_borrow:

@@ -310,9 +310,13 @@ def _strict_json(raw: bytes, *, field: str) -> object:
                 ValueError(f"{field} contains non-finite JSON number {value}")
             ),
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError(f"{field} is not valid UTF-8 JSON") from error
-    if canonical_json_bytes(value) != raw:
+    try:
+        canonical = canonical_json_bytes(value)
+    except RecursionError as error:
+        raise ValueError(f"{field} exceeds canonical JSON recursion limit") from error
+    if canonical != raw:
         raise ValueError(f"{field} is not canonical JSON")
     return value
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from inspect import signature
@@ -475,3 +477,71 @@ def test_concurrent_authorization_publication_has_single_winner(
         inspect_final_evaluation_authorization(output, study_root=study_root)
         == successes[0]
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "cause", "match"),
+    [
+        (b"[" * 10000 + b"0" + b"]" * 10000, RecursionError, "JSON"),
+        (b'{"x":' * 10000 + b"0" + b"}" * 10000, RecursionError, "JSON"),
+        (b'{"x":1e999}', ValueError, "canonical"),
+        (b'{"x":"\\ud800"}', UnicodeEncodeError, "canonical"),
+    ],
+    ids=("decoder-array", "decoder-object", "nonfinite", "surrogate"),
+)
+def test_inspection_classifies_malformed_authorization_before_study_read(
+    tmp_path: Path,
+    raw: bytes,
+    cause: type[Exception],
+    match: str,
+) -> None:
+    output = tmp_path / "authorization"
+    output.mkdir()
+    artifact = output / "authorization.json"
+    artifact.write_bytes(raw)
+    absent_study = tmp_path / "never-created-study"
+
+    with pytest.raises(ArtifactIntegrityError, match=match) as exc:
+        inspect_final_evaluation_authorization(output, study_root=absent_study)
+
+    assert isinstance(exc.value.__cause__, cause)
+    assert artifact.read_bytes() == raw
+    assert not absent_study.exists()
+
+
+def test_inspection_classifies_post_decode_recursion(tmp_path: Path) -> None:
+    output = tmp_path / "authorization"
+    output.mkdir()
+    raw = b'{"x":' * 300 + b"0" + b"}" * 300
+    artifact = output / "authorization.json"
+    artifact.write_bytes(raw)
+
+    # Isolate the interpreter limit; the decoder succeeds while the recursive
+    # canonical conversion exceeds its stack budget on the same input bytes.
+    script = """
+import json
+import sys
+from pathlib import Path
+from trade_rl.evaluation.experiments import ArtifactIntegrityError
+from trade_rl.evaluation.final_test import inspect_final_evaluation_authorization
+
+root = Path(sys.argv[1])
+sys.setrecursionlimit(500)
+assert type(json.loads((root / "authorization.json").read_bytes())) is dict
+try:
+    inspect_final_evaluation_authorization(root, study_root=root / "absent-study")
+except ArtifactIntegrityError as error:
+    assert isinstance(error.__cause__, RecursionError)
+    assert "canonical" in str(error)
+else:
+    raise AssertionError("malformed authorization was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(output)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert artifact.read_bytes() == raw

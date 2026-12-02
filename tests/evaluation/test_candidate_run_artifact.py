@@ -930,3 +930,26 @@ def test_direct_coverage_refuses_forged_period_count(
     assert int(forged) == 4
     assert forged == 3
     assert not direct_coverage(forged)
+
+
+def test_candidate_writer_checks_combined_metadata_before_publication(
+    tmp_path, monkeypatch, shared_cash_candidate_result
+):
+    provenance = build_candidate_run_provenance()
+    result = shared_cash_candidate_result
+    summary, _returns = candidate_artifact._result_payload(result)
+    expected_summary = candidate_artifact._json_bytes(summary)
+    expected_provenance = candidate_artifact._json_bytes(provenance)
+    exact = len(expected_summary) + len(expected_provenance)
+    root = tmp_path / "uncreated-parent" / "run"
+    monkeypatch.setattr(
+        candidate_artifact, "_MAX_CANDIDATE_METADATA_BYTES", exact - 1, raising=False
+    )
+    with pytest.raises(ValueError, match="byte limit"):
+        candidate_artifact.publish_candidate_run(root, result, provenance)
+    assert not root.parent.exists()
+    monkeypatch.setattr(candidate_artifact, "_MAX_CANDIDATE_METADATA_BYTES", exact)
+    published = candidate_artifact.publish_candidate_run(root, result, provenance)
+    assert published.summary_path.read_bytes() == expected_summary
+    assert published.provenance_path.read_bytes() == expected_provenance
+    candidate_artifact.load_candidate_run_artifact(root)

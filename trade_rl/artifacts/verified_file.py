@@ -183,7 +183,9 @@ def _open_regular_file_descriptor(source: Path, *, field: str) -> int:
 
 
 @contextmanager
-def open_regular_binary(path: Path, *, field: str) -> Iterator[BinaryIO]:
+def open_regular_binary(
+    path: Path, *, field: str, buffering: int = -1
+) -> Iterator[BinaryIO]:
     """Read a regular file without traversing symlinked directory ancestors."""
 
     source = Path(path)
@@ -196,7 +198,7 @@ def open_regular_binary(path: Path, *, field: str) -> Iterator[BinaryIO]:
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f"{field} must be a regular file")
-        with os.fdopen(descriptor, "rb", closefd=True) as handle:
+        with os.fdopen(descriptor, "rb", buffering=buffering, closefd=True) as handle:
             descriptor = -1
             yield handle
     finally:
@@ -224,8 +226,10 @@ def read_regular_file_snapshot(
     """Read one no-follow regular-file snapshot and detect observed mutation.
 
     Compare the pre-open stat, descriptor, byte count and visible path before
-    returning bytes. Bound concurrent growth to one extra byte. An optional
-    initial-size limit is checked before descriptor open. This is not external
+    returning bytes. Unbuffered reads of at most 1 MiB bound concurrent growth
+    to one extra byte at the descriptor, including the EOF probe. A short
+    chunk is rejected rather than retried. An optional initial-size limit
+    is checked before descriptor open. This is not external
     authenticity or a filesystem transaction.
     Validation, observed mutation and filesystem I/O errors are ValueError,
     distinct from any decoding error in the caller.
@@ -248,16 +252,28 @@ def read_regular_file_snapshot(
         raise ValueError(f"{field} exceeds the {max_bytes}-byte limit")
     expected = _regular_file_identity(inspected)
     try:
-        with open_regular_binary(path, field=field) as handle:
+        # A buffered reader may fetch bytes beyond its requested size.
+        # The raw descriptor budget must include any growth-detection byte.
+        with open_regular_binary(path, field=field, buffering=0) as handle:
             opened = os.fstat(handle.fileno())
             if (
                 not stat.S_ISREG(opened.st_mode)
                 or _regular_file_identity(opened) != expected
             ):
                 raise _RegularFileSnapshotChangedError(changed_error)
-            encoded = handle.read(inspected.st_size + 1)
-            if len(encoded) != inspected.st_size:
-                raise _RegularFileSnapshotChangedError(changed_error)
+            remaining = inspected.st_size
+            chunks: list[bytes] = []
+            while True:
+                limit = min(1024 * 1024, remaining + 1)
+                expected_count = min(remaining, limit)
+                chunk = handle.read(limit)
+                if len(chunk) != expected_count:
+                    raise _RegularFileSnapshotChangedError(changed_error)
+                chunks.append(chunk)
+                remaining -= len(chunk)
+                if limit > expected_count:
+                    break
+            encoded = b"".join(chunks)
             finished = os.fstat(handle.fileno())
             try:
                 visible = os.stat(path, follow_symlinks=False)

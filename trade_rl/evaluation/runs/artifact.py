@@ -22,7 +22,7 @@ from trade_rl._validation import require_sha256
 from trade_rl.artifacts.atomic_write import atomic_rename_directory, atomic_write_bytes
 from trade_rl.artifacts.canonical import freeze_json_value, strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.artifacts.verified_file import file_digest_and_size, read_verified_bytes
+from trade_rl.artifacts.verified_file import read_regular_file_snapshot
 from trade_rl.evaluation.metrics import PerformanceMetrics
 from trade_rl.evaluation.runs.config import LEGACY_DATASET_EXECUTION_OVERLAY
 from trade_rl.evaluation.runs.execute import CandidateRunResult
@@ -88,6 +88,8 @@ _SUPPORTED_RESULT_SCHEMAS = frozenset(
 )
 _ARTIFACT_IDENTITY_SCHEMA = "candidate_run_artifact_identity_v1"
 _REQUIRED_FILES = frozenset({"summary.json", "returns.npz", "provenance.json"})
+# Bound the combined encoded metadata, independently of binary return arrays.
+_MAX_CANDIDATE_METADATA_BYTES = 64 * 1024 * 1024
 
 FileEvidence = tuple[str, int]
 ArtifactFileEvidence = tuple[FileEvidence, FileEvidence, FileEvidence]
@@ -573,16 +575,20 @@ def publish_candidate_run(
     expected_counts = _expected_return_period_counts(summary)
     for key, values in returns.items():
         _validate_return_vector(values, expected_count=expected_counts[key])
+    summary_bytes = _json_bytes(summary)
+    provenance_bytes = _json_bytes(provenance_payload)
+    if len(summary_bytes) + len(provenance_bytes) > _MAX_CANDIDATE_METADATA_BYTES:
+        raise ValueError("candidate metadata exceeds the combined byte limit")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(
         tempfile.mkdtemp(prefix=f".{output.name}.staging-", dir=str(output.parent))
     )
     try:
-        atomic_write_bytes(staging / "summary.json", _json_bytes(summary))
+        atomic_write_bytes(staging / "summary.json", summary_bytes)
         buffer = io.BytesIO()
         np.savez_compressed(buffer, **returns)
         atomic_write_bytes(staging / "returns.npz", buffer.getvalue())
-        atomic_write_bytes(staging / "provenance.json", _json_bytes(provenance_payload))
+        atomic_write_bytes(staging / "provenance.json", provenance_bytes)
         atomic_rename_directory(staging, output)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -623,15 +629,15 @@ def _validate_root(root: Path) -> tuple[Path, Path, Path]:
     return summary_path, returns_path, provenance_path
 
 
-def _verified_bytes(path: Path, *, label: str) -> tuple[bytes, str, int]:
-    digest, size = file_digest_and_size(path, field=f"candidate {label}")
-    payload = read_verified_bytes(
-        path,
-        expected_digest=digest,
-        expected_size_bytes=size,
-        field=f"candidate {label}",
+def _verified_bytes(
+    path: Path, *, label: str, max_bytes: int | None = None
+) -> tuple[bytes, str, int]:
+    # Hash exactly the descriptor-verified bytes consumed by the loader;
+    # an unbounded first hashing pass must not establish the read budget.
+    payload = read_regular_file_snapshot(
+        path, field=f"candidate {label}", max_bytes=max_bytes
     )
-    return payload, digest, size
+    return payload, sha256(payload).hexdigest(), len(payload)
 
 
 def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
@@ -1574,12 +1580,18 @@ def _load_with_evidence(
     artifact_root = Path(root)
     summary_path, returns_path, provenance_path = _validate_root(artifact_root)
 
-    summary_evidence = _verified_bytes(summary_path, label="summary")
-    returns_evidence = _verified_bytes(returns_path, label="returns")
-    provenance_evidence = _verified_bytes(provenance_path, label="provenance")
-    summary_bytes, summary_hash, summary_size = summary_evidence
-    returns_bytes, returns_hash, returns_size = returns_evidence
-    provenance_bytes, provenance_hash, provenance_size = provenance_evidence
+    summary_bytes, summary_hash, summary_size = _verified_bytes(
+        summary_path, label="summary", max_bytes=_MAX_CANDIDATE_METADATA_BYTES
+    )
+    remaining = _MAX_CANDIDATE_METADATA_BYTES - summary_size
+    if remaining <= 0:
+        raise ValueError("candidate metadata exceeds the combined byte limit")
+    provenance_bytes, provenance_hash, provenance_size = _verified_bytes(
+        provenance_path, label="provenance", max_bytes=remaining
+    )
+    returns_bytes, returns_hash, returns_size = _verified_bytes(
+        returns_path, label="returns"
+    )
 
     summary = _read_json_object(summary_bytes, label="summary")
     result_schema = summary.get("schema_version")

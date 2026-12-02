@@ -407,6 +407,21 @@ def _directional_indices(
     minus_values = np.zeros_like(close, dtype=np.float64)
     valid = np.zeros_like(usable, dtype=np.bool_)
     source_start = np.full(len(close), -1, dtype=np.int64)
+    native = (
+        type(period) is int
+        and period > 0
+        and type(close) is np.ndarray
+        and all(
+            type(a) is np.ndarray
+            and a.dtype == np.dtype(np.float64)
+            and a.ndim == 1
+            and a.shape == close.shape
+            for a in (high, low, close)
+        )
+        and type(usable) is np.ndarray
+        and usable.dtype == np.dtype(np.bool_)
+        and usable.shape == close.shape
+    )
     for start, stop in _contiguous_segments(usable):
         size = stop - start
         if size < period:
@@ -414,6 +429,35 @@ def _directional_indices(
         atr, plus_avg, minus_avg = _directional_wilder(
             high[start:stop], low[start:stop], close[start:stop], period
         )
+        # Keep short/very long segments on the scalar route. Only the
+        # independent output ratios are batched; Wilder's recurrence is intact.
+        if native and 8 <= size - period + 1 and size <= 65_536:
+            atr_tail = atr[period - 1 :]
+            plus_tail = plus_avg[period - 1 :]
+            minus_tail = minus_avg[period - 1 :]
+            if (
+                np.isfinite(atr_tail).all()
+                and np.all(atr_tail <= 1e100)
+                and all(
+                    np.isfinite(a).all()
+                    and np.all((a == 0.0) | ((a >= 1e-100) & (a <= 1e100)))
+                    for a in (plus_tail, minus_tail)
+                )
+            ):
+                # All admitted divisions are normal binary64 or exact zero.
+                # No arithmetic is performed for rows the old loop skips.
+                # Finite admission also makes > the complement of <= here.
+                eligible = atr_tail > _EPSILON
+                rows = start + period - 1 + np.flatnonzero(eligible)
+                plus_values[rows] = np.clip(
+                    plus_tail[eligible] / atr_tail[eligible], 0.0, 1.0
+                )
+                minus_values[rows] = np.clip(
+                    minus_tail[eligible] / atr_tail[eligible], 0.0, 1.0
+                )
+                valid[rows] = True
+                source_start[rows] = start
+                continue
         for offset in range(period - 1, size):
             if atr[offset] <= _EPSILON:
                 continue

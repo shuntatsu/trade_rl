@@ -82,15 +82,17 @@ def test_snapshot_io_failure_precedes_json_decode(
             raise fault
 
     @contextmanager
-    def injected_open(path: Path, *, field: str) -> Iterator[object]:
+    def injected_open(
+        path: Path, *, field: str, buffering: int = -1
+    ) -> Iterator[object]:
         if path != target:
-            with real_open(path, field=field) as handle:
+            with real_open(path, field=field, buffering=buffering) as handle:
                 yield handle
             return
         if stage == "open":
             observed.append("open")
             raise fault
-        with real_open(path, field=field) as handle:
+        with real_open(path, field=field, buffering=buffering) as handle:
             yield FaultRead(handle)
 
     monkeypatch.setattr(verified_file, "open_regular_binary", injected_open)

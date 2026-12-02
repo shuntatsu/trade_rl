@@ -305,3 +305,106 @@ def test_comparison_reader_preserves_owner_diagnostic_before_hooks(field, kind):
         if field == "schema_version"
         else f"{field} must be a lowercase SHA-256 digest"
     )
+
+
+class _NestedMappingAlias(dict):
+    def items(self):
+        return {"score": 1}.items()
+
+
+class _NestedMappingTrap(dict):
+    def items(self):
+        raise AssertionError("foreign nested mapping hook")
+
+
+@pytest.mark.parametrize("reader", ["comparison", "analysis"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "list-alias",
+        "list-trap",
+        "mapping-alias",
+        "mapping-trap",
+        "class",
+        "tuple",
+        "key",
+        "cycle",
+    ],
+)
+def test_nested_evidence_reader_requires_native_json_before_hashing(reader, kind):
+    from tests.evaluation.experiments.test_comparison_schema_identity import _comparison
+
+    # Compute the declared digests exclusively from the native wire values.
+    # The malformed object is introduced only after those digests are fixed.
+    native = [2, 5] if kind in {"list-alias", "list-trap", "tuple"} else {"score": 1}
+    if reader == "comparison":
+        payload = _comparison().to_payload()
+        body = {"schema_version": "synthetic-test-only", "nested": {"value": native}}
+        digest = _wire_digest(body)
+        effect = {**body, "analysis_digest": digest}
+        payload.update(factor_effect=effect, factor_effect_digest=digest)
+        target = effect["nested"]
+    else:
+        payload = _binding_payload()
+        analysis = payload["analysis"]
+        analysis["nested"] = {"value": native}
+        analysis["analysis_digest"] = _wire_digest(
+            {k: v for k, v in analysis.items() if k != "analysis_digest"}
+        )
+        payload["analysis_digest"] = _wire_digest(
+            {k: v for k, v in payload.items() if k != "analysis_digest"}
+        )
+        target = analysis["nested"]
+    cycle = []
+    cycle.append(cycle)
+    target["value"] = {
+        "list-alias": lambda: _ListAlias([999]),
+        "list-trap": lambda: _ListTrap(native),
+        "mapping-alias": lambda: _NestedMappingAlias({"score": 999}),
+        "mapping-trap": lambda: _NestedMappingTrap(native),
+        "class": _ClassTrap,
+        "tuple": lambda: (2, 5),
+        "key": lambda: {_SchemaAlias("score", "score"): 1},
+        "cycle": lambda: cycle,
+    }[kind]()
+    with pytest.raises(ArtifactIntegrityError):
+        if reader == "comparison":
+            codec._comparison_from_payload(payload)
+        else:
+            codec._analysis_binding_from_payload(
+                payload, expected_evidence_fingerprint="a" * 64
+            )
+
+
+@pytest.mark.parametrize("reader", ["comparison", "analysis"])
+def test_native_nested_evidence_reader_preserves_wire_identity(reader):
+    from tests.evaluation.experiments.test_comparison_schema_identity import _comparison
+
+    shared = [False, 0, 1.0, -0.0, "", "日本語", None]
+    nested = {"first": shared, "second": shared, "object": {"score": 1}}
+    if reader == "comparison":
+        body = {"schema_version": "synthetic-test-only", "nested": nested}
+        digest = _wire_digest(body)
+        payload = _comparison().to_payload()
+        payload.update(
+            factor_effect={**body, "analysis_digest": digest},
+            factor_effect_digest=digest,
+        )
+        restored = codec._comparison_from_payload(payload)
+        assert _wire_digest(restored.to_payload()) == _wire_digest(payload)
+        assert restored.factor_effect_digest == digest
+    else:
+        payload = _binding_payload()
+        analysis = payload["analysis"]
+        analysis["nested"] = nested
+        analysis["analysis_digest"] = _wire_digest(
+            {k: v for k, v in analysis.items() if k != "analysis_digest"}
+        )
+        payload["analysis_digest"] = _wire_digest(
+            {k: v for k, v in payload.items() if k != "analysis_digest"}
+        )
+        restored = codec._analysis_binding_from_payload(
+            payload, expected_evidence_fingerprint="a" * 64
+        )
+        assert _wire_digest(restored.analysis) == _wire_digest(analysis)
+        assert restored.analysis_digest == payload["analysis_digest"]

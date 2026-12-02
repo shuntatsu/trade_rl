@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
@@ -67,6 +67,62 @@ def _as_dict(value: object, *, field: str) -> dict[str, object]:
     if type(value) is not dict or any(type(key) is not str for key in value):
         raise ArtifactIntegrityError(f"{field} must be a JSON object")
     return cast(dict[str, object], value)
+
+
+def _require_native_json_tree(value: object, *, field: str) -> None:
+    """Admit decoded JSON values before invoking canonical conversion."""
+    pending: list[tuple[int | None, Iterator[object]]] = [(None, iter((value,)))]
+    active: set[int] = set()
+    while pending:
+        owner, children = pending[-1]
+        try:
+            child = next(children)
+        except StopIteration:
+            pending.pop()
+            if owner is not None:
+                active.remove(owner)
+            continue
+        if (
+            child is None
+            or type(child) is bool
+            or type(child) is int
+            or type(child) is float
+            or type(child) is str
+        ):
+            continue
+        if type(child) is dict:
+            if any(type(key) is not str for key in child):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON strings"
+                )
+            descendants = iter(child.values())
+        elif type(child) is list:
+            descendants = iter(child)
+        else:
+            # Inspect actual types, not caller-controlled instance hooks.
+            if issubclass(type(child), str):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON strings"
+                )
+            if issubclass(type(child), (int, float)):
+                raise ContractViolationError(
+                    f"{field} must contain native JSON numbers"
+                )
+            raise ContractViolationError(f"{field} must contain native JSON values")
+        identity = id(child)
+        if identity in active:
+            raise ContractViolationError(f"{field} contains a JSON cycle")
+        active.add(identity)
+        pending.append((identity, descendants))
+
+
+def _comparison_factor_effect_from_payload(value: object) -> dict[str, object]:
+    effect = _as_dict(value, field="factor_effect")
+    # Retain the existing owner-specific embedded reference diagnostic.
+    if type(effect.get("analysis_digest")) is not str:
+        raise ContractViolationError("factor_effect digest reference mismatch")
+    _require_native_json_tree(effect, field="factor_effect")
+    return effect
 
 
 def _as_list(value: object, *, field: str) -> list[object]:
@@ -817,7 +873,9 @@ def _comparison_from_payload(payload: dict[str, object]) -> ExperimentComparison
             baseline_analysis_digest=cast(str, payload["baseline_analysis_digest"]),
             candidate_analysis_digest=cast(str, payload["candidate_analysis_digest"]),
             factor_effect_digest=cast(str, payload["factor_effect_digest"]),
-            factor_effect=_as_dict(payload["factor_effect"], field="factor_effect"),
+            factor_effect=_comparison_factor_effect_from_payload(
+                payload["factor_effect"]
+            ),
             schema_version=cast(str, payload["schema_version"]),
         )
     except ContractViolationError as error:
@@ -1008,6 +1066,10 @@ def _analysis_binding_from_payload(
     if type(analysis_schema) is not str or analysis_schema != _WITHIN_ANALYSIS_SCHEMA:
         raise ArtifactIntegrityError("unsupported within-EvidenceSet analysis schema")
     inner_digest = _as_string(analysis.get("analysis_digest"), field="analysis_digest")
+    try:
+        _require_native_json_tree(analysis, field="analysis")
+    except ContractViolationError as error:
+        raise ArtifactIntegrityError(str(error)) from error
     inner_body = dict(analysis)
     inner_body.pop("analysis_digest", None)
     if content_digest(inner_body) != inner_digest:

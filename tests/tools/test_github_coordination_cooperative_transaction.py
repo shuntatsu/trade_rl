@@ -427,3 +427,277 @@ def test_same_epoch_renewal_persists_exact_lifetime(server):
     assert result["lease_epoch"] == 1
     assert result["lease_timing"] == entry.lease_timing.canonical_payload()
     assert len(server.mutations) == 1
+
+
+def _inspect_journal(g, **changes):
+    args = dict(
+        expected_oid=BEFORE,
+        candidate_oid=AFTER,
+        journal_directory=g.journal.parent,
+    )
+    args.update(changes)
+    return tx.inspect_cooperative_enrollment("token", **args)
+
+
+@pytest.mark.parametrize(
+    "mode,live,stage,classification",
+    [
+        ("", AFTER, "VERIFIED", "AFTER_OBSERVED_UNATTRIBUTED"),
+        ("lost", AFTER, "DISPATCH-INTENT", "AFTER_OBSERVED_UNATTRIBUTED"),
+        ("lost", BEFORE, "DISPATCH-INTENT", "BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"),
+        ("conflict", "f" * 40, "DISPATCH-INTENT", "CONFLICTING_OID_OBSERVED"),
+    ],
+)
+def test_journal_bound_recovery_preserves_observation_limits(
+    server, mode, live, stage, classification
+):
+    import hashlib
+
+    server.mode = mode
+    if mode:
+        with pytest.raises(CASMutationUnconfirmed):
+            _execute(server)
+    else:
+        _execute(server)
+    server.oid = live
+    original = server.journal.read_bytes()
+    calls = len(server.mutations)
+    result = _inspect_journal(server)
+    assert result["schema"] == "cooperative_enrollment_journal_reconciliation_v1"
+    assert result["journal_stage"] == stage
+    assert result["journal_sha256"] == hashlib.sha256(original).hexdigest()
+    assert result["journal_intent_matches_candidate"] is True
+    assert result["classification"] == classification
+    assert result["observed_oid"] == live
+    for name in (
+        "authoritative_registry_established",
+        "task_registry_complete",
+        "lease_reassignment_authorized",
+        "cleanup_authorized",
+        "mutation_attempted",
+        "retry_authorized",
+        "rollback_authorized",
+        "writer_attribution_verified",
+        "transaction_outcome_proven",
+    ):
+        assert result[name] is False
+    assert len(server.mutations) == calls
+    assert server.journal.read_bytes() == original
+
+
+def _write_rows(g, rows):
+    g.journal.write_bytes(
+        b"".join(
+            json.dumps(
+                row, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+            + b"\n"
+            for row in rows
+        )
+    )
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
+def test_journal_prefixes_are_not_permission(server, length):
+    _execute(server)
+    _write_rows(server, _rows(server)[:length])
+    result = _inspect_journal(server)
+    assert result["journal_stage"] == _rows(server)[-1]["stage"]
+    assert result["transaction_outcome_proven"] is False
+    assert result["retry_authorized"] is False
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "empty",
+        "truncated",
+        "duplicate",
+        "noncanonical",
+        "wrong_stage",
+        "dispatch_drift",
+        "ack_drift",
+        "receipt_flag",
+        "receipt_missing",
+        "clock_type",
+        "clock_regression",
+        "extra_key",
+        "bool_epoch",
+        "symlink",
+        "hardlink",
+        "fifo",
+        "public_file",
+        "public_directory",
+        "oversized",
+        "missing",
+    ],
+)
+def test_invalid_enrollment_journal_refuses_before_network(server, problem):
+    _execute(server)
+    rows = _rows(server)
+    if problem == "empty":
+        server.journal.write_bytes(b"")
+    elif problem == "truncated":
+        server.journal.write_bytes(server.journal.read_bytes()[:-1])
+    elif problem == "duplicate":
+        server.journal.write_bytes(
+            server.journal.read_bytes().replace(
+                b'{"after_oid":', b'{"stage":"PREPARED","after_oid":', 1
+            )
+        )
+    elif problem == "noncanonical":
+        server.journal.write_bytes(b" " + server.journal.read_bytes())
+    elif problem == "wrong_stage":
+        rows[1]["stage"] = "VERIFIED"
+        _write_rows(server, rows)
+    elif problem == "dispatch_drift":
+        rows[1]["lease_epoch"] = 2
+        _write_rows(server, rows)
+    elif problem == "ack_drift":
+        rows[2]["mutation_id"] = "other"
+        _write_rows(server, rows)
+    elif problem == "receipt_flag":
+        rows[3]["receipt"]["cleanup_authorized"] = 0
+        _write_rows(server, rows)
+    elif problem == "receipt_missing":
+        del rows[3]["receipt"]["source_readback_verified"]
+        _write_rows(server, rows)
+    elif problem == "clock_type":
+        rows[0]["observed_at_us"] = True
+        _write_rows(server, rows)
+    elif problem == "clock_regression":
+        rows[1]["observed_at_us"] = rows[0]["observed_at_us"] - 1
+        _write_rows(server, rows)
+    elif problem == "extra_key":
+        rows[0]["unknown"] = "foreign"
+        _write_rows(server, rows)
+    elif problem == "bool_epoch":
+        for row in rows[:2]:
+            row["lease_epoch"] = True
+        rows[3]["receipt"]["lease_epoch"] = True
+        _write_rows(server, rows)
+    elif problem in ("symlink", "hardlink"):
+        target = server.journal.with_suffix(".preserved")
+        server.journal.rename(target)
+        if problem == "symlink":
+            server.journal.symlink_to(target)
+        else:
+            os.link(target, server.journal)
+    elif problem == "fifo":
+        server.journal.unlink()
+        os.mkfifo(server.journal, 0o600)
+    elif problem == "public_file":
+        server.journal.chmod(0o644)
+    elif problem == "public_directory":
+        server.journal.parent.chmod(0o755)
+    elif problem == "oversized":
+        server.journal.write_bytes(b"x" * (1024 * 1024 + 1))
+    else:
+        server.journal.unlink()
+    calls = len(server.calls)
+    with pytest.raises((ValueError, OSError)):
+        _inspect_journal(server)
+    assert len(server.calls) == calls
+    assert len(server.mutations) == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("task_id", "foreign-task"),
+        ("task_contract_digest", "a" * 64),
+        ("issue_node_id", "I_foreign"),
+        ("main_sha", "f" * 40),
+        ("lease_head_sha", "f" * 40),
+        ("before_registry_digest", "a" * 64),
+        ("after_registry_digest", "a" * 64),
+    ],
+)
+def test_consistent_but_wrong_local_intent_cannot_match_remote_candidate(
+    server, field, value
+):
+    _execute(server)
+    rows = _rows(server)
+    for row in rows[:2]:
+        row[field] = value
+    rows[3]["receipt"][field] = value
+    _write_rows(server, rows)
+    with pytest.raises(ValueError):
+        _inspect_journal(server)
+    assert len(server.mutations) == 1
+
+
+def test_journal_drift_during_remote_read_is_not_verified(server):
+    _execute(server)
+    original = server.journal.read_bytes()
+
+    def drift(_):
+        server.journal.write_bytes(original + b"\n")
+
+    server.on_after_read = drift
+    with pytest.raises(ValueError):
+        _inspect_journal(server)
+    assert len(server.mutations) == 1
+
+
+def test_journal_replaced_with_identical_bytes_is_drift(server):
+    _execute(server)
+    original = server.journal.read_bytes()
+    replaced = False
+
+    def drift(_):
+        nonlocal replaced
+        if not replaced:
+            replacement = server.journal.with_suffix(".replacement")
+            replacement.write_bytes(original)
+            replacement.chmod(0o600)
+            os.replace(replacement, server.journal)
+            replaced = True
+
+    server.on_after_read = drift
+    with pytest.raises(ValueError, match="changed"):
+        _inspect_journal(server)
+    assert replaced and server.journal.read_bytes() == original
+    assert len(server.mutations) == 1
+
+
+def test_journal_receipt_operation_must_match_canonical_transition(server):
+    _execute(server)
+    rows = _rows(server)
+    rows[-1]["receipt"]["operation"] = "update"
+    _write_rows(server, rows)
+    with pytest.raises(ValueError, match="canonical transition"):
+        _inspect_journal(server)
+    assert len(server.mutations) == 1
+
+
+def test_journal_renewal_time_must_also_be_in_prior_lease(server):
+    from dataclasses import replace
+
+    from tools.agent_repo.coordination.leases import LeaseTiming
+    from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+
+    prior = server.after
+    server.store(BEFORE, prior.canonical_bytes(), [{"sha": "1" * 40}])
+    server.lease = replace(
+        server.lease, last_heartbeat_at=NOW, expires_at=NOW + timedelta(minutes=10)
+    )
+    entry = replace(prior.entries[0], lease_timing=LeaseTiming.from_lease(server.lease))
+    server.after = CoordinatorRegistry(
+        prior.repository, (entry,), schema_version=REGISTRY_V2
+    )
+    server.store(AFTER, server.after.canonical_bytes(), [{"sha": BEFORE}])
+    _execute(server)
+    rows = _rows(server)
+    prior_expiry = prior.entries[0].lease_timing.expires_us
+    assert (
+        entry.lease_timing.heartbeat_us <= prior_expiry < entry.lease_timing.expires_us
+    )
+    # Each observation is inside the candidate lifetime but at the old expiry.
+    for row in rows[:2]:
+        row["observed_at_us"] = prior_expiry
+    rows[-1]["receipt"]["observed_at_us"] = prior_expiry
+    _write_rows(server, rows)
+    with pytest.raises(ValueError, match="prior lease lifetime"):
+        _inspect_journal(server)
+    assert len(server.mutations) == 1

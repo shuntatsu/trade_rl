@@ -217,8 +217,8 @@ def _correlation_from_variances(
     Check the paired shape, retain the original product-before-sqrt rounding,
     and use the canonical covariance reduction. Do not accept cached moments
     across windows or recompute variance from a rounded standard deviation.
-    Only callers holding an unchanged owned pair window may supply the means
-    from its already validated variance computations.
+    Only callers holding unchanged owned pair samples may supply the means
+    from variance computations on the exact same ordered samples.
     """
     if left.shape != right.shape:
         raise ValueError("portable correlation inputs must have identical shape")

@@ -82,3 +82,14 @@ def test_ppo_runtime_requires_actual_credit_seed_study():
     assert "assert len(credit_study) == 1" in job
     assert "credit_study[0].find(tag)" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_credit_experiment_and_failure():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/experiments/test_credit_experiment.py" in job
+    assert '"test_credit_experiment"' in job
+    assert '"test_real_credit_registered_experiment_and_freeze_replayed"' in job
+    assert '"test_real_failed_child_prefix_is_retained_without_selection"' in job
+    assert "assert len(credit_experiment) == 2" in job
+    assert '("skipped", "failure", "error")' in job

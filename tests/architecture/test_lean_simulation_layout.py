@@ -30,6 +30,8 @@ EXPECTED_PACKAGE_FILES = {
         "__init__.py",
         "_values.py",
         "futures.py",
+        "collateral.py",
+        "collateral_conversion.py",
         "isolated.py",
         "isolated_event.py",
         "credit.py",
@@ -212,6 +214,8 @@ def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> Non
     for name in (
         "_values.py",
         "futures.py",
+        "collateral.py",
+        "collateral_conversion.py",
         "isolated.py",
         "isolated_event.py",
         "credit.py",

@@ -539,6 +539,7 @@ class StudyStore:
         _mkdir_study_root_nofollow(self.root)
         self._thread_lock = threading.RLock()
         self._lock_depth = 0
+        self._read_lock_held = False
         self._pending_directories: set[Path] = set()
 
     def _relative_path(self, relative: str | Path) -> Path:
@@ -638,6 +639,10 @@ class StudyStore:
 
         with self._thread_lock:
             _require_no_study_parent_traversal(self.root)
+            if self._read_lock_held:
+                raise InvalidExperimentStateError(
+                    "Cannot acquire Study mutation lock during read-only inspection"
+                )
             if self._lock_depth > 0:
                 self._lock_depth += 1
                 try:
@@ -679,8 +684,19 @@ class StudyStore:
                     _unlock_file(handle)
 
     def publish_json_once(self, relative: str | Path, value: object) -> Path:
-        """Atomically publish canonical JSON without replacing existing evidence."""
+        """Atomically publish canonical JSON without replacing existing evidence.
 
+        Study graph writers must hold mutation_lock. Standalone publication
+        retains its exclusive-link contract without creating a lock file.
+        """
+        with self._thread_lock:
+            if self._read_lock_held:
+                raise InvalidExperimentStateError(
+                    "Cannot publish Study JSON during read-only inspection"
+                )
+            return self._publish_json_once(relative, value)
+
+    def _publish_json_once(self, relative: str | Path, value: object) -> Path:
         target = self._checked_target(relative)
         self._mkdir_checked_parents(target)
         with _pinned_publication_parent(target.parent) as (parent, check_parent):
@@ -780,32 +796,37 @@ class StudyStore:
         return target
 
     @contextmanager
-    def _publication_read_lock(self) -> Iterator[None]:
-        """Coordinate Study JSON readers with directory commit verification.
+    def _publication_read_lock(self, *, blocking: bool = False) -> Iterator[None]:
+        """Hold the publication gate across a complete read scope.
 
-        A nonblocking shared lock rejects same-thread reads through a second
-        Store instance rather than deadlocking against the publisher.
+        Individual JSON reads retain nonblocking POSIX behavior. Whole-Study
+        inspection waits for cooperating writers as before, but shares its
+        lock with other readers. Nested reads reuse the held descriptor.
+        Windows retains its existing exclusive byte-range lock.
         """
 
         with self._thread_lock:
-            if self._lock_depth > 0:
+            if self._lock_depth > 0 or self._read_lock_held:
                 yield
                 return
             with _open_publication_read_lock(self.root) as handle:
                 if os.name == "posix":
                     import fcntl
 
+                    flags = fcntl.LOCK_SH if blocking else fcntl.LOCK_SH | fcntl.LOCK_NB
                     try:
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        fcntl.flock(handle.fileno(), flags)
                     except BlockingIOError as error:
                         raise ArtifactIntegrityError(
                             "Study directory publication is in progress"
                         ) from error
                 else:
                     _lock_file(handle)
+                self._read_lock_held = True
                 try:
                     yield
                 finally:
+                    self._read_lock_held = False
                     _unlock_file(handle)
 
     def read_json(self, relative: str | Path) -> dict[str, object]:

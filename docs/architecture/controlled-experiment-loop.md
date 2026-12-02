@@ -149,6 +149,8 @@ Study作成時にRun Coreの共通resolverでbaseline configを事前解決す�
 
 共通の非空text・SHA-256 digest validatorも組込みの `str` のみを受理し、派生型の真偽値・比較・hash hookを実行する前に拒否する。既存の非空条件・lowercase SHA-256形式・正当なJSON payload/digestは維持する。 Run v1/v2の暗黙のsequential training layoutにも比較前のnative文字列検査を適用し、全Run schemaのlayout、およびStudyのfinal window時刻文字列で派生型のhookを実行しない。正常なlayoutの省略・明示fieldとcanonical ns timestampの既存形式は維持する。これは直接構築/in-memory入力の局所契約であり、全artifact readerや外部sourceの真正性を保証しない。
 
+直接構築するExperimentDecisionのdecided_at、ExperimentFailureのrecorded_at、StudyFreezeのfrozen_atは組込みのtimezone-aware `datetime` に限定し、派生型や型偽装objectの日時変換・型hookを評価する前に拒否する。正当なUTC等価offsetのcanonical時刻とdigestは維持する。任意のcustom tzinfo実装の不変性までは保証しない。
+
 Study lifecycleのin-memory codec readerも、JSON object境界で組込み `dict` と組込み文字列key、配列境界で組込み `list`、非空text境界で組込み `str` を要求する。StudyPlanのschema lookup、field roster比較、列挙、Enum変換、日時parseより先に該当型を検査し、analysis bindingの外側・内側schemaも組込み文字列であることを比較前に確認する。派生objectによるseed/判断/日時/schemaの置換を `ArtifactIntegrityError` として拒否し、正当なJSON・既存schema・canonical digestは維持する。さらにpersisted Comparisonのfactor_effectとanalysis bindingのanalysisは、canonical hash/owner変換より先に入れ子のJSON値を組込みdict/list/str/int/float/bool/nullに限定し、循環参照を拒否する。native共有subtreeは受理し、Comparisonの既存参照digest・文字列・数値診断と直接構築時のcanonical container変換契約を維持する。これは該当codec境界の局所契約であり、任意のin-memory object graphの資源上限、並行変更、外部sourceの真正性やfilesystemの原子性を保証しない。
 
 Runの有限数値validatorおよび同じcodecの数値readerは組込みの `int` / `float` のみを受理し、派生型の数値変換hookを実行する前に拒否する。正常な整数・浮動小数点JSON、有限性、既存の閾値・範囲・canonical digestは維持する。外部callerは数値を明示的に組込み型へ正規化してから渡す。 整数専用readerは組込みの `int` のみを受理する。ネストした `PreTradeRiskConfig` は数値fieldの組込み整数・浮動小数点型を保持し、旧v5〜v7 Run payloadに記録された `1` と `1.0` のcanonical digestを読み戻し時に同一化しない。真偽値・派生数値型は数値fieldでは直接構築時とreaderの両方で拒否し、明示された `emergency_turnover_override` boolean fieldは組込みの `bool` のみを受理し、型偽装hookを呼ばない。
@@ -227,7 +229,7 @@ factorごとに影響しないstrategyのraw returnsを完全一致で検証す�
 
 ## State machine and lineage
 
-Study mutationは`StudyStore.mutation_lock()`でprocess間serializeし、各mutation前にdisk artifactからstateを再構築する。別DBやin-memory pointerをstateの正本にしない。 read-only `inspect_study` も同じmutation lock内でdisk graphを再構築するため、inspectionとmutationが別moduleでもstate authorityはfilesystemのままである。
+Study mutationは`StudyStore.mutation_lock()`でprocess間serializeし、各mutation前にdisk artifactからstateを再構築する。別DBやin-memory pointerをstateの正本にしない。 read-only `inspect_study` は同じlock inodeの読取scopeをdisk graphの再構築全体にわたって保持する。POSIXでは既存lockをO_RDONLYで開き、協調的writerの排他lockが解放されるまで待って共有flockを取得する。別readerとの並行検査は許し、scope内のJSON読取は同じlockを再利用する。同一Storeで共有scopeからmutation lockへのupgradeと直接JSON公開は拒否する。Study graphのwriterはmutation lockを保持する必要があり、独立したwrite-once JSON公開primitiveは従来どおりlock fileを暗黙に作成しない。Windowsの既存排他byte-range lockは維持する。inspectionとmutationが別moduleでもstate authorityはfilesystemのままであり、非協調的なwriterに対する全graphの原子性を保証しない。
 
 ```text
 create_study
@@ -301,7 +303,7 @@ POSIXのdirectory公開前後のdescriptor inventoryは、各regular fileにつ�
 **明示的な同期付きdirectory公開（#1134）**: `StudyStore.publish_directory_once(..., sync_before_return=True)` はLinux・絶対Study rootの直下への公開に限定する。既定値Falseの旧経路は変更しない。呼出側は事前に安定した永続化済みrootとancestor chainを確立し、filesystemとstorageがfsyncを正しく実装する環境を選ぶ。既存のno-follow descriptor inventoryでregular fileをhashした同一FDをfsyncし、子directoryからstaging rootへの順でdirectoryをfsyncする。非置換renameと既存のinode/content再照合が成功した後、同じmutation lock内で保持済みStudy rootのcapabilityからreadable FDを得てfsyncし、root/parent identityを再照合してから返す。rename前のfsync失敗はoperational OSErrorとして拒否し、final nameを公開しない。rename後のroot sync失敗は`PublishedArtifactCleanupError`とし、公開済みbytesを削除・上書きせず、現物の調査なしに再試行しない。旧root作成処理のancestor永続化、非協調的writer、実電源断時のdevice/cache/filesystem保証や異なるOSへの対応を意味しない。process crashの観測も電源断の証明ではない。
 **M2 Study JSON readの非協調的path/内容差替え拒否（#1131、software-only）**: `StudyStore.read_json`は既存のpublication shared lock／no-follow file openに加え、JSONをparseする前にtargetの検査時inode・size・mtime/ctimeと、実際にopenしたFD及びread後のFD／表示pathを照合し、別の正規file inodeへのrename、読取中のin-place変更、あるいはread後のleaf unlinkを拒否する。拒否時は`ArtifactIntegrityError`を保ち、旧Studyのserialized bytes・research decision・publication APIは変更しない。この照合は非協調的writerがすべての時点でpathnameを変更できないこと、同一inodeのABA、全Study JSONの累積byte制限やStudyのatomic publication保証を意味せず、#1131の包括監査は継続する。
 
-POSIXのcommit済みStudy readerは既存の `.mutation.lock` を読取専用descriptorで開き、同じinodeに非blockingの共有flockを取得する。公開writerは従来どおり排他lockを取得する。lock未作成の旧writable rootでは既存のlock作成経路を維持し、既存lockのpermission/type errorからwrite openへfallbackしない。読取専用rootではtrusted writerがlockを事前作成する必要があり、未作成なら読み込みもfail closedとする。Windowsのlocking契約は変更しない。
+POSIXのcommit済みStudy readerは既存の `.mutation.lock` を読取専用descriptorで開き、単独JSON読取では非blockingの共有flockを取得する。`inspect_study` は同じinodeのblocking共有flockを再構築全体にわたって保持する。公開writerは従来どおり排他lockを取得する。lock未作成の旧writable rootでは既存のlock作成経路を維持し、既存lockのpermission/type errorからwrite openへfallbackしない。読取専用rootではtrusted writerがlockを事前作成する必要があり、未作成なら読み込みもfail closedとする。Windowsのlocking契約は変更しない。
 
 強い非協調的writerへの対策は、専用のtrusted publisher UIDとworker UIDをOSで分離し、Study root・staging/target parent・ancestorの名前制御およびlockと公開物へのwrite権限をpublisherだけに与える運用が必要である。workerへの任意のbuilder実行権限やpublisher credentialの共有を許さない。実行identity・ACL・mount namespace/capability等は実際の配備で別途確立・検証する。0700やrootless containerだけでhost上の同一UIDを防げると扱わない。共有lockによるreaderのcommit検証は維持するが、非協調的直接readerの一時可視性、lockを用いたDoS、全graphの原子性、電源断耐性、実配備の権限分離をこのsource変更で保証しない。
 

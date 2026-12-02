@@ -371,3 +371,177 @@ def test_resealed_event_receipt_not_accepted():
             expected_event_digest=t.event_digests[1],
             expected_digest=content_digest(forged),
         )
+
+
+@pytest.mark.parametrize("direction", (1, -1))
+def test_terminal_settlement_retries_next_row_reduce_only_and_reconciles(direction):
+    p, t = _case(third_mark=F(100), last_capacity=F(1), fee=F(1, 100))
+    s = _session(p, t)
+    s = s.reserve(
+        _intent(s.state, direction * 2, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(1, 100),
+    ).advance()[0]
+    before = s.state.account.equity_quote
+    result = s.settle_terminal(price_buffer_rate=F(1, 2))
+    assert result.after.cash_settled
+    assert result.after.state.account.positions[0].quantity == 0
+    assert [step.event.fills[0].quantity for step in result.steps if step.event] == [
+        -direction,
+        -direction,
+    ]
+    # Closing 1 at 100 and 1 at 80: directional P&L, fees, and collateral sales.
+    assert result.reward == (F(-20 * direction) - F(9, 5) - 4) / 500
+    assert result.reward == (result.after.state.account.equity_quote - before) / 500
+    assert result.after.state.account.collateral.quantities == (0, 0)
+    assert s.state.account.positions[0].quantity == direction * 2
+    assert s.settle_terminal(price_buffer_rate=F(1, 2)).payload() == result.payload()
+
+
+def test_terminal_settlement_never_invents_capacity_or_sells_while_exposed():
+    p, t = _case(third_mark=F(100), last_capacity=F(1))
+    s = _session(p, t)
+    s = s.reserve(
+        _intent(s.state, 3, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    ).advance()[0]
+    result = s.settle_terminal(price_buffer_rate=F(1, 2))
+    assert result.after.at_end and not result.after.cash_settled
+    assert result.after.state.account.positions[0].quantity == 1
+    assert result.after.state.account.collateral.quantities == (2, 200)
+    assert not any(step.conversions for step in result.steps)
+
+
+def test_terminal_settlement_cancels_pending_and_consumes_only_current_capacity():
+    p, t = _case()
+    s = _session(p, t)
+    s, _ = s.convert("BTC", F(-1))
+    # One remaining unit of the observed BTC capacity and all owned EUR can sell.
+    s = s.reserve(
+        _intent(s.state, 2),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    )
+    result = s.settle_terminal(price_buffer_rate=F(0))
+    assert result.after.cash_settled
+    assert result.steps[0].cancelled_order_ids == (
+        s.state.order_book.active_orders[0].order_id,
+    )
+    assert [c.quantity_units for c in result.steps[0].conversions] == [-1, -200]
+    assert not any(step.submitted_order_ids for step in result.steps)
+    assert result.reward == -F(3, 500)
+
+
+def test_terminal_settlement_is_causal_and_receipt_verifies():
+    from trade_rl.simulation.stateful.multi_collateral_session import (
+        verify_terminal_settlement,
+    )
+
+    p, a = _case(third_mark=F(100))
+    _, b = _case(third_mark=F(150))
+    sa, sb = _session(p, a), _session(p, b)
+    ra = sa.settle_terminal(price_buffer_rate=F(0))
+    rb = sb.settle_terminal(price_buffer_rate=F(0))
+    assert ra.steps[0].payload() == rb.steps[0].payload()
+    assert verify_terminal_settlement(sa, ra.payload(), expected_digest=ra.digest) == ra
+    forged = ra.payload()
+    forged["reward"] = "100"
+    with pytest.raises(ValueError):
+        verify_terminal_settlement(sa, forged, expected_digest=content_digest(forged))
+    with pytest.raises(ValueError):
+        sa.settle_terminal(price_buffer_rate=F(-1))
+
+
+def test_terminal_settlement_retains_negative_cash_after_all_collateral_sold():
+    p, t = _case(third_mark=F(40))
+    s = _session(p, t)
+    s = s.reserve(
+        _intent(s.state, 16, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    ).advance()[0]
+    s = s.advance()[0]
+    assert s.state.account.positions[0].quantity == 0
+    assert s.state.account.equity_quote < 0
+    result = s.settle_terminal(price_buffer_rate=F(0))
+    assert result.after.at_end and not result.after.cash_settled
+    assert result.after.state.account.collateral.quantities == (0, 0)
+    assert result.after.state.account.wallet_quote == -F(2328, 5)
+    assert result.reward == -F(1, 125)
+
+
+def test_terminal_settlement_respects_remaining_conversion_capacity():
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    p, t = _case()
+    # BTC may be sold only 1/4 unit per row, even at the endpoint.
+    t = MultiCollateralEventTape(
+        tuple(
+            replace(
+                e,
+                collateral=replace(
+                    e.collateral,
+                    prices=(
+                        replace(e.collateral.prices[0], executable_units=F(1, 4)),
+                        e.collateral.prices[1],
+                    ),
+                ),
+            )
+            for e in t.events
+        )
+    )
+    result = _session(p, t).settle_terminal(price_buffer_rate=F(0))
+    assert result.after.at_end and not result.after.cash_settled
+    assert result.after.state.account.collateral.quantities == (1, 0)
+    assert result.reward == -F(3, 500)
+    assert all(step.conversions[0].quantity_units == -F(1, 4) for step in result.steps)
+    # Retrying the last row cannot refresh already-used market capacity.
+    retry = result.after.settle_terminal(price_buffer_rate=F(0))
+    assert retry.after == result.after and retry.reward == 0
+
+
+def test_terminal_settlement_rejects_adverse_price_then_retries_without_phantom_fee():
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    p, t = _case(third_mark=F(100), fee=F(1, 100))
+    adverse = replace(
+        t.events[2], rows=(replace(t.events[2].rows[0], buy_price=F(200)),)
+    )
+    t = MultiCollateralEventTape((t.events[0], t.events[1], adverse, t.events[3]))
+    s = _session(p, t)
+    s = s.reserve(
+        _intent(s.state, -2, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(1, 100),
+    ).advance()[0]
+    r = s.settle_terminal(price_buffer_rate=F(0))
+    rejected = r.steps[0].event
+    assert rejected.fills[0].outcome == "reservation_ceiling"
+    assert rejected.fills[0].fee_quote == rejected.fills[0].quantity == 0
+    assert rejected.remaining_capacity == (16,)
+    assert r.steps[1].event.fills[0].quantity == 2
+    assert r.after.cash_settled
+    assert r.reward == (40 - F(8, 5) - 4) / 500
+
+
+def test_terminal_settlement_nonpositive_equity_does_not_forge_order_decision():
+    p, t = _case(third_mark=F(40), last_capacity=F(1))
+    s = _session(p, t)
+    s = s.reserve(
+        _intent(s.state, 16, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    ).advance()[0]
+    s = s.advance()[0]
+    assert s.state.account.equity_quote < 0
+    assert s.state.account.positions[0].quantity == 15
+    result = s.settle_terminal(price_buffer_rate=F(1))
+    assert result.after.at_end and not result.after.cash_settled
+    assert result.steps[0].submitted_order_ids == ()
+    assert result.steps[0].event.liquidation is not None
+    assert result.after.state.account.positions[0].quantity == 14

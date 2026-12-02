@@ -202,3 +202,23 @@ def test_dataset_field_projection_and_unsupported_economics_fail_closed(
     a, p, t = _publish(tmp_path / "dataset", **changes)
     with pytest.raises(ValueError):
         _open(a, p, t)
+
+
+def test_published_terminal_settlement_preserves_artifact_pin_and_replays(tmp_path):
+    from trade_rl.simulation.stateful.multi_collateral_session import (
+        verify_terminal_settlement,
+    )
+
+    a, p, t = _publish(tmp_path / "dataset")
+    s = _open(a, p, t)
+    s = s.reserve(
+        _intent(s.state, 1), price_ceiling=F(100), fee_rate_ceiling=F(0)
+    ).advance()[0]
+    result = s.settle_terminal(price_buffer_rate=F(0))
+    assert result.after.cash_settled
+    assert result.after.published_dataset_artifact_digest == a.artifact_digest
+    assert result.after.state.account.wallet_quote == F(4659, 10)
+    assert (
+        verify_terminal_settlement(s, result.payload(), expected_digest=result.digest)
+        == result
+    )

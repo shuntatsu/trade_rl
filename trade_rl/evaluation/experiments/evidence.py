@@ -800,7 +800,7 @@ def _read_manifest(root: Path) -> dict[str, object]:
         raise ArtifactIntegrityError(str(error)) from error
     try:
         raw = strict_json_loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ArtifactIntegrityError("EvidenceSet manifest is malformed") from error
     except ValueError as error:
         raise ArtifactIntegrityError(f"EvidenceSet manifest JSON: {error}") from error

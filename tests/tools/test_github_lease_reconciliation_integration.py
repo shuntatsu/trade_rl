@@ -27,7 +27,9 @@ REF = "c" * 40
 NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 
 
-def _actual_inputs() -> tuple[RegistryRefSnapshot, LeaseRecord, dict[str, object]]:
+def _actual_inputs(
+    *, pulls: list[object] | None = None
+) -> tuple[RegistryRefSnapshot, LeaseRecord, dict[str, object]]:
     branch = lease_branch_name(TASK, 1, "agent-a")
     lease = LeaseRecord(
         task_id=TASK,
@@ -85,7 +87,7 @@ def _actual_inputs() -> tuple[RegistryRefSnapshot, LeaseRecord, dict[str, object
             )
 
         def open_pulls(self) -> list[object]:
-            return []
+            return [] if pulls is None else pulls
 
         def open_issues(self) -> list[object]:
             return [
@@ -288,3 +290,41 @@ def test_native_producer_observations_with_jobs_and_artifacts_still_hold(
             artifacts=[artifacts],
             now=NOW,
         )
+
+
+def test_expired_lease_used_as_pr_base_is_observed_by_real_inventory() -> None:
+    # The PR base SHA is historical, not necessarily the current branch tip.
+    branch = lease_branch_name(TASK, 1, "agent-a")
+    pr = {
+        "number": 17,
+        "head": {
+            "ref": "feature/fork",
+            "sha": "f" * 40,
+            "repo": {"full_name": "another/fork"},
+        },
+        "base": {"ref": branch, "sha": BASE, "repo": {"full_name": REPOSITORY}},
+    }
+    snapshot, lease, inventory = _actual_inputs(pulls=[pr])
+    assert inventory["pull_requests"] == [
+        {
+            "number": 17,
+            "head_ref": None,
+            "head_sha": "f" * 40,
+            "base": branch,
+            "base_sha": BASE,
+            "relation_to_main": "not_checked",
+        }
+    ]
+    result = inspect_expired_lease_evidence(
+        snapshot,
+        lease,
+        inventory,
+        expected_main_sha=BASE,
+        attempts=[],
+        artifacts=[],
+        now=NOW,
+    )
+    assert result["decision"] == "HOLD"
+    assert result["observed_open_pr_numbers"] == [17]
+    assert result["lease_reassignment_authorized"] is False
+    assert result["cleanup_authorized"] is False

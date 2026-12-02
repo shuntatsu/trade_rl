@@ -495,6 +495,8 @@ portfolio/pretrade/emergencyのhard safety・feasibilityを持つ。`PortfolioRi
 
 execution/accountingの経済正本と、order/stateful/target/diagnosticsを持つ。strategy/evaluationから独立することで、同じexecution semanticsを複数研究候補で共有できる。
 
+`margin.py` is the pure, opt-in strict cross initial/maintenance margin numeric authority. It has no BookState/order/venue or upper-layer dependency; order admission uses the projected account, and accounting uses the exact proposed fill before commit. Execution handles maintenance and costed settlement. The existing simulation facade remains unchanged. See [strict cross margin](lean-core.md#opt-in-strict-cross-initial-margin-m1).
+
 `objectives/` は新規Study向けのpureな `CapitalContract`、`ObjectiveContract`、
 `FinancialClockContract`、`CalendarMonthFinancialClockContract`、`SessionFinancialClockContract`、`BoundObjectiveClock` と固定資本の
 `net_equity_increment` を所有する。値を受け取ってobjective identityを宣言するだけで、

@@ -30,6 +30,7 @@ from trade_rl.evaluation.replay import (
 )
 from trade_rl.risk.pretrade import PreTradeRisk
 from trade_rl.simulation.execution import ExecutionCostConfig
+from trade_rl.simulation.margin import STRICT_CROSS_MARGIN
 from trade_rl.simulation.stateful.execution import (
     _require_close_assigned_linear_funding_rows,
 )
@@ -382,8 +383,9 @@ def run_clocked_native_portfolio_replay(
     per fine row, explicit price-rate products and identity-bound borrow
     inputs. Funding applies after the row's open fills, never before them.
     This is a declared discrete linear model, not exchange-specific event
-    timing, leverage or provider admission. Both modes require deterministic
-    unlevered MARKET and previous-bar capacity. The default refuses additional
+    timing or provider admission. Both modes require deterministic MARKET and
+    previous-bar capacity. Explicit cross_strict linear carry supports leverage
+    without pending continuation; legacy and strict Spot remain unlevered. The default refuses additional
     latency and partial-fill carry. Explicit continue_pending_orders=True
     admits cross-margin fine-bar latency and pending MARKET residuals using
     the shared no-new-intent transition; the coarse policy is not recalled.
@@ -416,15 +418,22 @@ def run_clocked_native_portfolio_replay(
         or (strict_spot and execution_cost.allow_short)
         or (
             (not strict_spot or continue_pending_orders)
-            and execution_cost.margin_mode != "cross"
+            and execution_cost.margin_mode not in {"cross", STRICT_CROSS_MARGIN}
         )
-        or execution_cost.max_leverage > 1.0
+        or (
+            execution_cost.margin_mode == STRICT_CROSS_MARGIN
+            and (strict_spot or continue_pending_orders)
+        )
+        or (
+            execution_cost.max_leverage > 1.0
+            and execution_cost.margin_mode != STRICT_CROSS_MARGIN
+        )
         or execution_cost.collateral_haircut != 1.0
         or execution_cost.slippage_std != 0.0
         or execution_cost.tail_slippage_probability != 0.0
     ):
         raise ValueError(
-            "scheduled replay requires deterministic unlevered MARKET; pending carry requires explicit opt-in; "
+            "scheduled replay requires deterministic MARKET (unlevered or explicit cross_strict linear carry); pending carry requires explicit unlevered opt-in; "
             "strict spot is long-only and linear carry requires cross margin"
         )
     if type(dataset) is not MarketDataset:

@@ -719,7 +719,8 @@ def run_single_symbol_replay(
         execution_observer=observe_execution,
     )
     risk_controller = risk or PreTradeRisk.default_for_execution(
-        max_leverage=executor.cost.max_leverage
+        max_leverage=executor.cost.max_leverage,
+        allow_leverage=executor.initial_margin_policy is not None,
     )
     _validate_risk_execution_compatibility(risk_controller, executor)
     current_intent = PositionIntent.FLAT
@@ -1217,7 +1218,8 @@ def _run_shared_cash_replay_core(
             execution_observer=retain_latest_execution_observation,
         )
         risk_controller = risk or PreTradeRisk.default_for_execution(
-            max_leverage=executor.cost.max_leverage
+            max_leverage=executor.cost.max_leverage,
+            allow_leverage=executor.initial_margin_policy is not None,
         )
         _validate_risk_execution_compatibility(risk_controller, executor)
         execution_policy_digest = executor.execution_policy_digest

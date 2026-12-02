@@ -15,6 +15,7 @@ EXPECTED_ROOT_FILES = {
     "capacity_reference.py",
     "execution.py",
     "liquidity.py",
+    "margin.py",
     "native_transition.py",
     "quantities.py",
     "terminal_residual.py",
@@ -166,3 +167,20 @@ def test_simulation_tree_has_no_retired_private_imports_or_upward_dependencies()
         if invalid:
             offenders.append((str(path.relative_to(ROOT)), invalid))
     assert offenders == []
+
+
+def test_margin_policy_is_an_independent_numeric_authority() -> None:
+    imports = _imported_modules(SIMULATION / "margin.py")
+    assert not any(
+        name.startswith(
+            (
+                "trade_rl.simulation.",
+                "trade_rl.strategies",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.risk",
+                "trade_rl.data",
+            )
+        )
+        for name in imports
+    )

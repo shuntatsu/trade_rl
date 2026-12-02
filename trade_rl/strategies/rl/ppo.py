@@ -328,7 +328,8 @@ class PPOTradingEnv(gym.Env):
         )
         self.risk = (
             PreTradeRisk.default_for_execution(
-                max_leverage=self.executor.cost.max_leverage
+                max_leverage=self.executor.cost.max_leverage,
+                allow_leverage=self.executor.initial_margin_policy is not None,
             )
             if self.risk_config is None
             else PreTradeRisk(self.risk_config)
@@ -441,10 +442,15 @@ class PPOTradingEnv(gym.Env):
         self.executor.reset_random_state(execution_seed)
         self.risk = (
             PreTradeRisk.default_for_execution(
-                max_leverage=self.executor.cost.max_leverage
+                max_leverage=self.executor.cost.max_leverage,
+                allow_leverage=self.executor.initial_margin_policy is not None,
             )
             if self.risk_config is None
             else PreTradeRisk(self.risk_config)
+        )
+        self._default_risk_weight_limit = min(
+            self.risk.config.max_gross,
+            self.risk.config.max_abs_weight,
         )
         self.book = self._initial_book()
         self.current_intent = PositionIntent.FLAT

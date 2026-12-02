@@ -129,6 +129,7 @@ class StatefulOrderTransitionProcessor:
             expected_execution_policy_digest=executor.execution_policy_digest,
             allow_short=executor.cost.allow_short,
             max_leverage=executor.cost.max_leverage,
+            margin_policy=executor.initial_margin_policy,
         )
 
     def prepare_orders(

@@ -538,14 +538,15 @@ class HyperliquidFrozenPolicy:
         )
 
 
-def load_hyperliquid_ppo_bundle(
+def _verify_bundle_inputs(
     root: Path,
     *,
     expected_digest: str,
     training_env: HyperliquidPortfolioGymEnv,
     evaluation_env: HyperliquidPortfolioGymEnv,
     expected_evaluation_digest: str,
-) -> HyperliquidFrozenPolicy:
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> tuple[dict[str, Any], SharedPortfolioPPOConfig, str, int]:
     """Verify both contexts and replay the training journal before deserialization."""
     _pin(expected_digest, field="manifest")
     _pinned_env(evaluation_env, expected_evaluation_digest)
@@ -601,6 +602,14 @@ def load_hyperliquid_ppo_bundle(
     except TypeError as error:
         raise ValueError("invalid product PPO training config") from error
     _bounded_config(config)
+    if expected_training_config is not None:
+        _bounded_config(expected_training_config)
+        if canonical_json_bytes(asdict(config)) != canonical_json_bytes(
+            asdict(expected_training_config)
+        ):
+            raise ValueError(
+                "product PPO training config differs from registered seed contract"
+            )
     if canonical_json_bytes(asdict(config)) != canonical_json_bytes(manifest["config"]):
         raise ValueError("product PPO config is not canonical")
     if (
@@ -618,6 +627,57 @@ def load_hyperliquid_ppo_bundle(
         raise ValueError("product PPO source/runtime differs from trained contract")
     _verify_journal(root, manifest, training_env, config)
     digest, size = _member_contract(manifest["policy"], max_bytes=_MAX_CHECKPOINT)
+    return manifest, config, digest, size
+
+
+def verify_hyperliquid_ppo_bundle_inputs(
+    root: Path,
+    *,
+    expected_digest: str,
+    training_env: HyperliquidPortfolioGymEnv,
+    evaluation_env: HyperliquidPortfolioGymEnv,
+    expected_evaluation_digest: str,
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> None:
+    """Verify registered bundle inputs without deserializing the model."""
+    root = Path(root)
+    _, _, digest, size = _verify_bundle_inputs(
+        root,
+        expected_digest=expected_digest,
+        training_env=training_env,
+        evaluation_env=evaluation_env,
+        expected_evaluation_digest=expected_evaluation_digest,
+        expected_training_config=expected_training_config,
+    )
+    with verified_private_copy(
+        root / "policy.zip",
+        expected_digest=digest,
+        expected_size_bytes=size,
+        field="product PPO policy",
+        filename="policy.zip",
+    ):
+        pass
+
+
+def load_hyperliquid_ppo_bundle(
+    root: Path,
+    *,
+    expected_digest: str,
+    training_env: HyperliquidPortfolioGymEnv,
+    evaluation_env: HyperliquidPortfolioGymEnv,
+    expected_evaluation_digest: str,
+    expected_training_config: SharedPortfolioPPOConfig | None = None,
+) -> HyperliquidFrozenPolicy:
+    """Verify contexts and replay the journal before model deserialization."""
+    root = Path(root)
+    manifest, config, digest, size = _verify_bundle_inputs(
+        root,
+        expected_digest=expected_digest,
+        training_env=training_env,
+        evaluation_env=evaluation_env,
+        expected_evaluation_digest=expected_evaluation_digest,
+        expected_training_config=expected_training_config,
+    )
     with verified_private_copy(
         root / "policy.zip",
         expected_digest=digest,

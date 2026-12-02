@@ -26,6 +26,11 @@ from trade_rl.simulation.execution import (
     _preflight_native_learning_execution_window,
     _preflight_session_execution_window,
 )
+from trade_rl.simulation.margin import (
+    STRICT_CROSS_MARGIN,
+    CrossMarginPolicy,
+    FixedMarginSchedule,
+)
 from trade_rl.simulation.native_transition import _require_risk_execution_limits
 from trade_rl.simulation.objectives.binding import BoundObjectiveClock
 from trade_rl.simulation.objectives.clock import (
@@ -132,6 +137,7 @@ class SharedPortfolioGymEnv(gym.Env):
         native_calendar_month_linear_carry: bool = False,
         native_session_linear_carry: bool = False,
         exposure_action_grid: ExposureActionGrid | None = None,
+        margin_schedule: FixedMarginSchedule | None = None,
         execution_observer: Callable[[StatefulExecutionObservation], None]
         | None = None,
     ) -> None:
@@ -228,6 +234,22 @@ class SharedPortfolioGymEnv(gym.Env):
             dataset
             if dataset.native_clock is not None or self._session_elapsed_mode
             else None
+        )
+        if (
+            margin_schedule is not None
+            and type(margin_schedule) is not FixedMarginSchedule
+        ):
+            raise ValueError("margin schedule must be native")
+        self._margin_schedule = margin_schedule
+        if margin_schedule is not None:
+            # A native in-memory table may be larger than the persisted roster
+            # contract. Refuse it before reset rather than creating an
+            # unpublishable training attempt.
+            FixedMarginSchedule.from_payload(
+                margin_schedule.payload(), expected_digest=margin_schedule.digest
+            )
+        self._tiered_context = (
+            self._tiered_context_identity() if margin_schedule is not None else None
         )
         self._validate_native_learning_window()
         n_symbols = dataset.n_symbols
@@ -333,6 +355,83 @@ class SharedPortfolioGymEnv(gym.Env):
             )
         ):
             raise ValueError("dynamic exposure action space differs from its grid")
+
+    @property
+    def margin_schedule(self) -> FixedMarginSchedule | None:
+        return self._margin_schedule
+
+    @property
+    def margin_schedule_digest(self) -> str | None:
+        return None if self.margin_schedule is None else self.margin_schedule.digest
+
+    def _tiered_context_identity(self) -> tuple[object, ...]:
+        return (
+            self.dataset,
+            self.bound,
+            self.execution_cost,
+            self.risk_config,
+            self.market_order_profile,
+            self.target_abs_weights,
+            self.exposure_action_grid,
+            self.margin_schedule,
+            self.start_index,
+            self.stop_index,
+            self.initial_capital,
+            self.native_fixed_linear_carry,
+            self.native_calendar_month_linear_carry,
+            self.native_session_linear_carry,
+        )
+
+    def _require_margin_schedule_binding(self) -> None:
+        schedule = self.margin_schedule
+        original = self._tiered_context
+        if original is None:
+            if schedule is not None:
+                raise ValueError("margin schedule cannot be enabled after construction")
+            return
+        if any(
+            a is not b
+            for a, b in zip(self._tiered_context_identity(), original, strict=True)
+        ):
+            raise ValueError("margin schedule context changed after construction")
+        if (
+            type(schedule) is not FixedMarginSchedule
+            or not self.dataset.identity_verified
+        ):
+            raise ValueError(
+                "margin schedule requires a native schedule and verified Dataset"
+            )
+        if self.execution_cost.margin_mode != STRICT_CROSS_MARGIN:
+            raise ValueError("margin schedule requires cross_strict")
+        if schedule.quote_currency != self.bound.objective.capital.currency:
+            raise ValueError("margin schedule quote currency differs from objective")
+        schedule.require_dataset(
+            dataset_id=self.dataset.dataset_id,
+            symbols=self.dataset.symbols,
+            first_ns=int(self.dataset.timestamps[0].astype(np.int64)),
+            last_ns=int(self.dataset.timestamps[-1].astype(np.int64)),
+        )
+        CrossMarginPolicy(
+            self.execution_cost.max_leverage,
+            self.execution_cost.maintenance_margin_rate,
+            self.execution_cost.collateral_haircut,
+            schedule=schedule,
+        )
+        _require_risk_execution_limits(
+            self.risk_config, float(self.execution_cost.max_leverage)
+        )
+        space = getattr(self, "action_space", None)
+        if space is not None and (
+            type(space) is not spaces.MultiDiscrete
+            or space.dtype != np.dtype(np.int64)
+            or not np.array_equal(
+                space.nvec, np.asarray(self.action_counts, dtype=np.int64)
+            )
+            or not np.array_equal(
+                space.start, np.zeros(self.dataset.n_symbols, dtype=np.int64)
+            )
+        ):
+            raise ValueError("tiered margin action space differs from contract")
 
     @property
     def native_fixed_linear_carry(self) -> bool:
@@ -445,6 +544,7 @@ class SharedPortfolioGymEnv(gym.Env):
         # Gym environment's configuration attributes are mutable.
         self._require_native_execution_binding()
         self._require_exposure_action_binding()
+        self._require_margin_schedule_binding()
         clock = self.bound.clock
         if self._session_elapsed_mode != isinstance(
             clock, SessionFinancialClockContract
@@ -554,6 +654,7 @@ class SharedPortfolioGymEnv(gym.Env):
             execution_cost=self.execution_cost,
             risk=PreTradeRisk(self.risk_config),
             market_order_profile=self.market_order_profile,
+            margin_schedule=self.margin_schedule,
             settle_terminal_position=True,
             strict_spot_cash=self._session_elapsed_mode
             and not self.native_session_linear_carry,
@@ -760,6 +861,7 @@ class SharedPortfolioGymEnv(gym.Env):
 
     def _validated_action(self, action: object) -> tuple[int, ...]:
         self._require_exposure_action_binding()
+        self._require_margin_schedule_binding()
         grid = self.exposure_action_grid
         if grid is not None:
             return grid.decode(action)

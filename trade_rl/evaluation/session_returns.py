@@ -23,6 +23,7 @@ from trade_rl.simulation.execution import (
     ExecutionCostConfig,
     _preflight_session_execution_window,
 )
+from trade_rl.simulation.margin import FixedMarginSchedule
 from trade_rl.strategies.portfolio import PortfolioPolicy
 
 SESSION_ELAPSED_RETURN_SCHEMA = "session_elapsed_return_series_v1"
@@ -159,6 +160,7 @@ def run_session_elapsed_portfolio_replay(
     execution_cost: ExecutionCostConfig,
     risk: PreTradeRisk | None = None,
     native_session_linear_carry: bool = False,
+    margin_schedule: FixedMarginSchedule | None = None,
 ) -> SharedCashPortfolioReplayResult:
     """Replay a caller-pinned session grid, returning duration-bound evidence.
 
@@ -200,6 +202,7 @@ def run_session_elapsed_portfolio_replay(
         initial_capital=initial_capital,
         execution_cost=execution_cost,
         risk=risk,
+        margin_schedule=margin_schedule,
         settle_terminal_position=True,
         strict_spot_cash=not native_session_linear_carry,
         native_session_linear_carry=native_session_linear_carry,

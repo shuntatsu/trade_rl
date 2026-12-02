@@ -181,6 +181,11 @@ def create_portfolio_scenario_runtime_binding_v2(
             "dynamic exposure scenario inference requires a new scenario schema"
         )
 
+    if runtime_env.margin_schedule is not None or "margin_schedule" in financial:
+        raise ValueError(
+            "tiered margin scenario inference requires a new scenario schema"
+        )
+
     declared_base_cost = to_json_value(scenario.base_execution_cost)
     declared_runtime_cost = to_json_value(scenario.runtime_execution_cost)
     if (

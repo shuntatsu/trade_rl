@@ -121,6 +121,9 @@ def _environment_context(env: SharedPortfolioGymEnv) -> dict[str, object]:
     }
     if env.exposure_action_grid is not None:
         payload["exposure_action_grid"] = env.exposure_action_grid.payload()
+    if env.margin_schedule is not None:
+        payload["margin_schedule"] = env.margin_schedule.payload()
+        payload["margin_schedule_digest"] = env.margin_schedule.digest
     return payload
 
 

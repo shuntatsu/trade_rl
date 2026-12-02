@@ -370,8 +370,23 @@ def _risk_payload(config: PreTradeRiskConfig) -> dict[str, object]:
     return asdict(config)
 
 
-def _execution_payload(config: ExecutionCostConfig) -> dict[str, object]:
-    return asdict(config)
+def _execution_context_payload(
+    cost_payload: dict[str, object], margin_schedule_digest: str | None
+) -> dict[str, object]:
+    if margin_schedule_digest is None:
+        return cost_payload
+    require_sha256(margin_schedule_digest, field="margin schedule digest")
+    return {
+        "schema_version": "tiered_portfolio_execution_context_v1",
+        "execution_cost": cost_payload,
+        "margin_schedule_digest": margin_schedule_digest,
+    }
+
+
+def _execution_payload(
+    config: ExecutionCostConfig, *, margin_schedule_digest: str | None = None
+) -> dict[str, object]:
+    return _execution_context_payload(asdict(config), margin_schedule_digest)
 
 
 def _matches_output_layout(value: object) -> bool:
@@ -677,11 +692,17 @@ class PortfolioObservationRuntimeBinding:
             != transform.native_interval_seconds
             or _digest(_risk_payload(runtime_env.risk_config))
             != transform.risk_config_digest
-            or _digest(_execution_payload(runtime_env.execution_cost))
+            or _digest(
+                _execution_payload(
+                    runtime_env.execution_cost,
+                    margin_schedule_digest=runtime_env.margin_schedule_digest,
+                )
+            )
             != transform.execution_config_digest
             or profile_digest != transform.market_order_profile_digest
         ):
             raise ValueError("runtime environment differs from fitted context")
+        runtime_env._require_margin_schedule_binding()
         if runtime_env.start_index < transform.stop_index:
             raise ValueError("runtime must begin at or after the training stop")
 
@@ -1338,6 +1359,7 @@ class PortfolioObservationTransform:
     def validate_environment(self, env: SharedPortfolioGymEnv) -> None:
         if not isinstance(env, SharedPortfolioGymEnv):
             raise TypeError("environment must be SharedPortfolioGymEnv")
+        env._require_margin_schedule_binding()
         if self.session_boundaries_ns != _session_clock_boundaries(env.bound):
             raise ValueError("session transform boundaries differ from the environment")
         if self.session_open_ns != _session_clock_opens(env.bound):
@@ -1392,7 +1414,12 @@ class PortfolioObservationTransform:
             or env.bound.clock.economic_horizon_seconds != self.economic_horizon_seconds
             or env.bound.clock.decision_interval_seconds != self.native_interval_seconds
             or _digest(_risk_payload(env.risk_config)) != self.risk_config_digest
-            or _digest(_execution_payload(env.execution_cost))
+            or _digest(
+                _execution_payload(
+                    env.execution_cost,
+                    margin_schedule_digest=env.margin_schedule_digest,
+                )
+            )
             != self.execution_config_digest
             or profile_digest != self.market_order_profile_digest
         ):
@@ -1932,7 +1959,8 @@ def fit_portfolio_observation_transform(
     if not isinstance(env, SharedPortfolioGymEnv):
         raise TypeError("env must be a SharedPortfolioGymEnv")
     if (
-        env.native_fixed_linear_carry
+        env.margin_schedule is not None
+        or env.native_fixed_linear_carry
         or env.native_calendar_month_linear_carry
         or env.bound.clock.decision_interval_seconds is None
     ):
@@ -1992,7 +2020,11 @@ def fit_portfolio_observation_transform(
         economic_horizon_seconds=env.bound.clock.economic_horizon_seconds,
         native_interval_seconds=env.bound.clock.decision_interval_seconds,
         risk_config_digest=_digest(_risk_payload(env.risk_config)),
-        execution_config_digest=_digest(_execution_payload(env.execution_cost)),
+        execution_config_digest=_digest(
+            _execution_payload(
+                env.execution_cost, margin_schedule_digest=env.margin_schedule_digest
+            )
+        ),
         market_order_profile_digest=None if profile is None else profile.digest,
         local_normalizer=local,
         global_mean=tuple(means),

@@ -30,6 +30,7 @@ from trade_rl.strategies.rl.portfolio_inference_bundle import (
     _VARIABLE_SESSION_TRAINING_CONTEXT_SCHEMA,
     _dynamic_context_schema,
     _space_descriptor,
+    _tiered_context_schema,
     capture_portfolio_source_runtime,
 )
 from trade_rl.strategies.rl.portfolio_policy_sample_journal import (
@@ -580,6 +581,9 @@ def _context_payload(
     }
     if env.exposure_action_grid is not None:
         payload["exposure_action_grid"] = env.exposure_action_grid.payload()
+    if env.margin_schedule is not None:
+        payload["margin_schedule"] = env.margin_schedule.payload()
+        payload["margin_schedule_digest"] = env.margin_schedule.digest
     return payload
 
 
@@ -689,7 +693,12 @@ def _training_declarations(
             "ppo_seed": config.ppo_seed,
         },
         "observed_source_runtime": (
-            capture_portfolio_source_runtime(dynamic_exposure=True)
+            capture_portfolio_source_runtime(
+                dynamic_exposure=env.exposure_action_grid is not None,
+                tiered_margin=True,
+            )
+            if env.margin_schedule is not None
+            else capture_portfolio_source_runtime(dynamic_exposure=True)
             if env.exposure_action_grid is not None
             else capture_portfolio_source_runtime()
         ),
@@ -706,6 +715,14 @@ def _training_declarations(
         financial["exposure_action_grid"] = grid.payload()
         layout["exposure_action_grid"] = grid.payload()
         layout["action_codes"] = [list(range(n)) for n in grid.action_counts]
+    if env.margin_schedule is not None:
+        training_context["schema"] = _tiered_context_schema(
+            cast(str, training_context["schema"])
+        )
+        financial = cast(dict[str, object], training_context["financial_context"])
+        financial["margin_schedule"] = env.margin_schedule.payload()
+        financial["margin_schedule_digest"] = env.margin_schedule.digest
+
     manifest = {
         "schema": PORTFOLIO_PPO_TRAINING_SCHEMA,
         "status": "started",

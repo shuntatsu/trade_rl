@@ -23,6 +23,11 @@ from trade_rl.artifacts.verified_file import (
     open_regular_binary,
     verified_private_copy,
 )
+from trade_rl.simulation.margin import (
+    STRICT_CROSS_MARGIN,
+    CrossMarginPolicy,
+    FixedMarginSchedule,
+)
 from trade_rl.simulation.objectives.binding import BoundObjectiveClock
 from trade_rl.simulation.objectives.clock import (
     CalendarMonthFinancialClockContract,
@@ -45,6 +50,7 @@ from trade_rl.strategies.rl.portfolio_transform import (
     PortfolioObservationRuntimeBinding,
     PortfolioObservationTransform,
     _datetime_ns,
+    _execution_context_payload,
     _native_timestamp_ns_after,
     _session_clock_boundaries,
     _session_clock_opens,
@@ -123,6 +129,10 @@ _DYNAMIC_CONTEXT_SCHEMAS = {
     base.removesuffix("_v1") + "_dynamic_exposure_v1": base
     for base in _CLOCK_CONTEXT_SCHEMAS
 }
+_TIERED_CONTEXT_SCHEMAS = {
+    base.removesuffix("_v1") + "_tiered_margin_v1": base
+    for base in (*_CLOCK_CONTEXT_SCHEMAS, *_DYNAMIC_CONTEXT_SCHEMAS)
+}
 _DYNAMIC_SOURCE_MODULES = (
     *_SOURCE_MODULES,
     "trade_rl.simulation.margin",
@@ -131,6 +141,30 @@ _DYNAMIC_SOURCE_MODULES = (
     "trade_rl.simulation.terminal_residual",
 )
 _DYNAMIC_SOURCE_SCOPE = _SOURCE_SCOPE + "; dynamic exposure margin/order owners"
+_TIERED_SOURCE_SCOPE = _SOURCE_SCOPE + "; tiered margin/order owners"
+
+
+def _tiered_context_schema(base: str) -> str:
+    if base not in (*_CLOCK_CONTEXT_SCHEMAS, *_DYNAMIC_CONTEXT_SCHEMAS):
+        raise ValueError("unknown tiered training context schema")
+    return base.removesuffix("_v1") + "_tiered_margin_v1"
+
+
+def _context_modes(schema: str) -> tuple[str, bool, bool]:
+    tiered = schema in _TIERED_CONTEXT_SCHEMAS
+    base = _TIERED_CONTEXT_SCHEMAS.get(schema, schema)
+    dynamic = base in _DYNAMIC_CONTEXT_SCHEMAS
+    return _DYNAMIC_CONTEXT_SCHEMAS.get(base, base), dynamic, tiered
+
+
+def _source_roster(
+    dynamic_exposure: bool, tiered_margin: bool
+) -> tuple[tuple[str, ...], str]:
+    if tiered_margin:
+        return _DYNAMIC_SOURCE_MODULES, _TIERED_SOURCE_SCOPE
+    if dynamic_exposure:
+        return _DYNAMIC_SOURCE_MODULES, _DYNAMIC_SOURCE_SCOPE
+    return _SOURCE_MODULES, _SOURCE_SCOPE
 
 
 def _dynamic_context_schema(base: str) -> str:
@@ -277,12 +311,13 @@ class PortfolioInferencePolicy:
 
 
 def capture_portfolio_source_runtime(
-    *, dynamic_exposure: bool = False
+    *, dynamic_exposure: bool = False, tiered_margin: bool = False
 ) -> dict[str, object]:
     """Record selected imported source owners and the actual PPO runtime versions."""
 
     modules: list[dict[str, object]] = []
-    for name in _DYNAMIC_SOURCE_MODULES if dynamic_exposure else _SOURCE_MODULES:
+    names, scope = _source_roster(dynamic_exposure, tiered_margin)
+    for name in names:
         module = importlib.import_module(name)
         origin = getattr(module, "__file__", None)
         if type(origin) is not str:
@@ -311,7 +346,7 @@ def capture_portfolio_source_runtime(
     torch = importlib.import_module("torch")
     stable_baselines3 = importlib.import_module("stable_baselines3")
     return {
-        "scope": _DYNAMIC_SOURCE_SCOPE if dynamic_exposure else _SOURCE_SCOPE,
+        "scope": scope,
         "runtime": {
             "python_version": platform.python_version(),
             "python_implementation": platform.python_implementation(),
@@ -787,8 +822,7 @@ def _validated_training_context(
     schema = context["schema"]
     if type(schema) is not str:
         raise ValueError("training context schema differs")
-    dynamic_exposure = schema in _DYNAMIC_CONTEXT_SCHEMAS
-    base_schema = _DYNAMIC_CONTEXT_SCHEMAS.get(schema, schema)
+    base_schema, dynamic_exposure, tiered_margin = _context_modes(schema)
     if base_schema not in _CLOCK_CONTEXT_SCHEMAS:
         raise ValueError("training context schema differs")
     native_fixed_linear_carry = base_schema == _CARRY_TRAINING_CONTEXT_SCHEMA
@@ -837,6 +871,8 @@ def _validated_training_context(
     }
     if dynamic_exposure:
         expected_context_keys.add("exposure_action_grid")
+    if tiered_margin:
+        expected_context_keys.update(("margin_schedule", "margin_schedule_digest"))
     _exact_keys(
         declared_context, expected_context_keys, field="training context declaration"
     )
@@ -945,6 +981,54 @@ def _validated_training_context(
             "typed objective/clock binding differs from the training declaration"
         )
 
+    schedule: FixedMarginSchedule | None = None
+    schedule_digest: str | None = None
+    if tiered_margin:
+        schedule = FixedMarginSchedule.from_payload(
+            declared_context["margin_schedule"],
+            expected_digest=cast(str, declared_context["margin_schedule_digest"]),
+        )
+        schedule_digest = schedule.digest
+        schedule.require_dataset(
+            dataset_id=cast(str, declared_context["dataset_id"]),
+            symbols=tuple(symbols),
+            first_ns=_datetime_ns(objective.evaluation_start),
+            last_ns=_datetime_ns(objective.evaluation_stop_exclusive),
+        )
+        if schedule.quote_currency != objective.capital.currency:
+            raise ValueError("margin schedule quote currency differs from objective")
+        execution = _strict_object(
+            declared_context["execution_cost"], field="tiered execution"
+        )
+        risk = _strict_object(declared_context["risk_config"], field="tiered risk")
+        if (
+            type(execution.get("margin_mode")) is not str
+            or execution["margin_mode"] != STRICT_CROSS_MARGIN
+        ):
+            raise ValueError("margin schedule requires cross_strict")
+        leverage = _strict_number(
+            execution.get("max_leverage"), field="max_leverage", positive=True
+        )
+        CrossMarginPolicy(
+            leverage,
+            _strict_number(
+                execution.get("maintenance_margin_rate"),
+                field="maintenance_margin_rate",
+            ),
+            _strict_number(
+                execution.get("collateral_haircut"),
+                field="collateral_haircut",
+                positive=True,
+            ),
+            schedule=schedule,
+        )
+        gross = _strict_number(risk.get("max_gross"), field="max_gross", positive=True)
+        weight = _strict_number(
+            risk.get("max_abs_weight"), field="max_abs_weight", positive=True
+        )
+        if not weight <= gross <= leverage:
+            raise ValueError("tiered risk limits exceed execution max_leverage")
+
     transform = PortfolioObservationTransform.from_payload(
         context["transform"], expected_digest=cast(str, context["transform_digest"])
     )
@@ -972,7 +1056,14 @@ def _validated_training_context(
         or transform.risk_config_digest
         != content_digest(declared_context["risk_config"])
         or transform.execution_config_digest
-        != content_digest(declared_context["execution_cost"])
+        != content_digest(
+            _execution_context_payload(
+                _strict_object(
+                    declared_context["execution_cost"], field="execution_cost"
+                ),
+                schedule_digest,
+            )
+        )
         or transform.market_order_profile_digest != profile_digest
     ):
         raise ValueError("transform differs from the typed training declaration")
@@ -988,11 +1079,20 @@ def _validated_training_context(
             "market_order_profile",
             "market_order_profile_digest",
         }
-        | ({"exposure_action_grid"} if dynamic_exposure else set()),
+        | ({"exposure_action_grid"} if dynamic_exposure else set())
+        | ({"margin_schedule", "margin_schedule_digest"} if tiered_margin else set()),
         field="financial_context",
     )
     if (
         financial["initial_capital"] != initial_capital
+        or (
+            schedule is not None
+            and (
+                financial["margin_schedule_digest"] != schedule.digest
+                or canonical_json_bytes(financial["margin_schedule"])
+                != canonical_json_bytes(schedule.payload())
+            )
+        )
         or (
             grid is not None
             and canonical_json_bytes(financial["exposure_action_grid"])
@@ -1140,7 +1240,9 @@ def _validated_training_context(
         raise ValueError("execution, reset, and PPO seeds must be distinct")
 
     source_runtime = _validate_source_runtime(
-        context["observed_source_runtime"], dynamic_exposure=dynamic_exposure
+        context["observed_source_runtime"],
+        dynamic_exposure=dynamic_exposure,
+        tiered_margin=tiered_margin,
     )
     if context["caller_declared_research_context"] is not None:
         raise ValueError("caller-declared research labels are not inference provenance")
@@ -1153,7 +1255,7 @@ def _validated_training_context(
 
 
 def _validate_source_runtime(
-    value: object, *, dynamic_exposure: bool = False
+    value: object, *, dynamic_exposure: bool = False, tiered_margin: bool = False
 ) -> dict[str, object]:
     source = _strict_object(value, field="observed_source_runtime")
     _exact_keys(
@@ -1186,8 +1288,7 @@ def _validate_source_runtime(
         elif type(item) is not str or not item:
             raise ValueError(f"source runtime {field} must be a non-empty string")
     modules = source["source_modules"]
-    expected_modules = _DYNAMIC_SOURCE_MODULES if dynamic_exposure else _SOURCE_MODULES
-    expected_scope = _DYNAMIC_SOURCE_SCOPE if dynamic_exposure else _SOURCE_SCOPE
+    expected_modules, expected_scope = _source_roster(dynamic_exposure, tiered_margin)
     if type(modules) is not list or len(modules) != len(expected_modules):
         raise ValueError("source runtime module roster differs")
     names: list[str] = []
@@ -1209,11 +1310,19 @@ def _validate_source_runtime(
 
 
 def _source_runtime_matches(
-    recorded: object, observed: dict[str, object], *, dynamic_exposure: bool = False
+    recorded: object,
+    observed: dict[str, object],
+    *,
+    dynamic_exposure: bool = False,
+    tiered_margin: bool = False,
 ) -> bool:
     try:
-        source = _validate_source_runtime(recorded, dynamic_exposure=dynamic_exposure)
-        observed = _validate_source_runtime(observed, dynamic_exposure=dynamic_exposure)
+        source = _validate_source_runtime(
+            recorded, dynamic_exposure=dynamic_exposure, tiered_margin=tiered_margin
+        )
+        observed = _validate_source_runtime(
+            observed, dynamic_exposure=dynamic_exposure, tiered_margin=tiered_margin
+        )
     except (TypeError, ValueError):
         return False
     if source["runtime"] != observed["runtime"]:
@@ -1895,10 +2004,16 @@ def _verify_portfolio_inference_bundle_inputs(
     transform, training_bound, source_runtime = _validated_training_context(
         training_context, training_manifest
     )
-    dynamic_exposure = training_context["schema"] in _DYNAMIC_CONTEXT_SCHEMAS
+    _, dynamic_exposure, tiered_margin = _context_modes(
+        cast(str, training_context["schema"])
+    )
     try:
         observed_runtime = (
-            capture_portfolio_source_runtime(dynamic_exposure=True)
+            capture_portfolio_source_runtime(
+                dynamic_exposure=dynamic_exposure, tiered_margin=True
+            )
+            if tiered_margin
+            else capture_portfolio_source_runtime(dynamic_exposure=True)
             if dynamic_exposure
             else capture_portfolio_source_runtime()
         )
@@ -1907,7 +2022,10 @@ def _verify_portfolio_inference_bundle_inputs(
             "stable-baselines3 and torch are required; install the train-sb3 extra"
         ) from error
     if not _source_runtime_matches(
-        source_runtime, observed_runtime, dynamic_exposure=dynamic_exposure
+        source_runtime,
+        observed_runtime,
+        dynamic_exposure=dynamic_exposure,
+        tiered_margin=tiered_margin,
     ):
         raise ValueError("observed source/runtime differs from training")
     return _VerifiedPortfolioInferenceBundleInputs(
@@ -1972,6 +2090,16 @@ def _validate_runtime_environment(
     financial = _strict_object(
         training_context["financial_context"], field="financial_context"
     )
+    schedule = runtime_env.margin_schedule
+    if ("margin_schedule" in financial) != (schedule is not None) or (
+        schedule is not None
+        and (
+            financial["margin_schedule_digest"] != schedule.digest
+            or canonical_json_bytes(financial["margin_schedule"])
+            != canonical_json_bytes(schedule.payload())
+        )
+    ):
+        raise ValueError("runtime margin schedule differs from training")
     runtime_grid = runtime_env.exposure_action_grid
     if ("exposure_action_grid" in financial) != (runtime_grid is not None) or (
         runtime_grid is not None

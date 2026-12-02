@@ -15,6 +15,7 @@ import numpy as np
 
 from trade_rl._array_snapshot import checked_array_input
 from trade_rl._validation import require_sha256
+from trade_rl.artifacts.canonical import canonical_json_bytes, to_json_value
 from trade_rl.artifacts.hashing import content_digest
 
 STRICT_CROSS_MARGIN = "cross_strict"
@@ -200,14 +201,109 @@ class FixedMarginSchedule:
         if len({row.symbol for row in self.symbols}) != len(self.symbols):
             raise ValueError("margin schedule symbol roster contains duplicates")
 
+    def payload(self) -> dict[str, object]:
+        """Retain the exact existing schedule digest preimage."""
+        return {
+            "schema_version": "fixed_progressive_margin_schedule_v1",
+            "schedule": to_json_value(self),
+        }
+
     @property
     def digest(self) -> str:
-        return content_digest(
-            {
-                "schema_version": "fixed_progressive_margin_schedule_v1",
-                "schedule": self,
-            }
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(
+        cls, value: object, *, expected_digest: str
+    ) -> FixedMarginSchedule:
+        """Validate the canonical wire roster before restoring its native types."""
+        if (
+            type(value) is not dict
+            or any(type(key) is not str for key in value)
+            or set(value) != {"schema_version", "schedule"}
+            or type(value["schema_version"]) is not str
+            or value["schema_version"] != "fixed_progressive_margin_schedule_v1"
+        ):
+            raise ValueError("invalid margin schedule payload")
+        row = value["schedule"]
+        fields = {
+            "dataset_id",
+            "quote_currency",
+            "source_sha256",
+            "known_at_ns",
+            "effective_from_ns",
+            "valid_until_ns",
+            "symbols",
+        }
+        if (
+            type(row) is not dict
+            or any(type(key) is not str for key in row)
+            or set(row) != fields
+            or type(row["symbols"]) is not list
+            or not 1 <= len(row["symbols"]) <= 1024
+        ):
+            raise ValueError("invalid margin schedule field roster")
+
+        def brackets(values: object) -> tuple[MarginBracket, ...]:
+            if type(values) is not list or not 1 <= len(values) <= 1024:
+                raise ValueError("invalid margin bracket wire roster")
+            result = []
+            for item in values:
+                if (
+                    type(item) is not dict
+                    or any(type(key) is not str for key in item)
+                    or set(item)
+                    != {
+                        "upper_notional",
+                        "initial_margin_rate",
+                        "maintenance_margin_rate",
+                    }
+                    or (
+                        item["upper_notional"] is not None
+                        and type(item["upper_notional"]) is not float
+                    )
+                    or type(item["initial_margin_rate"]) is not float
+                    or type(item["maintenance_margin_rate"]) is not float
+                ):
+                    raise ValueError("invalid margin bracket wire fields")
+                result.append(
+                    MarginBracket(
+                        item["upper_notional"],
+                        item["initial_margin_rate"],
+                        item["maintenance_margin_rate"],
+                    )
+                )
+            return tuple(result)
+
+        symbols = []
+        for item in row["symbols"]:
+            if (
+                type(item) is not dict
+                or any(type(key) is not str for key in item)
+                or set(item) != {"symbol", "long", "short"}
+            ):
+                raise ValueError("invalid margin schedule symbol fields")
+            symbols.append(
+                SymbolMarginBrackets(
+                    item["symbol"], brackets(item["long"]), brackets(item["short"])
+                )
+            )
+        schedule = cls(
+            row["dataset_id"],
+            row["quote_currency"],
+            row["source_sha256"],
+            row["known_at_ns"],
+            row["effective_from_ns"],
+            row["valid_until_ns"],
+            tuple(symbols),
         )
+        if (
+            type(expected_digest) is not str
+            or schedule.digest != expected_digest
+            or canonical_json_bytes(schedule.payload()) != canonical_json_bytes(value)
+        ):
+            raise ValueError("margin schedule payload or digest differs")
+        return schedule
 
     def require_dataset(
         self, *, dataset_id: str, symbols: tuple[str, ...], first_ns: int, last_ns: int

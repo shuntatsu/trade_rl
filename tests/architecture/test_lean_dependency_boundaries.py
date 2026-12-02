@@ -557,3 +557,29 @@ def test_product_published_comparison_delegates_to_shared_replay_and_artifact_ad
             "trade_rl.integrations",
         )
     )
+
+
+def test_product_controlled_experiment_reuses_study_store_and_has_no_final_authority():
+    directory = PACKAGE / "evaluation" / "experiments"
+    imports = collect_imports(directory / "hyperliquid_experiment.py")
+    assert {
+        "trade_rl.evaluation.experiments.hyperliquid_study",
+        "trade_rl.evaluation.experiments.hyperliquid_experiment_contract",
+        "trade_rl.evaluation.experiments.store",
+    } <= imports
+    for filename in ("hyperliquid_experiment.py", "hyperliquid_experiment_contract.py"):
+        imports = collect_imports(directory / filename)
+        assert not any(
+            within_module(name, prefix)
+            for name in imports
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.final_test",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.evaluation.runs",
+                "trade_rl.integrations",
+            )
+        )

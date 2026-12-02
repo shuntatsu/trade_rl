@@ -33,4 +33,7 @@ def test_ppo_runtime_runs_four_family_actual_ppo_integration() -> None:
     assert MANIFEST_TEST in selected_tests
     assert "tests/evaluation/test_hyperliquid_published_comparison.py" in selected_tests
     assert "tests/evaluation/experiments/test_hyperliquid_study.py" in selected_tests
+    assert (
+        "tests/evaluation/experiments/test_hyperliquid_experiment.py" in selected_tests
+    )
     assert PROBABILITY_PROBE_TEST not in selected_tests

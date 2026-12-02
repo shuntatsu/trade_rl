@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+from collections.abc import Callable
 from pathlib import Path
 
 import trade_rl.evaluation.experiments as experiments
@@ -149,6 +150,21 @@ def _is_mutation_lock_call(node: ast.AST) -> bool:
     )
 
 
+def _is_blocking_inspection_lock_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "store"
+        and node.func.attr == "_publication_read_lock"
+        and not node.args
+        and len(node.keywords) == 1
+        and node.keywords[0].arg == "blocking"
+        and isinstance(node.keywords[0].value, ast.Constant)
+        and node.keywords[0].value.value is True
+    )
+
+
 def _is_reconstruct_call(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
@@ -159,12 +175,14 @@ def _is_reconstruct_call(node: ast.AST) -> bool:
 
 def _assert_reconstruction_is_lock_scoped(
     function: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    lock_call: Callable[[ast.AST], bool] = _is_mutation_lock_call,
 ) -> None:
     locks = [
         node
         for node in ast.walk(function)
         if isinstance(node, ast.With)
-        and any(_is_mutation_lock_call(item.context_expr) for item in node.items)
+        and any(lock_call(item.context_expr) for item in node.items)
     ]
     assert len(locks) == 1, function.name
     lock = locks[0]
@@ -221,10 +239,12 @@ def test_mutation_commands_reconstruct_only_inside_the_mutation_lock() -> None:
         _assert_reconstruction_is_lock_scoped(_function(path, name))
 
 
-def test_inspection_reconstructs_inside_the_same_mutation_lock() -> None:
+def test_inspection_reconstructs_inside_blocking_shared_read_lock() -> None:
+    function = _function(EXPERIMENTS / "inspection.py", "inspect_study")
     _assert_reconstruction_is_lock_scoped(
-        _function(EXPERIMENTS / "inspection.py", "inspect_study")
+        function, lock_call=_is_blocking_inspection_lock_call
     )
+    assert not any(_is_mutation_lock_call(node) for node in ast.walk(function))
 
 
 def test_inspection_exports_preserve_existing_module_identity() -> None:

@@ -11,6 +11,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from trade_rl._validation import require_sha256
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
 from trade_rl.simulation.product_accounts.hyperliquid import HOUR_NS, HyperliquidRules
@@ -76,6 +77,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         expected_tape_digest: str,
         config: HyperliquidSessionConfig,
         exposure_grid: ExposureActionGrid,
+        published_dataset_artifact_digest: str | None = None,
     ) -> None:
         super().__init__()
         # Validate the entire declared context before allocating the Gym spaces.
@@ -101,6 +103,20 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             config,
             exposure_grid,
         )
+        if published_dataset_artifact_digest is not None:
+            if (
+                type(published_dataset_artifact_digest) is not str
+                or published_dataset_artifact_digest == "0" * 64
+            ):
+                raise ValueError(
+                    "published Dataset artifact requires a native non-null digest"
+                )
+            require_sha256(
+                published_dataset_artifact_digest,
+                field="published Dataset artifact digest",
+            )
+        # Declaration only: evaluation's published input loader verifies bytes.
+        self._published_dataset_artifact_digest = published_dataset_artifact_digest
         self._expected_tape_digest = expected_tape_digest
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
@@ -118,7 +134,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
 
     def context_payload(self) -> dict[str, object]:
         """Return the exact existing versioned environment declaration."""
-        return {
+        payload: dict[str, object] = {
             "schema": "hyperliquid_product_gym_context_v1",
             "observation_schema": OBSERVATION_SCHEMA,
             "position_fields": list(POSITION_FIELDS),
@@ -128,13 +144,23 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             "config": self._config.payload(),
             "exposure_grid": self._grid.payload(),
         }
+        if self._published_dataset_artifact_digest is not None:
+            payload["schema"] = "hyperliquid_published_product_gym_context_v1"
+            payload["published_dataset_artifact_digest"] = (
+                self._published_dataset_artifact_digest
+            )
+        return payload
 
     def semantic_payload(self) -> dict[str, object]:
         """Execution/observation semantics independent of a particular event tape."""
         self._require_context()
         context = self.context_payload()
         del context["tape_digest"]
-        context["schema"] = "hyperliquid_product_gym_semantics_v1"
+        if self._published_dataset_artifact_digest is None:
+            context["schema"] = "hyperliquid_product_gym_semantics_v1"
+        else:
+            del context["published_dataset_artifact_digest"]
+            context["schema"] = "hyperliquid_published_product_gym_semantics_v1"
         return context
 
     def _require_context(self) -> None:
@@ -143,6 +169,10 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             or type(self._rules) is not HyperliquidRules
             or type(self._config) is not HyperliquidSessionConfig
             or type(self._grid) is not ExposureActionGrid
+            or (
+                self._published_dataset_artifact_digest is not None
+                and type(self._published_dataset_artifact_digest) is not str
+            )
             or type(self._expected_tape_digest) is not str
             or self._expected_tape_digest != self._tape.digest
             or self.observation_schema != OBSERVATION_SCHEMA
@@ -184,7 +214,18 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             expected_tape_digest=self._expected_tape_digest,
             config=self._config,
             exposure_grid=self._grid,
+            published_dataset_artifact_digest=self._published_dataset_artifact_digest,
         )
+
+    @property
+    def event_window(self) -> tuple[int, int]:
+        self._require_context()
+        return self._tape.events[0].index, self._tape.events[-1].index
+
+    @property
+    def flat_action(self) -> tuple[int, ...]:
+        self._require_context()
+        return tuple(row.index(0.0) + 1 for row in self._grid.signed_targets)
 
     def decode_action(self, action: object) -> tuple[int, ...]:
         self._require_context()

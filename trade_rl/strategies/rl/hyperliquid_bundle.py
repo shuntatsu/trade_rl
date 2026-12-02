@@ -13,7 +13,6 @@ import platform
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass
-from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -30,8 +29,14 @@ from trade_rl.artifacts.verified_file import (
     read_verified_bytes,
     verified_private_copy,
 )
-from trade_rl.simulation.product_accounts._values import fraction, record
-from trade_rl.strategies.rl.hyperliquid_env import HyperliquidPortfolioGymEnv
+from trade_rl.simulation.product_accounts._values import record
+from trade_rl.strategies.rl.hyperliquid_env import (
+    HyperliquidPortfolioGymEnv,
+)
+from trade_rl.strategies.rl.hyperliquid_replay import (
+    HyperliquidPolicyReplay,
+    replay_hyperliquid_actor,
+)
 from trade_rl.strategies.rl.portfolio_inference_bundle import _space_descriptor
 from trade_rl.strategies.rl.portfolio_training import SharedPortfolioPPOConfig
 
@@ -64,6 +69,7 @@ _SOURCE_MODULES = (
     "trade_rl.simulation.stateful.hyperliquid_session",
     "trade_rl.strategies.portfolio_policy_codec",
     "trade_rl.strategies.rl.hyperliquid_env",
+    "trade_rl.strategies.rl.hyperliquid_replay",
     "trade_rl.strategies.rl.hyperliquid_bundle",
     "trade_rl.strategies.rl.portfolio_inference_bundle",
     "trade_rl.strategies.rl.portfolio_training",
@@ -495,21 +501,6 @@ def _load_policy(path: Path) -> Any:
     return sb3.PPO.load(str(path), device="cpu", print_system_info=False)
 
 
-@dataclass(frozen=True, slots=True)
-class HyperliquidPolicyReplay:
-    environment_digest: str
-    manifest_digest: str
-    actions: tuple[tuple[int, ...], ...]
-    step_digests: tuple[str, ...]
-    total_reward: Fraction
-    final_equity_quote: Fraction
-    terminal_account_digest: str
-
-    @property
-    def actor_steps(self) -> int:
-        return len(self.actions)
-
-
 class HyperliquidFrozenPolicy:
     """Policy bound to an explicitly pinned evaluation environment."""
 
@@ -519,45 +510,26 @@ class HyperliquidFrozenPolicy:
         self._environment_digest = env.environment_digest
         self._manifest_digest = digest
 
-    def replay(self) -> HyperliquidPolicyReplay:
+    def _predict(self, observation: np.ndarray) -> object:
+        action, _ = self._model.predict(observation, deterministic=True)
+        return action
+
+    def replay_outcome(self) -> HyperliquidPolicyReplay:
+        """Retain unsuccessful terminal settlement as an explicit invalid outcome."""
         _pinned_env(self._env, self._environment_digest)
-        env = self._env.fresh()
-        obs, _ = env.reset()
-        actions: list[tuple[int, ...]] = []
-        digests: list[str] = []
-        total = Fraction(0)
-        while len(actions) < _MAX_STEPS:
-            action, _ = self._model.predict(obs, deterministic=True)
-            codes = env.decode_action(action)
-            obs, _, terminated, truncated, info = env.step(codes)
-            if truncated:
-                raise RuntimeError("product replay unexpectedly truncated")
-            receipt = info["step_receipt"]
-            if type(receipt) is not dict or type(info["step_digest"]) is not str:
-                raise RuntimeError("product replay lost step receipt")
-            actions.append(codes)
-            digests.append(info["step_digest"])
-            total += fraction(receipt["reward"], "product replay reward")
-            if terminated:
-                account = env.account.account
-                if (
-                    total
-                    != (account.equity_quote - account.initial_wallet_quote)
-                    / account.initial_wallet_quote
-                ):
-                    raise ValueError(
-                        "product replay rewards do not reconcile to final wallet"
-                    )
-                return HyperliquidPolicyReplay(
-                    self._environment_digest,
-                    self._manifest_digest,
-                    tuple(actions),
-                    tuple(digests),
-                    total,
-                    account.equity_quote,
-                    env.account.digest,
-                )
-        raise ValueError("product replay exceeds actor step bound")
+        return replay_hyperliquid_actor(
+            self._env, self._predict, manifest_digest=self._manifest_digest
+        )
+
+    def replay(self) -> HyperliquidPolicyReplay:
+        """Preserve the strict existing inference endpoint contract."""
+        _pinned_env(self._env, self._environment_digest)
+        return replay_hyperliquid_actor(
+            self._env,
+            self._predict,
+            manifest_digest=self._manifest_digest,
+            require_settled=True,
+        )
 
 
 def load_hyperliquid_ppo_bundle(

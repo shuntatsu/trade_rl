@@ -31,8 +31,11 @@ EXPECTED_PACKAGE_FILES = {
         "_values.py",
         "futures.py",
         "credit.py",
+        "credit_margin.py",
         "reservation.py",
         "liquidation.py",
+        "hyperliquid.py",
+        "event.py",
     },
     "stateful": {
         "__init__.py",
@@ -199,8 +202,11 @@ def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> Non
         "_values.py",
         "futures.py",
         "credit.py",
+        "credit_margin.py",
         "reservation.py",
         "liquidation.py",
+        "hyperliquid.py",
+        "event.py",
     ):
         imports = _imported_modules(SIMULATION / "product_accounts" / name)
         assert not any(

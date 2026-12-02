@@ -8,6 +8,7 @@ binary64 amounts; diagnostics are rounded only after decisions are made.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -117,23 +118,39 @@ def _validate_brackets(brackets: tuple[MarginBracket, ...]) -> None:
         maintenance = bracket.maintenance_margin_rate
 
 
-def _bracket_requirements(
-    notional: Fraction, brackets: tuple[MarginBracket, ...]
+def _progressive_margin_requirements(
+    notional: Fraction,
+    bands: Iterable[tuple[Fraction | None, Fraction, Fraction]],
 ) -> tuple[Fraction, Fraction]:
+    """Integrate admitted exact marginal bands; the final band is unbounded."""
     lower = initial = maintenance = Fraction(0)
-    for bracket in brackets:
-        upper = (
-            notional
-            if bracket.upper_notional is None
-            else min(notional, Fraction.from_float(bracket.upper_notional))
-        )
+    for limit, initial_rate, maintenance_rate in bands:
+        upper = notional if limit is None else min(notional, limit)
         width = upper - lower
-        initial += width * Fraction.from_float(bracket.initial_margin_rate)
-        maintenance += width * Fraction.from_float(bracket.maintenance_margin_rate)
+        initial += width * initial_rate
+        maintenance += width * maintenance_rate
         if upper == notional:
             break
         lower = upper
     return initial, maintenance
+
+
+def _bracket_requirements(
+    notional: Fraction, brackets: tuple[MarginBracket, ...]
+) -> tuple[Fraction, Fraction]:
+    return _progressive_margin_requirements(
+        notional,
+        (
+            (
+                None
+                if bracket.upper_notional is None
+                else Fraction.from_float(bracket.upper_notional),
+                Fraction.from_float(bracket.initial_margin_rate),
+                Fraction.from_float(bracket.maintenance_margin_rate),
+            )
+            for bracket in brackets
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,13 +357,19 @@ class FixedMarginSchedule:
                 "margin schedule requires the complete ordered position vector"
             )
         initial = maintenance = Fraction(0)
-        for value, row in zip(values, self.symbols, strict=True):
-            i, m = _bracket_requirements(
-                abs(value), row.long if value >= 0 else row.short
-            )
+        for index, value in enumerate(values):
+            i, m = self._position_requirements(index, value)
             initial += i
             maintenance += m
         return initial, maintenance
+
+    def _position_requirements(
+        self, index: int, signed_notional: Fraction
+    ) -> tuple[Fraction, Fraction]:
+        row = self.symbols[index]
+        return _bracket_requirements(
+            abs(signed_notional), row.long if signed_notional >= 0 else row.short
+        )
 
 
 @dataclass(frozen=True, slots=True)

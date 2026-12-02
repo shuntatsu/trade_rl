@@ -30,6 +30,12 @@ from trade_rl.simulation.accounting import (
 )
 from trade_rl.simulation.capacity_reference import _capacity_reference_for_symbol
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
+from trade_rl.simulation.margin import (
+    STRICT_CROSS_MARGIN,
+    CrossMarginPolicy,
+    CrossMarginSnapshot,
+    FixedMarginSchedule,
+)
 from trade_rl.simulation.orders.model import (
     OrderBookState,
     OrderIntent,
@@ -187,8 +193,16 @@ class ExecutionCostConfig:
             raise ValueError("maintenance_margin_rate must be within [0, 1]")
         if not 0.0 < self.collateral_haircut <= 1.0:
             raise ValueError("collateral_haircut must be within (0, 1]")
-        if self.margin_mode not in {"cross", "isolated"}:
-            raise ValueError("margin_mode must be 'cross' or 'isolated'")
+        if type(self.margin_mode) is not str or self.margin_mode not in {
+            "cross",
+            "isolated",
+            STRICT_CROSS_MARGIN,
+        }:
+            raise ValueError("margin_mode must be cross, isolated or cross_strict")
+        if self.margin_mode == STRICT_CROSS_MARGIN:
+            CrossMarginPolicy(
+                self.max_leverage, self.maintenance_margin_rate, self.collateral_haircut
+            )
         if isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int):
             raise ValueError("random_seed must be a non-negative integer")
         if self.random_seed < 0:
@@ -293,6 +307,7 @@ def _runtime_execution_policy_digest(
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
     variable_session_opens: bool = False,
+    margin_schedule_digest: str | None = None,
 ) -> str:
     """Single owner of the historical native digest composition."""
     if market_order_profile_digest is not None:
@@ -373,6 +388,22 @@ def _runtime_execution_policy_digest(
                 "duration_semantics": "explicit_utc_open_gap_and_processing_act365f",
             }
         )
+    if margin_schedule_digest is not None:
+        if cost.margin_mode != STRICT_CROSS_MARGIN:
+            raise ValueError("margin schedule requires cross_strict")
+        if (
+            type(margin_schedule_digest) is not str
+            or margin_schedule_digest == "0" * 64
+        ):
+            raise ValueError("margin schedule digest must be a non-null SHA-256")
+        require_sha256(margin_schedule_digest, field="margin schedule digest")
+        digest = content_digest(
+            {
+                "schema_version": "tiered_cross_margin_execution_v1",
+                "base_policy_digest": digest,
+                "margin_schedule_digest": margin_schedule_digest,
+            }
+        )
     return digest
 
 
@@ -387,9 +418,9 @@ def _require_native_linear_carry_configuration(
     if (
         type(cost) is not ExecutionCostConfig
         or cost.order_type != "market"
-        or cost.margin_mode != "cross"
+        or cost.margin_mode not in {"cross", STRICT_CROSS_MARGIN}
         or cost.processing_bar_volume_capacity
-        or cost.max_leverage > 1.0
+        or (cost.max_leverage > 1.0 and cost.margin_mode != STRICT_CROSS_MARGIN)
         or cost.collateral_haircut != 1.0
         or cost.slippage_std != 0.0
         or cost.tail_slippage_probability != 0.0
@@ -404,7 +435,7 @@ def _require_native_linear_carry_configuration(
                 if calendar_month
                 else "native fixed"
             )
-            + " linear carry requires deterministic unlevered cross-margin "
+            + " linear carry requires deterministic cross-margin (unlevered or explicit cross_strict) "
             "MARKET orders, previous-bar capacity, zero latency and no partial-fill carry"
         )
     if (calendar_month or session) and (
@@ -448,6 +479,7 @@ def runtime_execution_policy_digest(
     native_calendar_month_linear_carry: bool = False,
     native_session_linear_carry: bool = False,
     variable_session_opens: bool = False,
+    margin_schedule_digest: str | None = None,
 ) -> str:
     """Compute native execution identity from independently admitted metadata.
 
@@ -528,7 +560,8 @@ def runtime_execution_policy_digest(
         if cost.order_type != "market":
             raise ValueError("market order profile requires MARKET configuration")
     if strict_spot_cash and (
-        cost.allow_short
+        cost.margin_mode == STRICT_CROSS_MARGIN
+        or cost.allow_short
         or cost.max_leverage > 1.0
         or cost.collateral_haircut != 1.0
         or cost.slippage_std != 0.0
@@ -548,6 +581,7 @@ def runtime_execution_policy_digest(
         native_calendar_month_linear_carry=native_calendar_month_linear_carry,
         native_session_linear_carry=native_session_linear_carry,
         variable_session_opens=variable_session_opens,
+        margin_schedule_digest=margin_schedule_digest,
     )
 
 
@@ -613,6 +647,7 @@ def _require_native_execution_cost(
 def _require_native_spot_cost(cost: ExecutionCostConfig, *, label: str) -> None:
     if (
         cost.order_type != "market"
+        or cost.margin_mode == STRICT_CROSS_MARGIN
         or cost.processing_bar_volume_capacity
         or cost.allow_short
         or cost.max_leverage > 1.0
@@ -908,6 +943,7 @@ class MarketExecutor:
         *,
         rule_stress: ExecutionRuleStress | None = None,
         market_order_profile: MarketOrderProfile | None = None,
+        margin_schedule: FixedMarginSchedule | None = None,
         execution_observer: Callable[[StatefulExecutionObservation], None]
         | None = None,
         execution_trace_observer: Callable[[StatefulExecutionObservation], None]
@@ -988,6 +1024,14 @@ class MarketExecutor:
                 "native fixed execution requires a verified Dataset identity"
             )
         self.cost = cost or ExecutionCostConfig()
+        if (
+            margin_schedule is not None
+            and type(margin_schedule) is not FixedMarginSchedule
+        ):
+            raise ValueError("margin schedule must be a native fixed schedule")
+        self._margin_schedule = margin_schedule
+        if margin_schedule is not None:
+            self.initial_margin_policy
         self.rule_stress = (
             rule_stress if rule_stress is not None else ExecutionRuleStress()
         )
@@ -1026,6 +1070,7 @@ class MarketExecutor:
                 bool,
                 bool,
                 bool,
+                str | None,
             ]
             | None
         ) = None
@@ -1058,6 +1103,41 @@ class MarketExecutor:
     def strict_spot_cash(self) -> bool:
         """Opt-in cash-only native order admission (not venue spot attestation)."""
         return self._strict_spot_cash
+
+    @property
+    def initial_margin_policy(self) -> CrossMarginPolicy | None:
+        schedule = self._margin_schedule
+        if schedule is not None:
+            if self.cost.margin_mode != STRICT_CROSS_MARGIN:
+                raise ValueError("margin schedule requires cross_strict")
+            schedule.require_dataset(
+                dataset_id=self.dataset.dataset_id,
+                symbols=self.dataset.symbols,
+                first_ns=int(self.dataset.timestamps[0].astype(np.int64)),
+                last_ns=int(self.dataset.timestamps[-1].astype(np.int64)),
+            )
+        if self.cost.margin_mode == STRICT_CROSS_MARGIN:
+            return CrossMarginPolicy(
+                self.cost.max_leverage,
+                self.cost.maintenance_margin_rate,
+                self.cost.collateral_haircut,
+                schedule=schedule,
+            )
+        return None
+
+    def margin_snapshot(self, book: BookState) -> CrossMarginSnapshot:
+        """Read the strict cross-margin valuation of a native book."""
+        policy = self.initial_margin_policy
+        if policy is None:
+            raise ValueError("margin snapshot requires cross_strict")
+        _require_market_book_contract(
+            book,
+            n_symbols=self.dataset.n_symbols,
+            contract_multipliers=self.dataset.resolved_array("contract_multipliers"),
+        )
+        return policy.assess(
+            cash=float(book.cash), position_values=book.position_values
+        )
 
     @property
     def native_fixed_linear_carry(self) -> bool:
@@ -1136,7 +1216,8 @@ class MarketExecutor:
 
     def _validate_strict_spot_configuration(self) -> None:
         if self.strict_spot_cash and (
-            self.cost.allow_short
+            self.cost.margin_mode == STRICT_CROSS_MARGIN
+            or self.cost.allow_short
             or self.cost.max_leverage > 1.0
             or self.cost.collateral_haircut != 1.0
             or self.cost.slippage_std != 0.0
@@ -1629,6 +1710,15 @@ class MarketExecutor:
     ) -> tuple[float, float, float, bool]:
         """Return gross notional, requirement, deficit and breach at a valuation."""
 
+        policy = self.initial_margin_policy
+        if policy is not None:
+            snapshot = policy.assess(cash=float(cash), position_values=position_values)
+            return (
+                snapshot.gross_notional,
+                snapshot.maintenance_requirement,
+                snapshot.maintenance_deficit,
+                snapshot.maintenance_breached,
+            )
         gross_notional = float(np.abs(position_values).sum())
         maintenance_required = self.cost.maintenance_margin_rate * gross_notional
         collateral_equity = float(
@@ -1656,14 +1746,20 @@ class MarketExecutor:
         Returns the charged liquidation cost by symbol (zeros without one).
         """
 
-        gross_notional, maintenance_required, deficit, breached = (
-            self._margin_evaluation(book.cash, book.position_values)
-        )
-        book.set_margin(
-            margin_used=gross_notional / self.cost.max_leverage,
-            maintenance_margin=self.cost.maintenance_margin_rate,
-            maintenance_requirement=maintenance_required,
-        )
+        policy = self.initial_margin_policy
+        if policy is not None:
+            snapshot = book.apply_cross_margin(policy)
+            deficit = snapshot.maintenance_deficit
+            breached = snapshot.maintenance_breached
+        else:
+            gross_notional, maintenance_required, deficit, breached = (
+                self._margin_evaluation(book.cash, book.position_values)
+            )
+            book.set_margin(
+                margin_used=gross_notional / self.cost.max_leverage,
+                maintenance_margin=self.cost.maintenance_margin_rate,
+                maintenance_requirement=maintenance_required,
+            )
         book.margin_deficit = max(book.margin_deficit, deficit, 0.0)
         # Keep the first economic termination reason (e.g. an insolvency
         # detected when the book was revalued at a gap open).
@@ -1692,6 +1788,16 @@ class MarketExecutor:
         assert multipliers is not None
         low = self.dataset.low[market_index]
         high = self.dataset.high[market_index]
+
+        if self.initial_margin_policy is not None:
+            # Under the strict contract haircut >= maintenance rate, both
+            # equity and collateral surplus are monotone on the OHLC box.
+            # Do not choose the extreme by comparing rounded surplus values.
+            return np.where(
+                book.quantities > 0.0,
+                low,
+                np.where(book.quantities < 0.0, high, book.mark_prices),
+            ).astype(np.float64)
 
         def surplus(prices: np.ndarray) -> np.ndarray:
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -1862,6 +1968,8 @@ class MarketExecutor:
             raise ValueError("execution market vectors do not match symbols")
         if not np.isfinite(desired).all():
             raise ValueError("desired quantities must be finite")
+        if self.initial_margin_policy is not None and np.any(desired != 0.0):
+            raise ValueError("strict cross margin requires stateful opening orders")
         if np.any(reference_prices <= 0.0) or np.any(capacity_volume_vector < 0.0):
             raise ValueError("execution prices and capacity volume are invalid")
         if not math.isfinite(turnover_denominator) or turnover_denominator <= 0.0:
@@ -2131,6 +2239,10 @@ class MarketExecutor:
             if self.dataset.funding_price_rate is not None
             else None
         )
+        schedule_digest = None
+        if self._margin_schedule is not None:
+            self.initial_margin_policy
+            schedule_digest = self._margin_schedule.digest
         cache_inputs = (
             self.cost,
             self.rule_stress,
@@ -2143,6 +2255,7 @@ class MarketExecutor:
             self.native_calendar_month_linear_carry,
             self.native_session_linear_carry,
             self.dataset.native_variable_session,
+            schedule_digest,
         )
         previous_inputs = self._execution_policy_digest_cache_inputs
         cached_digest = self._execution_policy_digest_cache
@@ -2160,6 +2273,7 @@ class MarketExecutor:
             and previous_inputs[8] == self.native_calendar_month_linear_carry
             and previous_inputs[9] == self.native_session_linear_carry
             and previous_inputs[10] == self.dataset.native_variable_session
+            and previous_inputs[11] == schedule_digest
         ):
             return cached_digest
 
@@ -2178,6 +2292,7 @@ class MarketExecutor:
             native_calendar_month_linear_carry=self.native_calendar_month_linear_carry,
             native_session_linear_carry=self.native_session_linear_carry,
             variable_session_opens=self.dataset.native_variable_session,
+            margin_schedule_digest=schedule_digest,
         )
 
         self._execution_policy_digest_cache_inputs = cache_inputs

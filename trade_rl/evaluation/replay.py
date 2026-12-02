@@ -42,6 +42,7 @@ from trade_rl.simulation.accounting import target_quantity_from_weight
 from trade_rl.simulation.diagnostics.fill_cash import NativeFillCashObservation
 from trade_rl.simulation.diagnostics.funding import FundingBoundaryEvidence
 from trade_rl.simulation.liquidity import SymbolCapacityEvidence
+from trade_rl.simulation.margin import FixedMarginSchedule
 from trade_rl.simulation.native_transition import (
     PendingContinuationStatus,
     _validate_pending_continuation_config,
@@ -719,7 +720,8 @@ def run_single_symbol_replay(
         execution_observer=observe_execution,
     )
     risk_controller = risk or PreTradeRisk.default_for_execution(
-        max_leverage=executor.cost.max_leverage
+        max_leverage=executor.cost.max_leverage,
+        allow_leverage=executor.initial_margin_policy is not None,
     )
     _validate_risk_execution_compatibility(risk_controller, executor)
     current_intent = PositionIntent.FLAT
@@ -964,6 +966,7 @@ def _run_shared_cash_replay_core(
     execution_cost: ExecutionCostConfig | None = None,
     risk: PreTradeRisk | None = None,
     market_order_profile: MarketOrderProfile | None = None,
+    margin_schedule: FixedMarginSchedule | None = None,
     minimum_hold_bars: int | Sequence[int] | None = None,
     settle_terminal_position: bool = False,
     capture_ledger_evidence: bool = False,
@@ -1184,6 +1187,7 @@ def _run_shared_cash_replay_core(
             execution_cost=execution_cost,
             risk=risk,
             market_order_profile=market_order_profile,
+            margin_schedule=margin_schedule,
             settle_terminal_position=settle_terminal_position,
             terminal_reserve_bars=terminal_reserve_bars,
             insolvency_valuation=insolvency_valuation,
@@ -1214,10 +1218,12 @@ def _run_shared_cash_replay_core(
             dataset,
             resolved_execution_cost,
             market_order_profile=market_order_profile,
+            margin_schedule=margin_schedule,
             execution_observer=retain_latest_execution_observation,
         )
         risk_controller = risk or PreTradeRisk.default_for_execution(
-            max_leverage=executor.cost.max_leverage
+            max_leverage=executor.cost.max_leverage,
+            allow_leverage=executor.initial_margin_policy is not None,
         )
         _validate_risk_execution_compatibility(risk_controller, executor)
         execution_policy_digest = executor.execution_policy_digest
@@ -1828,6 +1834,7 @@ def run_shared_cash_replay(
     execution_cost: ExecutionCostConfig | None = None,
     risk: PreTradeRisk | None = None,
     market_order_profile: MarketOrderProfile | None = None,
+    margin_schedule: FixedMarginSchedule | None = None,
     minimum_hold_bars: int | Sequence[int] | None = None,
     settle_terminal_position: bool = False,
     capture_ledger_evidence: bool = False,
@@ -1844,6 +1851,7 @@ def run_shared_cash_replay(
         execution_cost=execution_cost,
         risk=risk,
         market_order_profile=market_order_profile,
+        margin_schedule=margin_schedule,
         minimum_hold_bars=minimum_hold_bars,
         settle_terminal_position=settle_terminal_position,
         capture_ledger_evidence=capture_ledger_evidence,
@@ -1861,6 +1869,7 @@ def run_shared_portfolio_replay(
     execution_cost: ExecutionCostConfig | None = None,
     risk: PreTradeRisk | None = None,
     market_order_profile: MarketOrderProfile | None = None,
+    margin_schedule: FixedMarginSchedule | None = None,
     settle_terminal_position: bool = False,
     capture_ledger_evidence: bool = False,
     capture_exposure_evidence: bool = False,
@@ -1951,6 +1960,7 @@ def run_shared_portfolio_replay(
         execution_cost=execution_cost,
         risk=risk,
         market_order_profile=market_order_profile,
+        margin_schedule=margin_schedule,
         minimum_hold_bars=None,
         settle_terminal_position=settle_terminal_position,
         capture_ledger_evidence=capture_ledger_evidence,

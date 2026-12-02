@@ -25,6 +25,7 @@ from trade_rl.simulation.liquidity import (
     LiquidityRequest,
     allocate_symbol_capacity,
 )
+from trade_rl.simulation.margin import InitialMarginAdmissionError
 from trade_rl.simulation.orders.model import OrderStatus, OrderType, PendingOrder
 from trade_rl.simulation.quantities import accepted_fill_quantity, exact_quantity
 from trade_rl.simulation.stateful.bar_lifecycle import StatefulBarContext
@@ -410,9 +411,16 @@ class StatefulSymbolFillProcessor:
                             allocation.filled_notional / context.period_start_value
                         ),
                         require_spot_cash=executor.strict_spot_cash,
+                        margin_policy=executor.initial_margin_policy,
                     )
-                except SpotCashAdmissionError as error:
-                    if not executor.strict_spot_cash:
+                except (SpotCashAdmissionError, InitialMarginAdmissionError) as error:
+                    if (
+                        isinstance(error, SpotCashAdmissionError)
+                        and not executor.strict_spot_cash
+                    ) or (
+                        isinstance(error, InitialMarginAdmissionError)
+                        and executor.initial_margin_policy is None
+                    ):
                         raise
                     runtime.append_event(
                         previous=order,

@@ -234,7 +234,7 @@
       "id": "env-execution-observer",
       "symbol": "trade_rl.strategies.rl.ppo.PPOTradingEnv.__init__",
       "kind": "method",
-      "source_sha256": "51886f48eb142fa410815e10e238bf5fb7c289e50f70b794389f56df39f727c6",
+      "source_sha256": "f18aaf86f7a5c89a635cf1adfa62054e2ba989072d9fe7a8a7d0a3bf2056b2da",
       "label_ja": "PPO環境へ任意のexecution observerを渡す",
       "description_ja": "指定したobserverだけをMarketExecutorへ渡します。省略時はNoneで、通常のfitへ診断traceを接続しません。",
       "variables": [

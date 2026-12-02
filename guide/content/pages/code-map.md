@@ -10,7 +10,7 @@
 | data | causalな`MarketDataset`、availability、staleness、dataset identity、検証済みartifactのidentity/data読込 | strategy固有の意思決定 |
 | strategies | 共通観測から論理的な売買意図を返す。forecast familyは`supervised.py`でcausal training rowsと、正の元unit multiplierを使う正確な整数ns validationを共有し、保有経過時間とminimum-hold制約も実約定数量を基準に共有する。cost-aware forecastはReplayのbudget・actual weight・filled sideを使って離散targetを選び、AdaptiveはReplay由来のgross returnと実約定quantityでprotective exitを判断する | fill、fee、accounting |
 | risk | turnover、exposure、drawdown等のhard limitを適用。optionalなportfolio risk modelは流動性capの非有限・消失・極小領域での過大な上方丸めを拒否し、極小領域で検出された投影underflowは厳密値との不一致を拒否し、最終weightの診断値を返す。無効な制約のための中間投影は行わない | entry/exitの経済判断 |
-| simulation | fill、cost、funding、borrow、margin、`BookState`、新Study用の純粋なfinancial objective/clock宣言 | winner判断、Study実行 |
+| simulation | fill、cost、funding、borrow、margin、`BookState`、新Study用の純粋なfinancial objective/clock宣言。明示的なstrict cross証拠金の数値契約は`simulation/margin.py`が所有し、注文受付と実約定前の会計検査で共有します | winner判断、Study実行 |
 | evaluation | Dataset / Strategy / Risk / Executionを共通評価経路へ結ぶ。研究protocolごとの適格性・勝者選択を明示する | Dataset構築、strategy runtime |
 | artifacts / research evidence | runや研究判断を再現可能な証拠として固定。共通のstrict JSON decoderを使う読込では、重複キー、非有限数、UTF-8に変換できない単独サロゲートを拒否し、正常なUnicode文字とcanonical bytesを保持する。schema・digestの検証は各readerの責務。directory artifactはOS側の置換禁止付きatomic renameで公開し、同時に作られた空の保存先も上書きしない。対応しない環境では公開を拒否する | strategy runtime |
 

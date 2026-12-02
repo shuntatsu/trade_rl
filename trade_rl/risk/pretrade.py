@@ -164,7 +164,9 @@ class PreTradeRisk:
         self.config = config or PreTradeRiskConfig()
 
     @classmethod
-    def default_for_execution(cls, *, max_leverage: float) -> PreTradeRisk:
+    def default_for_execution(
+        cls, *, max_leverage: float, allow_leverage: bool = False
+    ) -> PreTradeRisk:
         """Build the canonical default risk implied by an execution leverage limit."""
 
         if (
@@ -174,7 +176,11 @@ class PreTradeRisk:
             or max_leverage <= 0.0
         ):
             raise ValueError("max_leverage must be finite and positive")
-        hard_limit = min(1.0, float(max_leverage))
+        if type(allow_leverage) is not bool:
+            raise ValueError("allow_leverage must be boolean")
+        hard_limit = (
+            float(max_leverage) if allow_leverage else min(1.0, float(max_leverage))
+        )
         return cls(
             PreTradeRiskConfig(
                 max_gross=hard_limit,

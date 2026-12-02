@@ -171,6 +171,8 @@ policyは各symbolのtarget weightをすべて返します。明示的なexact-q
 
 現物のcash-only評価では `run_shared_portfolio_replay(..., strict_spot_cash=True)` を明示できます。long-only・非レバレッジ・決定論的な費用設定が前提で、処理行のFundingや負の非取引cash flowを拒否します。実際の約定数量・価格・費用を反映するとcashまたはexact inventoryが負になるfillは、同じBookStateのcommit前に拒否し、no-fillとして記録します。別会計を作らず、未約定・再試行・終端決済もnative経路に従います。注文全体を拒否する初期仕様であり、取引所の現物認証や混合spot/perpの証拠金契約ではありません。既定モードと過去の実行識別子は変更しません。
 
+明示的な共有replayでは `margin_schedule` で固定の銘柄・方向別ブラケットを選択できます。Datasetと期間を照合し、schedule digestを実行識別子にbindします。既存PPOの学習・checkpointにはこの追加scheduleを暗黙適用しません。
+
 特徴量を新規構成するときは、取引不可の足でもwarm-upをやり直す `adx_causal_v1` を明示できます。旧 `adx` と同じくADXのseedが確定した時点で有効になりますが、別identityであり、保存済みのDatasetや学習済みモデルを自動変更しません。
 
 UTC暦月の現物リプレイは、専用Datasetを作り `native_calendar_month=True` を明示した共有ポートフォリオ経路だけで受理します。実際の月の長さを保持して約定・現金利息・年率を計算し、通常の固定時間足へ流しません。
@@ -199,7 +201,7 @@ UTC暦月の現物リプレイは、専用Datasetを作り `native_calendar_mont
 
 明示v8の3d・固定7d・UTC週足の既定Spot経路では、Gym構築時とreset前、PPO学習前、v1/v2 bundleのpolicy読込前に、Dataset identity・long-only native執行設定（isolated marginの銘柄数制約とrisk/executionレバレッジ整合を含む）・終端予約を含む宣言windowの利用可能性を共通の執行条件で検査します。Datasetの開始・終了行時刻とobjective、3つのinterval clock、経済horizonも再照合するため、利用可能な別windowへの移動だけでは実行を受理しません。処理行のfunding・企業行動・負のcash carryを拒否します。元のimmutable native Datasetを保持し、別Datasetへ切り替える場合は新しい環境を構築します。actorへ未来の観測を渡す検査ではなく、実データの承認や終端決済の保証でもありません。この固定時計の契約は維持し、月足学習には次の別時計を使います。旧checkpointの自動移行は対象外です。
 
-明示 `native_fixed_linear_carry=True` の共有口座replayは、検証済みv8の3d・固定7d・UTC週足の契約数量単位Datasetに限ります。次の始値で実約定した後の数量へ、処理足終端に割り当てた最大1件の資金調達を適用し、借入費用は始値評価のshort notionalと実経過年数から共通会計で計算します。全windowをactor呼出前に検査し、複数イベント・借入不可・欠損・企業行動・負のcash carryを拒否します。cross margin、最大レバレッジ1、決定論的MARKET・前足容量・追加latencyなし・partial-fill carryなし・終端決済指定を要求します。Spot既定経路・旧identityは変更せず、別execution-policy digestを使います。実取引所のイベント時刻・市場内経路を復元する機能ではありません。
+明示 `native_fixed_linear_carry=True` の共有口座replayは、検証済みv8の3d・固定7d・UTC週足の契約数量単位Datasetに限ります。次の始値で実約定した後の数量へ、処理足終端に割り当てた最大1件の資金調達を適用し、借入費用は始値評価のshort notionalと実経過年数から共通会計で計算します。全windowをactor呼出前に検査し、複数イベント・借入不可・欠損・企業行動・負のcash carryを拒否します。cross margin（従来は最大レバレッジ1、明示cross_strictでは設定上限まで）、決定論的MARKET・前足容量・追加latencyなし・partial-fill carryなし・終端決済指定を要求します。Spot既定経路・旧identityは変更せず、別execution-policy digestを使います。実取引所のイベント時刻・市場内経路を復元する機能ではありません。
 
 共有口座PPOにも同じ明示 `native_fixed_linear_carry=True` を指定できます。上記のDataset・費用・全windowの制約を再利用し、LONG/SHORT/HOLD/FLAT、gamma=1の固定初期資本equity delta、終端決済を共通sessionで処理します。観測変換・training contextにはキャリー専用schemaを使い、modeの違うモデルは同じデータ・費用でも読込前に拒否します。固定/月足の既存payloadは変更せず、外部pin付きのDatasetとbundleのpaired replayにも明示flagを引き継ぎます。固定scenario-v2・four-family評価・月足先物・複数funding eventや不規則sessionは対象外です。
 

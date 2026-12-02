@@ -171,8 +171,10 @@ class LoadedCandidateRun:
     provenance: Mapping[str, object]
 
     def __post_init__(self) -> None:
-        frozen_summary = freeze_json_value(self.summary)
-        frozen_provenance = freeze_json_value(self.provenance)
+        frozen_summary = _freeze_candidate_metadata(self.summary, label="summary")
+        frozen_provenance = _freeze_candidate_metadata(
+            self.provenance, label="provenance"
+        )
         if not isinstance(frozen_summary, Mapping) or not isinstance(
             frozen_provenance, Mapping
         ):
@@ -198,13 +200,14 @@ class LoadedCandidateRun:
         This uses the same versioned payload as artifact inspection; it is not
         evidence of current filesystem contents or external source authenticity.
         """
-        return content_digest(
+        return _candidate_metadata_digest(
             {
                 "schema_version": _ARTIFACT_IDENTITY_SCHEMA,
                 "summary": self.summary,
                 "returns": _semantic_returns_payload(self.returns),
                 "provenance": self.provenance,
-            }
+            },
+            label="artifact digest",
         )
 
     @property
@@ -652,6 +655,24 @@ def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
     return cast(dict[str, object], raw)
 
 
+def _freeze_candidate_metadata(value: object, *, label: str) -> object:
+    try:
+        return freeze_json_value(value)
+    except RecursionError as error:
+        raise ValueError(
+            f"candidate {label} exceeds canonical JSON recursion limit"
+        ) from error
+
+
+def _candidate_metadata_digest(value: object, *, label: str) -> str:
+    try:
+        return content_digest(value)
+    except RecursionError as error:
+        raise ValueError(
+            f"candidate {label} exceeds canonical JSON recursion limit"
+        ) from error
+
+
 def _validate_provenance(provenance: dict[str, object]) -> None:
     if provenance.get("schema_version") != PROVENANCE_SCHEMA:
         raise ValueError("unsupported candidate provenance schema")
@@ -659,9 +680,13 @@ def _validate_provenance(provenance: dict[str, object]) -> None:
     runtime = provenance.get("runtime_environment")
     if implementation is None or runtime is None:
         raise ValueError("candidate provenance manifests are required")
-    if provenance.get("implementation_digest") != content_digest(implementation):
+    if provenance.get("implementation_digest") != _candidate_metadata_digest(
+        implementation, label="provenance implementation"
+    ):
         raise ValueError("candidate provenance implementation digest mismatch")
-    if provenance.get("runtime_environment_digest") != content_digest(runtime):
+    if provenance.get("runtime_environment_digest") != _candidate_metadata_digest(
+        runtime, label="provenance runtime environment"
+    ):
         raise ValueError("candidate provenance runtime environment digest mismatch")
     context = provenance.get("research_context_digest")
     if context is not None:

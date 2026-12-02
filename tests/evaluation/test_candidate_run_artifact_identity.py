@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import sys
 import warnings
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from trade_rl.artifacts.canonical import strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.runs.artifact import (
     inspect_candidate_run_artifact,
@@ -490,3 +493,113 @@ def test_candidate_metadata_decoder_classifies_recursion(
     assert path.read_bytes() == payload
     path.write_bytes(valid)
     assert inspect_candidate_run_artifact(root) == original
+
+
+@pytest.fixture
+def bounded_candidate_recursion_limit() -> Iterator[None]:
+    previous = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(previous)
+
+
+@pytest.mark.parametrize(
+    ("location", "nested", "label"),
+    [
+        ("summary", "array", "summary"),
+        ("summary", "object", "summary"),
+        ("provenance", "array", "provenance"),
+        ("provenance", "object", "provenance"),
+        ("implementation", "array", "provenance"),
+        ("implementation", "object", "provenance implementation"),
+        ("runtime_environment", "array", "provenance"),
+        ("runtime_environment", "object", "provenance runtime environment"),
+    ],
+)
+@pytest.mark.parametrize(
+    "reader", [load_candidate_run_artifact, inspect_candidate_run_artifact]
+)
+def test_candidate_metadata_postdecode_classifies_recursion(
+    tmp_path: Path,
+    bounded_candidate_recursion_limit: None,
+    location: str,
+    label: str,
+    nested: str,
+    reader: Callable[[Path], object],
+) -> None:
+    root = tmp_path / "artifact"
+    _write_root(root, compressed=True)
+    original = inspect_candidate_run_artifact(root)
+    path = root / ("summary.json" if location == "summary" else "provenance.json")
+    valid = path.read_bytes()
+    decoded = json.loads(valid)
+    depth = 650
+    wire = (
+        "[" * depth + "0" + "]" * depth
+        if nested == "array"
+        else '{"k":' * depth + "0" + "}" * depth
+    )
+    value = json.loads(wire)
+    if location in {"summary", "provenance"}:
+        decoded["nested"] = value
+    else:
+        decoded[location]["nested"] = value
+        manifest = json.dumps(
+            decoded[location], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        decoded[f"{location}_digest"] = hashlib.sha256(manifest).hexdigest()
+        # On supported Python 3.12, array normalization can succeed where
+        # deep freeze fails. A nested mapping instead exhausts canonical
+        # recursion while hashing the inner manifest. Prove the boundary.
+        if nested == "array":
+            assert content_digest(decoded[location]) == decoded[f"{location}_digest"]
+        else:
+            with pytest.raises(RecursionError):
+                content_digest(decoded[location])
+    payload = json.dumps(
+        decoded, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    assert isinstance(strict_json_loads(payload.decode("utf-8")), dict)
+    path.write_bytes(payload)
+    with pytest.raises(
+        ValueError, match=f"^candidate {label} exceeds canonical JSON recursion limit$"
+    ) as caught:
+        reader(root)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert path.read_bytes() == payload
+    path.write_bytes(valid)
+    assert inspect_candidate_run_artifact(root) == original
+
+
+def test_loaded_candidate_digest_classifies_recursion(
+    tmp_path: Path, bounded_candidate_recursion_limit: None
+) -> None:
+    root = tmp_path / "artifact"
+    _write_root(root, compressed=True)
+    path = root / "summary.json"
+    payload = (
+        path.read_bytes().rstrip()[:-1]
+        + b',"nested":'
+        + b"[" * 350
+        + b"0"
+        + b"]" * 350
+        + b"}"
+    )
+    path.write_bytes(payload)
+    loaded = load_candidate_run_artifact(root)
+    original = loaded.artifact_digest
+    assert inspect_candidate_run_artifact(root).artifact_digest == original
+    sys.setrecursionlimit(250)
+    try:
+        with pytest.raises(
+            ValueError,
+            match="^candidate artifact digest exceeds canonical JSON recursion limit$",
+        ) as caught:
+            _ = loaded.artifact_digest
+        assert isinstance(caught.value.__cause__, RecursionError)
+    finally:
+        sys.setrecursionlimit(1000)
+    assert loaded.artifact_digest == original
+    assert path.read_bytes() == payload

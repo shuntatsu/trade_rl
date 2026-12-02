@@ -585,7 +585,11 @@ def parse_candidate_run_config(raw: Mapping[str, object]) -> CandidateRunConfig:
 def load_candidate_run_config(path: str | Path) -> CandidateRunConfig:
     """Load and validate a candidate-run JSON object from disk."""
 
-    raw_object = strict_json_loads(Path(path).read_text(encoding="utf-8"))
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        raw_object = strict_json_loads(text)
+    except RecursionError as error:
+        raise ValueError("candidate run config exceeds JSON recursion limit") from error
     if not isinstance(raw_object, dict) or any(
         not isinstance(key, str) for key in raw_object
     ):

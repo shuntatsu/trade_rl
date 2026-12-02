@@ -102,18 +102,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
             exposure_grid,
         )
         self._expected_tape_digest = expected_tape_digest
-        self._environment_digest = content_digest(
-            {
-                "schema": "hyperliquid_product_gym_context_v1",
-                "observation_schema": OBSERVATION_SCHEMA,
-                "position_fields": list(POSITION_FIELDS),
-                "account_fields": list(ACCOUNT_FIELDS),
-                "tape_digest": tape.digest,
-                "rules_digest": rules.digest,
-                "config": config.payload(),
-                "exposure_grid": exposure_grid.payload(),
-            }
-        )
+        self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
             np.asarray(exposure_grid.action_counts, dtype=np.int64)
         )
@@ -127,9 +116,79 @@ class HyperliquidPortfolioGymEnv(gym.Env):
         self._session: HyperliquidPortfolioSession | None = None
         self._done = True
 
+    def context_payload(self) -> dict[str, object]:
+        """Return the exact existing versioned environment declaration."""
+        return {
+            "schema": "hyperliquid_product_gym_context_v1",
+            "observation_schema": OBSERVATION_SCHEMA,
+            "position_fields": list(POSITION_FIELDS),
+            "account_fields": list(ACCOUNT_FIELDS),
+            "tape_digest": self._tape.digest,
+            "rules_digest": self._rules.digest,
+            "config": self._config.payload(),
+            "exposure_grid": self._grid.payload(),
+        }
+
+    def semantic_payload(self) -> dict[str, object]:
+        """Execution/observation semantics independent of a particular event tape."""
+        self._require_context()
+        context = self.context_payload()
+        del context["tape_digest"]
+        context["schema"] = "hyperliquid_product_gym_semantics_v1"
+        return context
+
+    def _require_context(self) -> None:
+        if (
+            type(self._tape) is not HyperliquidEventTape
+            or type(self._rules) is not HyperliquidRules
+            or type(self._config) is not HyperliquidSessionConfig
+            or type(self._grid) is not ExposureActionGrid
+            or type(self._expected_tape_digest) is not str
+            or self._expected_tape_digest != self._tape.digest
+            or self.observation_schema != OBSERVATION_SCHEMA
+            or content_digest(self.context_payload()) != self._environment_digest
+        ):
+            raise ValueError("product environment context drift")
+        action, observation = self.action_space, self.observation_space
+        limit = np.finfo(np.float32).max
+        if (
+            type(action) is not spaces.MultiDiscrete
+            or action.dtype != np.dtype(np.int64)
+            or action.shape != (len(self._grid.symbols),)
+            or not np.array_equal(action.nvec, self._grid.action_counts)
+            or not np.array_equal(
+                action.start, np.zeros(len(self._grid.symbols), dtype=np.int64)
+            )
+            or type(observation) is not spaces.Box
+            or observation.dtype != np.dtype(np.float32)
+            or observation.shape
+            != (len(POSITION_FIELDS) * len(self._rules.assets) + len(ACCOUNT_FIELDS),)
+            or observation.low.shape != observation.shape
+            or observation.high.shape != observation.shape
+            or not np.all(observation.low == -limit)
+            or not np.all(observation.high == limit)
+        ):
+            raise ValueError("product environment space drift")
+
     @property
     def environment_digest(self) -> str:
+        self._require_context()
         return self._environment_digest
+
+    def fresh(self) -> HyperliquidPortfolioGymEnv:
+        """Create an independent session over the same pinned declarations."""
+        self._require_context()
+        return HyperliquidPortfolioGymEnv(
+            self._tape,
+            self._rules,
+            expected_tape_digest=self._expected_tape_digest,
+            config=self._config,
+            exposure_grid=self._grid,
+        )
+
+    def decode_action(self, action: object) -> tuple[int, ...]:
+        self._require_context()
+        return self._grid.decode(action)
 
     @property
     def account(self) -> FuturesMarginAccount:
@@ -197,6 +256,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
     def reset(
         self, *, seed: int | None = None, options: dict[str, object] | None = None
     ) -> tuple[np.ndarray, dict[str, object]]:
+        self._require_context()
         if options:
             raise ValueError("product Gym reset options are unsupported")
         super().reset(seed=seed)
@@ -220,7 +280,7 @@ class HyperliquidPortfolioGymEnv(gym.Env):
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, object]]:
         if self._done or self._session is None:
             raise RuntimeError("product environment requires reset")
-        codes = self._grid.decode(action)
+        codes = self.decode_action(action)
         targets = tuple(
             None if code == 0 else row[code - 1]
             for row, code in zip(self._grid.signed_targets, codes, strict=True)

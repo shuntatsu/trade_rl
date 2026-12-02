@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 from collections.abc import Mapping
@@ -22,6 +23,7 @@ from trade_rl.data.artifacts.publication import (
     publish_market_dataset_artifact,
 )
 from trade_rl.data.market import MarketDataset
+from trade_rl.evaluation.experiments._json_io import bounded_m2_json_bytes
 from trade_rl.evaluation.experiments.bootstrap._json_reader import _read_json_object
 from trade_rl.evaluation.experiments.bootstrap.binance import (
     FrozenBinanceSource,
@@ -101,16 +103,16 @@ class CanonicalM2BootstrapResult:
 
 
 def _write_json(path: Path, payload: Mapping[str, object]) -> None:
-    path.write_text(
+    encoded = (
         json.dumps(
             dict(payload),
             allow_nan=False,
             sort_keys=True,
             separators=(",", ":"),
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        + os.linesep
+    ).encode("utf-8")
+    path.write_bytes(bounded_m2_json_bytes(encoded, field="bootstrap JSON"))
 
 
 def _require_digest(value: object, *, field: str) -> str:

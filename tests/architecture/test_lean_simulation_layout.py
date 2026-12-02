@@ -32,6 +32,7 @@ EXPECTED_PACKAGE_FILES = {
         "futures.py",
         "credit.py",
         "reservation.py",
+        "liquidation.py",
     },
     "stateful": {
         "__init__.py",
@@ -194,7 +195,13 @@ def test_margin_policy_is_an_independent_numeric_authority() -> None:
 
 
 def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> None:
-    for name in ("_values.py", "futures.py", "credit.py", "reservation.py"):
+    for name in (
+        "_values.py",
+        "futures.py",
+        "credit.py",
+        "reservation.py",
+        "liquidation.py",
+    ):
         imports = _imported_modules(SIMULATION / "product_accounts" / name)
         assert not any(
             module.startswith(

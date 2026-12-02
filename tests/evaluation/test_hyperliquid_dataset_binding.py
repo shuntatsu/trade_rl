@@ -274,3 +274,47 @@ def test_full_artifact_and_tape_are_independently_pinned(tmp_path):
     (root / "arrays.npz").write_bytes(b"invalid")
     with pytest.raises(ValueError):
         _load(root, artifact, tape, rules)
+
+
+def test_published_isolated_session_uses_independent_tape_and_artifact_pins(tmp_path):
+    from tests.simulation.test_product_accounts import _intent
+    from trade_rl.evaluation.hyperliquid_dataset import (
+        build_published_hyperliquid_collateral_session,
+    )
+    from trade_rl.simulation.product_accounts.isolated import (
+        HyperliquidCollateralPolicy,
+    )
+
+    ds, tape, rules = _inputs()
+    artifact = publish_market_dataset_artifact(tmp_path / "data", ds)
+    policy = HyperliquidCollateralPolicy(
+        rules, ds.dataset_id, F(1000), (5,), (("BTC", F(400)),)
+    )
+    kwargs = dict(
+        dataset_artifact_root=artifact.root,
+        expected_dataset_artifact_digest=artifact.artifact_digest,
+        tape_payload=tape.payload(),
+        expected_tape_digest=tape.digest,
+        policy=policy,
+        expected_policy_digest=policy.digest,
+    )
+    session = build_published_hyperliquid_collateral_session(**kwargs)
+    assert session.published_dataset_artifact_digest == artifact.artifact_digest
+    assert session.portfolio.unallocated_quote == 600
+    a = session.portfolio.scope_for_symbol("BTC")
+    session = session.reserve(
+        "BTC",
+        _intent(a, 1, seq=a.mark_index),
+        price_ceiling=F(1005),
+        fee_rate_ceiling=F(1, 1000),
+    )
+    session, result = session.advance()
+    assert result.results[0].fills[0].quantity == 1
+    assert session.portfolio.unallocated_quote == 600
+    for changed in (
+        {"expected_dataset_artifact_digest": "f" * 64},
+        {"expected_tape_digest": "f" * 64},
+        {"expected_policy_digest": "f" * 64},
+    ):
+        with pytest.raises(ValueError):
+            build_published_hyperliquid_collateral_session(**(kwargs | changed))

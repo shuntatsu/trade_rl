@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from typing import Literal
 
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.simulation.product_accounts._values import (
@@ -25,6 +26,13 @@ from trade_rl.simulation.product_accounts._values import (
 )
 
 _SCHEMA = "linear_futures_account_v1"
+
+
+def _validate_collateral_scope(value: object) -> None:
+    if value is not None and (
+        type(value) is not str or value not in ("cross", "isolated")
+    ):
+        raise ValueError("invalid futures collateral scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,11 +198,19 @@ class FuturesAccount:
     fees_quote: Fraction = ZERO
     funding_pnl_quote: Fraction = ZERO
     revision: int = 0
+    collateral_scope: Literal["cross", "isolated"] | None = None
+    net_collateral_transfers_quote: Fraction = ZERO
 
     def __post_init__(self) -> None:
         symbol(self.quote_currency)
         amount(self.initial_wallet_quote, "initial wallet", positive=True)
+        _validate_collateral_scope(self.collateral_scope)
+        amount(self.net_collateral_transfers_quote, "net internal collateral transfers")
+        if self.collateral_scope is None and self.net_collateral_transfers_quote:
+            raise ValueError("internal collateral transfers require an explicit scope")
         roster(self.positions, FuturesPosition, field="futures positions")
+        if self.collateral_scope == "isolated" and len(self.positions) != 1:
+            raise ValueError("isolated wallet requires one position")
         if len({p.contract.symbol for p in self.positions}) != len(self.positions):
             raise ValueError("duplicate futures contract")
         amount(self.fees_quote, "fees", nonnegative=True)
@@ -210,6 +226,8 @@ class FuturesAccount:
         initial_wallet_quote: Fraction,
         contracts: tuple[LinearContract, ...],
         marks: tuple[Fraction, ...],
+        *,
+        collateral_scope: Literal["cross", "isolated"] | None = None,
     ) -> FuturesAccount:
         roster(contracts, LinearContract, field="contracts")
         if type(marks) is not tuple or len(marks) != len(contracts):
@@ -221,6 +239,7 @@ class FuturesAccount:
                 FuturesPosition(contract, ZERO, None, mark)
                 for contract, mark in zip(contracts, marks, strict=True)
             ),
+            collateral_scope=collateral_scope,
         )
 
     @property
@@ -241,6 +260,7 @@ class FuturesAccount:
     def wallet_quote(self) -> Fraction:
         return amount(
             self.initial_wallet_quote
+            + self.net_collateral_transfers_quote
             + self.realized_pnl_quote
             + self.funding_pnl_quote
             - self.fees_quote,
@@ -299,7 +319,7 @@ class FuturesAccount:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": _SCHEMA,
             "quote_currency": self.quote_currency,
             "initial_wallet_quote": str(self.initial_wallet_quote),
@@ -308,6 +328,13 @@ class FuturesAccount:
             "funding_pnl_quote": str(self.funding_pnl_quote),
             "revision": self.revision,
         }
+        if self.collateral_scope is not None:
+            payload.update(
+                schema="linear_futures_collateral_scope_account_v1",
+                collateral_scope=self.collateral_scope,
+                net_collateral_transfers_quote=str(self.net_collateral_transfers_quote),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -315,6 +342,10 @@ class FuturesAccount:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> FuturesAccount:
+        scoped = (
+            type(value) is dict
+            and value.get("schema") == "linear_futures_collateral_scope_account_v1"
+        )
         p = record(
             value,
             {
@@ -325,10 +356,17 @@ class FuturesAccount:
                 "fees_quote",
                 "funding_pnl_quote",
                 "revision",
-            },
+            }
+            | (
+                {"collateral_scope", "net_collateral_transfers_quote"}
+                if scoped
+                else set()
+            ),
             field="futures account",
         )
-        if type(p["schema"]) is not str or p["schema"] != _SCHEMA:
+        if (not scoped and p["schema"] != _SCHEMA) or (
+            scoped and p["collateral_scope"] not in ("cross", "isolated")
+        ):
             raise ValueError("unsupported futures account schema")
         account = cls(
             symbol(p["quote_currency"]),
@@ -340,6 +378,12 @@ class FuturesAccount:
             fraction(p["fees_quote"], "fees"),
             fraction(p["funding_pnl_quote"], "funding P&L"),
             revision(p["revision"]),
+            p["collateral_scope"] if scoped else None,
+            fraction(
+                p["net_collateral_transfers_quote"], "net internal collateral transfers"
+            )
+            if scoped
+            else ZERO,
         )
         require_payload(account.payload(), value, expected_digest)
         return account

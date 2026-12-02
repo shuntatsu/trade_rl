@@ -14,11 +14,14 @@ from trade_rl._validation import require_sha256
 from trade_rl.artifacts.atomic_write import atomic_write_bytes
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.artifacts.verified_file import read_regular_file_snapshot
 from trade_rl.data import (
     MarketDataset,
     PublishedDatasetArtifact,
     load_published_market_dataset_artifact,
+)
+from trade_rl.evaluation.experiments._json_io import (
+    bounded_m2_json_bytes,
+    read_m2_json_snapshot,
 )
 from trade_rl.evaluation.experiments.contracts import ResolvedRunConfig, StudyPlan
 from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
@@ -766,7 +769,12 @@ def execute_evidence_set(
         )
         manifest = evidence.to_payload()
         manifest["semantic_config"] = seedless_contract
-        atomic_write_bytes(staging / "manifest.json", canonical_json_bytes(manifest))
+        atomic_write_bytes(
+            staging / "manifest.json",
+            bounded_m2_json_bytes(
+                canonical_json_bytes(manifest), field="EvidenceSet manifest"
+            ),
+        )
         completed = evidence
 
     with store.mutation_lock():
@@ -787,9 +795,7 @@ def _read_manifest(root: Path) -> dict[str, object]:
     if is_symlink:
         raise ArtifactIntegrityError("EvidenceSet manifest must not be a symlink")
     try:
-        payload = read_regular_file_snapshot(
-            manifest_path, field="EvidenceSet manifest"
-        )
+        payload = read_m2_json_snapshot(manifest_path, field="EvidenceSet manifest")
     except ValueError as error:
         raise ArtifactIntegrityError(str(error)) from error
     try:

@@ -23,7 +23,10 @@ from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.artifacts.verified_file import (
     _open_directory_descriptor_nofollow,
     _trusted_process_directory_fd,
-    read_regular_file_snapshot,
+)
+from trade_rl.evaluation.experiments._json_io import (
+    bounded_m2_json_bytes,
+    read_m2_json_snapshot,
 )
 from trade_rl.evaluation.experiments.errors import (
     ArtifactIntegrityError,
@@ -695,7 +698,11 @@ class StudyStore:
                 with staging.open("xb") as handle:
                     opened = os.fstat(handle.fileno())
                     stage_identity = (opened.st_dev, opened.st_ino)
-                    handle.write(canonical_json_bytes(value))
+                    handle.write(
+                        bounded_m2_json_bytes(
+                            canonical_json_bytes(value), field="Study artifact"
+                        )
+                    )
                     handle.flush()
                     os.fsync(handle.fileno())
                     check_parent()
@@ -818,7 +825,7 @@ class StudyStore:
     def _read_json_locked(self, relative: Path) -> dict[str, object]:
         target = self._checked_target(relative)
         try:
-            encoded = read_regular_file_snapshot(target, field="Study artifact")
+            encoded = read_m2_json_snapshot(target, field="Study artifact")
         except ValueError as error:
             raise ArtifactIntegrityError(str(error)) from error
         try:

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
@@ -286,13 +286,26 @@ def prepare_credit_study(
 
 @dataclass(frozen=True, slots=True)
 class CreditStudyOutcome:
+    """Summary bytes and their raw identity, not evidence admission.
+
+    The summary accessor decodes an object; summary_digest hashes exactly the
+    stored bytes. verify_credit_study independently requires the replayed
+    canonical bytes to match the persisted snapshot, even with a valid raw pin.
+    """
+
     summary_bytes: bytes
 
     @property
     def summary(self) -> dict[str, Any]:
-        return cast(
-            dict[str, Any], strict_json_loads(self.summary_bytes.decode("utf-8"))
-        )
+        try:
+            value = strict_json_loads(self.summary_bytes.decode("utf-8"))
+        except RecursionError as error:
+            raise ValueError(
+                "credit Study summary exceeds JSON recursion limit"
+            ) from error
+        if type(value) is not dict:
+            raise ValueError("credit Study summary must be a JSON object")
+        return value
 
     @property
     def summary_digest(self) -> str:

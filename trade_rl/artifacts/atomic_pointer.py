@@ -43,19 +43,23 @@ def atomic_replace_bytes(path: Path, payload: bytes) -> AtomicReplaceResult:
     temporary = target.with_name(
         f".{target.name}.tmp-{os.getpid()}-{_temporary_name_suffix()}"
     )
+    # A failed exclusive open does not confer ownership of the stage.
+    handle = temporary.open("xb")
     try:
-        with temporary.open("xb") as handle:
+        with handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
-        try:
-            _fsync_directory(target.parent)
-        except OSError as error:
-            raise AtomicReplaceDurabilityError(target) from error
-        return AtomicReplaceResult(path=target, replaced=True, durable=True)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+    # Replacement consumed our stage; its name may now belong to another writer.
+    try:
+        _fsync_directory(target.parent)
+    except OSError as error:
+        raise AtomicReplaceDurabilityError(target) from error
+    return AtomicReplaceResult(path=target, replaced=True, durable=True)
 
 
 __all__ = [

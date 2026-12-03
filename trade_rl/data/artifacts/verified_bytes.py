@@ -43,15 +43,21 @@ def load_dataset_from_verified_bytes(
 
     if type(manifest_bytes) is not bytes or type(arrays_bytes) is not bytes:
         raise TypeError("manifest and arrays must be bytes")
-    manifest = dict(
-        _mapping(
-            strict_json_loads(manifest_bytes.decode("utf-8")), field="dataset manifest"
-        )
-    )
+    try:
+        raw = strict_json_loads(manifest_bytes.decode("utf-8"))
+    except RecursionError as error:
+        raise ValueError("dataset manifest exceeds JSON recursion limit") from error
+    manifest = dict(_mapping(raw, field="dataset manifest"))
     artifact_digest = _string(
         manifest.pop("artifact_digest", None), field="artifact_digest"
     )
-    if content_digest(manifest) != artifact_digest:
+    try:
+        actual_digest = content_digest(manifest)
+    except RecursionError as error:
+        raise ValueError(
+            "dataset manifest exceeds canonical JSON recursion limit"
+        ) from error
+    if actual_digest != artifact_digest:
         raise ValueError("dataset manifest digest mismatch")
     artifact_schema = manifest.get("schema_version")
     if artifact_schema not in {
@@ -67,7 +73,12 @@ def load_dataset_from_verified_bytes(
         scalar_meta.get("identity_payload_json"),
         field="dataset.identity_payload_json",
     )
-    identity_schema = parse_identity_json(identity_payload_json).get("schema")
+    try:
+        identity_schema = parse_identity_json(identity_payload_json).get("schema")
+    except RecursionError as error:
+        raise ValueError(
+            "dataset identity payload exceeds JSON recursion limit"
+        ) from error
     if artifact_schema != _artifact_schema_for_identity(identity_schema):
         raise ValueError("artifact and identity schemas do not match")
     if manifest.get("arrays_file") != DATASET_ARRAYS_NAME:
@@ -126,4 +137,10 @@ def load_dataset_from_verified_bytes(
     top_level_dataset_id = _string(manifest.get("dataset_id"), field="dataset_id")
     if scalar_meta.get("dataset_id") != top_level_dataset_id:
         raise ValueError("dataset_id does not match canonical dataset metadata")
-    return _restore_dataset(scalar_meta, arrays, artifact_schema), artifact_digest
+    # Reconstruction canonicalizes the embedded identity again against the
+    # actual arrays. Do not change the frozen shared constructor or its hashes.
+    try:
+        dataset = _restore_dataset(scalar_meta, arrays, artifact_schema)
+    except RecursionError as error:
+        raise ValueError("dataset reconstruction exceeds recursion limit") from error
+    return dataset, artifact_digest

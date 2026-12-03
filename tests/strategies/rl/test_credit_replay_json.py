@@ -1,8 +1,11 @@
 """Synthetic malformed receipt boundary checks; no actor or training execution."""
 
+import subprocess
+import sys
 from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -111,3 +114,68 @@ def test_valid_step_receipts_preserve_order_and_identity() -> None:
     assert replay.payload()["step_receipts"] == list(receipts)
     assert replay.digest == digest
     assert replay.step_receipts == raw
+
+
+@pytest.mark.parametrize("shape", ["object", "mixed"])
+@pytest.mark.parametrize("member", ["terminal", "receipt"])
+def test_replay_digest_classifies_post_decode_recursion(shape, member):
+    script = """
+import runpy
+import sys
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+from trade_rl.strategies.rl.credit_replay import CreditPolicyReplay
+
+assert Path(CreditPolicyReplay.payload.__code__.co_filename).resolve() == (
+    Path.cwd() / "trade_rl/strategies/rl/credit_replay.py"
+).resolve()
+make = runpy.run_path("tests/strategies/rl/test_credit_replay_json.py")["_replay"]
+shape, member = sys.argv[1:]
+raw = (b'{"x":' * 300 + b'0' + b'}' * 300 if shape == "object"
+       else b'{"x":' + b'[{"x":' * 200 + b'0' + b'}]' * 200 + b'}')
+normal = make(b"{}")
+expected = sha256(canonical_json_bytes(normal.payload())).hexdigest()
+if member == "terminal":
+    replay = make(raw)
+else:
+    replay = replace(normal, actions=((0,),), step_receipts=(raw,),
+                     step_digests=(sha256(raw).hexdigest(),))
+sys.setrecursionlimit(500)
+decoded = strict_json_loads(raw.decode("utf-8"))
+assert type(decoded) is dict
+payload = replay.payload()
+assert type(payload) is dict
+if member == "terminal":
+    assert type(replay.terminal_state_payload) is dict
+    assert type(payload["terminal_state"]) is dict
+    assert replay.terminal_state_bytes == raw
+    assert replay.terminal_state_digest == sha256(raw).hexdigest()
+else:
+    assert type(payload["step_receipts"][0]) is dict
+    assert replay.step_receipts == (raw,)
+    assert replay.step_digests == (sha256(raw).hexdigest(),)
+try:
+    canonical_json_bytes(payload)
+except RecursionError:
+    pass
+else:
+    raise AssertionError("post-decode canonical recursion witness missing")
+try:
+    replay.digest
+except ValueError as exc:
+    assert "canonical JSON recursion limit" in str(exc), repr(exc)
+    assert isinstance(exc.__cause__, RecursionError), repr(exc)
+else:
+    raise AssertionError("recursive digest accepted")
+assert normal.digest == expected
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, shape, member],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

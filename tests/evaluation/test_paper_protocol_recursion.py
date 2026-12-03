@@ -1,5 +1,7 @@
 """Malformed synthetic protocol inputs must retain the pre-lock refusal contract."""
 
+from pathlib import Path
+
 import pytest
 
 from trade_rl.artifacts.canonical import canonical_json_bytes
@@ -35,10 +37,14 @@ def test_real_canonical_recursion_is_classified_in_child_process():
 
     script = """
 import sys
+from pathlib import Path
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.evaluation.paper.predecessor import (
     ProtocolFormatError, load_canonical_protocol, loads_without_duplicate_keys,
 )
+assert Path(load_canonical_protocol.__code__.co_filename).resolve() == (
+    Path.cwd() / "trade_rl/evaluation/paper/predecessor.py"
+).resolve()
 sys.setrecursionlimit(500)
 raw = b'{"protocol":' + b'{"x":' * 300 + b'null' + b'}' * 300 + b',"schema":"synthetic"}'
 value = loads_without_duplicate_keys(raw)
@@ -58,6 +64,10 @@ normal = {"protocol": {}, "schema": "synthetic"}
 assert load_canonical_protocol(canonical_json_bytes(normal)) == normal
 """
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=20
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr

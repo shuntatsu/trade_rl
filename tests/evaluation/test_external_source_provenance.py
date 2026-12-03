@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import lzma
 import stat
+import struct
 import zipfile
+import zlib
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -305,3 +309,139 @@ def test_wheel_must_have_single_complete_metadata_roster(inputs):
     )
     with pytest.raises(ValueError, match="metadata roster"):
         _verify(core, altered)
+
+
+def test_unsupported_wheel_source_compression_is_invalid_archive(inputs):
+    core, research = inputs
+    original = research.wheel.read_bytes()
+    raw = bytearray(original)
+    # Change the actual local and central ZIP method for the first pinned
+    # package member. Preserve its size, filename, CRC and all other members.
+    with zipfile.ZipFile(research.wheel) as wheel:
+        member = wheel.getinfo("research_test/__init__.py")
+        central = wheel.start_dir
+        assert wheel.infolist()[0] == member
+    assert raw[member.header_offset : member.header_offset + 4] == b"PK\x03\x04"
+    assert raw[central : central + 4] == b"PK\x01\x02"
+    raw[member.header_offset + 8 : member.header_offset + 10] = (99).to_bytes(
+        2, "little"
+    )
+    raw[central + 10 : central + 12] = (99).to_bytes(2, "little")
+    research.wheel.write_bytes(raw)
+    altered = replace(
+        research,
+        pin=replace(research.pin, wheel_sha256=_hash(raw), wheel_size_bytes=len(raw)),
+    )
+    with pytest.raises(ValueError, match="unsupported wheel compression") as caught:
+        _verify(core, altered)
+    assert isinstance(caught.value.__cause__, NotImplementedError)
+    assert research.wheel.read_bytes() == raw
+    research.wheel.write_bytes(original)
+    assert _verify(core, research).research == research.pin
+
+
+def _with_compression(research, method):
+    with zipfile.ZipFile(research.wheel, "w", compression=method) as wheel:
+        for row in research.pin.files:
+            wheel.writestr(
+                f"research_test/{row.path}",
+                (research.installed_package / row.path).read_bytes(),
+            )
+        wheel.writestr("research_test-0.1.dist-info/METADATA", b"Version: 0.1\n")
+        wheel.writestr("research_test-0.1.dist-info/WHEEL", b"Wheel-Version: 1.0\n")
+        wheel.writestr("research_test-0.1.dist-info/RECORD", b"")
+    original = research.wheel.read_bytes()
+    valid = replace(
+        research,
+        pin=replace(
+            research.pin, wheel_sha256=_hash(original), wheel_size_bytes=len(original)
+        ),
+    )
+    return valid
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_cause"),
+    [
+        (zipfile.ZIP_DEFLATED, zlib.error),
+        (zipfile.ZIP_BZIP2, OSError),
+        (zipfile.ZIP_LZMA, lzma.LZMAError),
+    ],
+)
+def test_corrupt_pinned_compressed_source_refused(inputs, method, expected_cause):
+    core, research = inputs
+    valid = _with_compression(research, method)
+    original = research.wheel.read_bytes()
+    before = _verify(core, valid)
+    with zipfile.ZipFile(research.wheel) as wheel:
+        member = wheel.getinfo("research_test/__init__.py")
+    raw = bytearray(original)
+    offset = (
+        member.header_offset
+        + 30
+        + sum(struct.unpack_from("<HH", raw, member.header_offset + 26))
+    )
+    assert member.compress_type == method
+    assert raw[member.header_offset : member.header_offset + 4] == b"PK\x03\x04"
+    if method == zipfile.ZIP_DEFLATED:
+        # Reserved DEFLATE block type.
+        raw[offset] = 7
+    elif method == zipfile.ZIP_BZIP2:
+        assert raw[offset : offset + 2] == b"BZ"
+        raw[offset : offset + 4] = b"xxxx"
+    else:
+        # The LZMA properties byte after the four-byte ZIP LZMA header.
+        raw[offset + 4] = 255
+    assert raw != original
+    research.wheel.write_bytes(raw)
+    altered = replace(
+        research,
+        pin=replace(research.pin, wheel_sha256=_hash(raw), wheel_size_bytes=len(raw)),
+    )
+    try:
+        with pytest.raises(
+            ValueError, match="invalid wheel member compression stream"
+        ) as caught:
+            _verify(core, altered)
+        assert type(caught.value.__cause__) is expected_cause
+        assert research.wheel.read_bytes() == raw
+    finally:
+        research.wheel.write_bytes(original)
+    assert _verify(core, valid, expected=before.digest) == before
+
+
+@pytest.mark.parametrize(
+    "method",
+    [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA],
+)
+@pytest.mark.parametrize("kind", ["device", "permission", "errno-less"])
+def test_member_operational_io_error_not_reclassified(
+    inputs, monkeypatch, method, kind
+):
+    core, research = inputs
+    research = _with_compression(research, method)
+    before = _verify(core, research)
+    original = research.wheel.read_bytes()
+    failure = {
+        "device": OSError(errno.EIO, "synthetic device read failure"),
+        "permission": PermissionError(errno.EACCES, "synthetic permission failure"),
+        "errno-less": OSError("synthetic unrelated read failure"),
+    }[kind]
+    real_read = zipfile.ZipExtFile.read
+    observed = []
+
+    def fail_read(handle, *args, **kwargs):
+        if handle.name == "research_test/__init__.py":
+            assert handle._compress_type == method
+            observed.append(handle.name)
+            raise failure
+        return real_read(handle, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.ZipExtFile, "read", fail_read)
+        with pytest.raises(OSError) as caught:
+            _verify(core, research)
+        assert caught.value is failure
+    assert observed == ["research_test/__init__.py"]
+    assert research.wheel.read_bytes() == original
+    assert _verify(core, research, expected=before.digest) == before

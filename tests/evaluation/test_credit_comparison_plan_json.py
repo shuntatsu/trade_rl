@@ -77,17 +77,51 @@ def test_valid_plan_payload_and_digest_are_stable() -> None:
     assert result.plan_digest == sha256(raw).hexdigest()
 
 
-@pytest.mark.parametrize("raw", [b"[]", b"[" * 10000 + b"0" + b"]" * 10000])
-def test_comparison_rejects_malformed_replay_receipt(raw: bytes) -> None:
+@pytest.mark.parametrize("arm_name", ["baseline", "candidate"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"[]",
+        b"null",
+        b"true",
+        b"1",
+        b'"x"',
+        b"[" * 10000 + b"0" + b"]" * 10000,
+        b'{"x":' * 10000 + b"0" + b"}" * 10000,
+    ],
+    ids=["array", "null", "bool", "int", "string", "deep-array", "deep-object"],
+)
+def test_comparison_rejects_malformed_replay_receipt(raw: bytes, arm_name: str) -> None:
     result = _result(b"{}")
-    for arm in ("baseline", "candidate"):
-        invalid = replace(
-            result, **{arm: replace(result.baseline, step_receipts=(raw,))}
-        )
-        with pytest.raises(ValueError, match="step receipt"):
-            invalid.payload()
-        with pytest.raises(ValueError, match="step receipt"):
-            invalid.digest
+    original = getattr(result, arm_name)
+    arm = replace(
+        original,
+        actions=((0,),),
+        step_digests=(sha256(raw).hexdigest(),),
+        step_receipts=(raw,),
+    )
+    invalid = replace(result, **{arm_name: arm})
+    for read in (invalid.payload, lambda: invalid.digest):
+        with pytest.raises(ValueError, match="step receipt") as caught:
+            read()
+        if len(raw) > 10000:
+            assert "recursion" in str(caught.value)
+            assert isinstance(caught.value.__cause__, RecursionError)
+        else:
+            assert "JSON object" in str(caught.value)
+            assert caught.value.__cause__ is None
+    assert arm.actions == ((0,),)
+    assert arm.step_receipts == (raw,)
+    assert arm.step_digests == (sha256(raw).hexdigest(),)
+    assert getattr(result, arm_name) is original
+    valid_raw = b"{}"
+    valid_arm = replace(
+        arm,
+        step_receipts=(valid_raw,),
+        step_digests=(sha256(valid_raw).hexdigest(),),
+    )
+    valid = replace(result, **{arm_name: valid_arm})
+    assert valid.digest == sha256(canonical_json_bytes(valid.payload())).hexdigest()
 
 
 @pytest.mark.parametrize("arm_name", ["baseline", "candidate"])

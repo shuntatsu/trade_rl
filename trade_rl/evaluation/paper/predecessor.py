@@ -360,7 +360,7 @@ def load_canonical_protocol(raw: bytes) -> dict[str, Any]:
     value = loads_without_duplicate_keys(raw)
     try:
         canonical = canonical_json_bytes(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, RecursionError) as error:
         raise ProtocolFormatError("protocol JSON is not canonical") from error
     if (
         type(value) is not dict
@@ -380,7 +380,10 @@ def loads_without_duplicate_keys(raw: bytes | str) -> Any:
             raise DuplicateKeyError("protocol JSON repeats an object key")
         return dict(pairs)
 
-    return json.loads(raw, object_pairs_hook=reject)
+    try:
+        return json.loads(raw, object_pairs_hook=reject)
+    except RecursionError as error:
+        raise ProtocolFormatError("protocol JSON exceeds recursion limit") from error
 
 
 def read_predecessor_status(

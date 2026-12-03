@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from hashlib import sha256
 from statistics import median
 from typing import Any
 
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
-from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.comparison.bootstrap import moving_block_mean_test
 from trade_rl.evaluation.experiments.contracts._common import (
     contract_non_negative_int,
@@ -112,12 +112,18 @@ def credit_event_rewards(
         raise ValueError("credit event sample receipts exceed byte bound")
     amount(replay.total_reward, "credit sample total reward")
     amount(replay.final_equity_quote, "credit sample terminal equity")
-    state = CreditEventState.from_payload(
-        replay.terminal_state_payload,
-        expected_digest=replay.terminal_state_digest,
-        policy=policy,
-        expected_policy_digest=policy.digest,
-    )
+    try:
+        terminal = replay.terminal_state_payload
+        state = CreditEventState.from_payload(
+            terminal,
+            expected_digest=replay.terminal_state_digest,
+            policy=policy,
+            expected_policy_digest=policy.digest,
+        )
+    except RecursionError as error:
+        raise ValueError(
+            "credit terminal state exceeds JSON recursion limit"
+        ) from error
     ledger = state.account.credit.account
     balances = ledger.balances
     settled = (
@@ -146,12 +152,19 @@ def credit_event_rewards(
     for i, (raw, digest) in enumerate(
         zip(replay.step_receipts, replay.step_digests, strict=True)
     ):
-        receipt = strict_json_loads(raw.decode("utf-8"))
+        try:
+            receipt = strict_json_loads(raw.decode("utf-8"))
+            canonical = canonical_json_bytes(receipt) if type(receipt) is dict else None
+        except RecursionError as error:
+            raise ValueError(
+                "credit actor receipt exceeds JSON recursion limit"
+            ) from error
         final_step = i == len(replay.step_receipts) - 1
         if (
             type(receipt) is not dict
-            or canonical_json_bytes(receipt) != raw
-            or content_digest(receipt) != digest
+            or canonical != raw
+            # The preceding equality proves raw is the canonical byte string.
+            or sha256(raw).hexdigest() != digest
             or receipt.get("schema") != "local_credit_weight_step_v1"
             or receipt.get("session_digest") != session_digest
             or receipt.get("terminated") is not final_step

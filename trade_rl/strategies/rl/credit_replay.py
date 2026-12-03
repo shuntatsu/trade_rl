@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
@@ -21,8 +21,29 @@ _MAX_STEPS = 100_000
 _MAX_RECEIPT_BYTES = 64 * 1024 * 1024
 
 
+def _decode_replay_object(raw: bytes, label: str) -> dict[str, Any]:
+    try:
+        value = strict_json_loads(raw.decode("utf-8"))
+    except RecursionError as error:
+        raise ValueError(
+            f"credit replay {label} exceeds JSON recursion limit"
+        ) from error
+    if type(value) is not dict:
+        raise ValueError(f"credit replay {label} must be a JSON object")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class CreditPolicyReplay:
+    """Native result projection, not admission of arbitrary receipt bytes.
+
+    payload() decodes the recorded objects; digest additionally canonicalizes
+    that projection and classifies serialization recursion as ValueError.
+    Callers serializing arbitrary projections directly own their error boundary.
+    Published evidence is verified against deterministic replay, not this type
+    or a digest of an independently constructed result alone.
+    """
+
     environment_digest: str
     actions: tuple[tuple[int, ...], ...]
     step_digests: tuple[str, ...]
@@ -47,9 +68,7 @@ class CreditPolicyReplay:
 
     @property
     def terminal_state_payload(self) -> dict[str, Any]:
-        return cast(
-            dict[str, Any], strict_json_loads(self.terminal_state_bytes.decode("utf-8"))
-        )
+        return _decode_replay_object(self.terminal_state_bytes, "terminal state")
 
     def payload(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -60,7 +79,7 @@ class CreditPolicyReplay:
             "actions": [list(a) for a in self.actions],
             "step_digests": list(self.step_digests),
             "step_receipts": [
-                strict_json_loads(b.decode("utf-8")) for b in self.step_receipts
+                _decode_replay_object(b, "step receipt") for b in self.step_receipts
             ],
             "total_reward": str(self.total_reward),
             "final_equity_quote": str(self.final_equity_quote),
@@ -79,7 +98,13 @@ class CreditPolicyReplay:
 
     @property
     def digest(self) -> str:
-        return content_digest(self.payload())
+        payload = self.payload()
+        try:
+            return content_digest(payload)
+        except RecursionError as error:
+            raise ValueError(
+                "credit replay exceeds canonical JSON recursion limit"
+            ) from error
 
 
 def replay_credit_actor(

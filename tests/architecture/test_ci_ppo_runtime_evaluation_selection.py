@@ -239,3 +239,27 @@ def test_ppo_runtime_requires_joint_allocation_actual_ppo_and_study():
         assert f'"{case}"' in job
     assert "assert len(joint) == 6" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_full_software_ci_requires_dedicated_clearing_postgres():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  market-store:\n", 1)[1].split(
+        "  main-integrated-software-verification:\n", 1
+    )[0]
+    assert "clearing-postgres:" in job
+    assert "POSTGRES_DB: clearing_registry" in job
+    assert "TRADE_RL_TEST_CLEARING_URL:" in job
+    assert "tests/evaluation/test_clearing_registry.py" in job
+    assert "test_real_process_concurrency_single_winner" in job
+    assert "test_database_global_capital_claims_and_atomic_creation" in job
+    assert "test_independent_batch_not_blocked_by_frontier_lock" in job
+    assert "test_process_exit_before_commit_recovers_both_accounts" in job
+    assert "test_process_exit_after_commit_exact_retry_is_idempotent" in job
+    assert '("skipped", "failure", "error")' in job
+    assert "assert required <= names" in job
+    assert (
+        "market-store"
+        in workflow.split("  pr-software-verification:\n", 1)[1].split(
+            "  independent-review:\n", 1
+        )[0]
+    )

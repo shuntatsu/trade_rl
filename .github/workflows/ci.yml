@@ -510,7 +510,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      clearing-postgres:
+        image: postgres:16.16-bookworm
+        env:
+          POSTGRES_USER: clearing_registry
+          POSTGRES_PASSWORD: ci-only-throwaway-clearing-service
+          POSTGRES_DB: clearing_registry
+        ports:
+          - 55434:5432
+        options: >-
+          --health-cmd "pg_isready -U clearing_registry -d clearing_registry"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
+      TRADE_RL_TEST_CLEARING_URL: postgresql://clearing_registry:ci-only-throwaway-clearing-service@127.0.0.1:55434/clearing_registry
       TRADE_RL_TEST_POSTGRES_URL: postgresql://postgres:ci-only-throwaway-service-container@localhost:5432/market_store_test
       TRADE_RL_MARKET_STORE_URL: postgresql://postgres:ci-only-throwaway-service-container@localhost:5432/market_store_test
     steps:
@@ -542,6 +556,30 @@ jobs:
           uv run pytest -q -rs tests/integrations/market_store --junitxml="$RUNNER_TEMP/market-store.xml"
           # the PostgreSQL integration tests must really have run, never been skipped
           grep -q 'skipped="0"' "$RUNNER_TEMP/market-store.xml"
+
+      - name: Clearing registry tests against dedicated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run pytest -q -rs tests/evaluation/test_clearing_registry.py --junitxml="$RUNNER_TEMP/clearing-registry.xml"
+          uv run python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          cases = list(ET.parse(Path(os.environ["RUNNER_TEMP"]) / "clearing-registry.xml").iter("testcase"))
+          names = {case.attrib["name"] for case in cases}
+          required = {
+              "test_real_process_concurrency_single_winner",
+              "test_process_exit_before_commit_recovers_both_accounts",
+              "test_process_exit_after_commit_exact_retry_is_idempotent",
+              "test_database_global_capital_claims_and_atomic_creation",
+              "test_independent_batch_not_blocked_by_frontier_lock",
+              "test_atomic_frontier_and_journal_abort_after_insert",
+          }
+          assert required <= names, "mandatory PostgreSQL clearing cases missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases)
+          print("Dedicated PostgreSQL clearing registry tests passed without skips")
+          PY
 
       - name: Market store CLI smoke (migrate twice, status)
         run: |

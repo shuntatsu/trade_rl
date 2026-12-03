@@ -1,8 +1,8 @@
-"""Shared clearing capital: exact native replay, real SQLite concurrency and restart."""
+"""Shared clearing capital: exact native replay, real PostgreSQL concurrency and restart."""
 
 import multiprocessing as mp
 import os
-import sqlite3
+import uuid
 from dataclasses import replace
 from fractions import Fraction as F
 
@@ -14,6 +14,41 @@ from tests.simulation.test_liquidation_clearing import (
     _flat_debt,
     _vault_case,
 )
+from trade_rl.evaluation.clearing_registry import _connect
+
+
+@pytest.fixture
+def url():
+    """Every integration test owns a fresh disposable dedicated database."""
+    value = os.environ.get("TRADE_RL_TEST_CLEARING_URL")
+    if not value:
+        pytest.skip("dedicated clearing PostgreSQL test URL not set")
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from trade_rl.evaluation.clearing_registry import (
+        initialize_postgres_clearing_registry,
+    )
+
+    if conninfo_to_dict(value).get("dbname") != "clearing_registry":
+        raise ValueError(
+            "clearing integration requires its dedicated test server/database"
+        )
+    database = "clearing_registry_test_" + uuid.uuid4().hex
+    with _connect(value) as connection:
+        connection.execute(
+            sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database))
+        )
+    test_url = make_conninfo(value, dbname=database)
+    try:
+        initialize_postgres_clearing_registry(test_url)
+        yield test_url
+    finally:
+        with psycopg.connect(value, autocommit=True) as connection:
+            connection.execute(
+                sql.SQL("DROP DATABASE {}").format(sql.Identifier(database))
+            )
 
 
 def _plan(*, limit=16):
@@ -44,17 +79,17 @@ def _request(head, key, user="A", cap=F(400)):
     return ClearingRequest(key, head, user, "FUND", "flat_debt_payment", limit=cap)
 
 
-def _registry(root, plan):
+def _registry(url, plan):
     from trade_rl.evaluation.clearing_registry import ClearingRegistry
 
-    return ClearingRegistry.create(root, plan, expected_plan_digest=plan.digest)
+    return ClearingRegistry.create(url, plan, expected_plan_digest=plan.digest)
 
 
-def test_shared_fund_cas_retry_and_restart(tmp_path):
+def test_shared_fund_cas_retry_and_restart(url):
     from trade_rl.evaluation.clearing_registry import ClearingRegistry
 
     plan = _plan()
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     genesis = store.read(expected_head_digest=plan.digest)
     first = _request(genesis.head_digest, "ONE")
@@ -98,9 +133,9 @@ def _worker(root, plan, request, ready, go, results):
         results.put(("committed", result.digest))
 
 
-def test_real_process_concurrency_single_winner(tmp_path):
+def test_real_process_concurrency_single_winner(url):
     plan = _plan()
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     ctx = mp.get_context("spawn")
     ready, results, go = ctx.Queue(), ctx.Queue(), ctx.Event()
@@ -146,9 +181,9 @@ def _crash_worker(root, plan, request):
     )
 
 
-def test_process_exit_before_commit_recovers_both_accounts(tmp_path):
+def test_process_exit_before_commit_recovers_both_accounts(url):
     plan = _plan()
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     request = _request(plan.digest, "CRASH")
     process = mp.get_context("spawn").Process(
@@ -162,7 +197,7 @@ def test_process_exit_before_commit_recovers_both_accounts(tmp_path):
         if process.is_alive():
             process.terminate()
             process.join(5)
-    # Read/write reopening recovers SQLite's rollback journal without inventing either leg.
+    # The disconnected backend aborts its uncommitted transaction.
     from trade_rl.evaluation.clearing_registry import ClearingRegistry
 
     reopened = ClearingRegistry(root, plan, expected_plan_digest=plan.digest)
@@ -172,11 +207,11 @@ def test_process_exit_before_commit_recovers_both_accounts(tmp_path):
     assert store.read(expected_head_digest=result.digest) == result.after
 
 
-def test_registry_tamper_and_capacity_fail_closed(tmp_path):
+def test_registry_tamper_and_capacity_fail_closed(url):
     from trade_rl.evaluation.clearing_registry import ClearingRegistry
 
     plan = _plan(limit=1)
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     request = _request(plan.digest, "ONE")
     result = store.commit(request, expected_request_digest=request.digest)
@@ -186,15 +221,18 @@ def test_registry_tamper_and_capacity_fail_closed(tmp_path):
     assert store.read(expected_head_digest=result.digest) == result.after
     with pytest.raises(ValueError, match="plan"):
         ClearingRegistry(root, _plan(), expected_plan_digest=plan.digest)
-    with sqlite3.connect(root / "clearing.sqlite") as connection:
-        connection.execute("UPDATE journal SET digest=? WHERE sequence=1", ("a" * 64,))
+    with _connect(url) as connection:
+        connection.execute(
+            "UPDATE clearing_registry_v1.journal SET digest=%s WHERE batch_id=%s AND sequence=1",
+            ("a" * 64, plan.batch_id),
+        )
     with pytest.raises(ValueError, match="replay"):
         store.read()
     with pytest.raises(ValueError, match="replay"):
         store.commit(request, expected_request_digest=request.digest)
 
 
-def test_genesis_alias_and_mismatched_plan_refused(tmp_path):
+def test_genesis_alias_and_mismatched_plan_refused(url):
     from trade_rl.evaluation.clearing_registry import ClearingRegistry
     from trade_rl.simulation.stateful.clearing_batch import ClearingMember
 
@@ -209,15 +247,14 @@ def test_genesis_alias_and_mismatched_plan_refused(tmp_path):
             ),
         )
     with pytest.raises(ValueError, match="plan"):
-        ClearingRegistry.create(tmp_path / "bad", plan, expected_plan_digest="f" * 64)
-    assert not (tmp_path / "bad").exists()
-    root = tmp_path / "pool"
+        ClearingRegistry.create(url, plan, expected_plan_digest="f" * 64)
+    root = url
     _registry(root, plan)
-    with pytest.raises(FileExistsError):
+    with pytest.raises(ValueError, match="already registered"):
         _registry(root, plan)
 
 
-def test_credit_registry_consumes_native_units(tmp_path):
+def test_credit_registry_consumes_native_units(url):
     from trade_rl.simulation.stateful.clearing_batch import (
         ClearingBatchPlan,
         ClearingMember,
@@ -229,7 +266,7 @@ def test_credit_registry_consumes_native_units(tmp_path):
         "CREDIT",
         (ClearingMember("BORROWER", pair.debtor), ClearingMember("FUND", pair.fund)),
     )
-    store = _registry(tmp_path / "credit", plan)
+    store = _registry(url, plan)
     request = ClearingRequest(
         "PAY",
         plan.digest,
@@ -247,7 +284,7 @@ def test_credit_registry_consumes_native_units(tmp_path):
     assert store.read(expected_head_digest=result.digest) == result.after
 
 
-def test_backstop_and_adl_registry_replay(tmp_path):
+def test_backstop_and_adl_registry_replay(url):
     from trade_rl.simulation.stateful.clearing_batch import (
         BackstopEvidence,
         ClearingBatchPlan,
@@ -261,7 +298,7 @@ def test_backstop_and_adl_registry_replay(tmp_path):
         (ClearingMember("FUND", pair.counterparty), ClearingMember("USER", pair.user)),
         backstops=(BackstopEvidence(prior, book),),
     )
-    store = _registry(tmp_path / "vault", plan)
+    store = _registry(url, plan)
     request = ClearingRequest(
         "VAULT",
         plan.digest,
@@ -277,23 +314,26 @@ def test_backstop_and_adl_registry_replay(tmp_path):
     pair, tape = _adl_case()
     plan = ClearingBatchPlan(
         "ADL",
-        (ClearingMember("FUND", pair.counterparty), ClearingMember("USER", pair.user)),
+        (
+            ClearingMember("ADL_FUND", pair.counterparty),
+            ClearingMember("ADL_USER", pair.user),
+        ),
         tapes=(tape,),
     )
-    store = _registry(tmp_path / "adl", plan)
+    store = _registry(url, plan)
     request = ClearingRequest(
         "ADL",
         plan.digest,
-        "USER",
-        "FUND",
+        "ADL_USER",
+        "ADL_FUND",
         "bilateral_adl",
         asset="BTC",
         limit=F(1, 10),
         evidence_digest=tape.digest,
     )
     result = store.commit(request, expected_request_digest=request.digest)
-    assert result.after.member("USER").account.equity_quote == -70
-    assert result.after.member("FUND").account.equity_quote == 1270
+    assert result.after.member("ADL_USER").account.equity_quote == -70
+    assert result.after.member("ADL_FUND").account.equity_quote == 1270
     assert store.read(expected_head_digest=result.digest) == result.after
 
 
@@ -306,9 +346,9 @@ def _committed_crash_worker(root, plan, request):
     os._exit(74)
 
 
-def test_process_exit_after_commit_exact_retry_is_idempotent(tmp_path):
+def test_process_exit_after_commit_exact_retry_is_idempotent(url):
     plan = _plan()
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     request = _request(plan.digest, "COMMITTED")
     process = mp.get_context("spawn").Process(
@@ -330,62 +370,75 @@ def test_process_exit_after_commit_exact_retry_is_idempotent(tmp_path):
     assert result.after.member("FUND").account.wallet_quote == 200
 
 
-def test_resealed_false_receipt_and_truncated_history_refused(tmp_path):
+def test_resealed_false_receipt_and_truncated_history_refused(url):
     from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
     from trade_rl.artifacts.hashing import content_digest
 
     plan = _plan()
-    root = tmp_path / "pool"
+    root = url
     store = _registry(root, plan)
     request = _request(plan.digest, "ONE")
     result = store.commit(request, expected_request_digest=request.digest)
-    with sqlite3.connect(root / "clearing.sqlite") as connection:
-        raw = connection.execute("SELECT payload FROM journal").fetchone()[0]
+    with _connect(url) as connection:
+        raw = connection.execute(
+            "SELECT payload FROM clearing_registry_v1.journal WHERE batch_id=%s",
+            (plan.batch_id,),
+        ).fetchone()[0]
         value = strict_json_loads(raw.decode())
         value["receipt"]["cash_to_user_quote"] = "600"
         value["receipt_digest"] = content_digest(value["receipt"])
         connection.execute(
-            "UPDATE journal SET payload=?, digest=?",
-            (canonical_json_bytes(value), content_digest(value)),
+            "UPDATE clearing_registry_v1.journal SET payload=%s, digest=%s WHERE batch_id=%s",
+            (canonical_json_bytes(value), content_digest(value), plan.batch_id),
         )
     with pytest.raises(ValueError, match="replay"):
         store.read()
-    with sqlite3.connect(root / "clearing.sqlite") as connection:
-        connection.execute("DELETE FROM journal")
+    with _connect(url) as connection:
+        connection.execute(
+            "DELETE FROM clearing_registry_v1.journal WHERE batch_id=%s",
+            (plan.batch_id,),
+        )
+    with pytest.raises(ValueError, match="replay"):
+        store.read()
+    with _connect(url) as connection:
+        connection.execute(
+            "UPDATE clearing_registry_v1.batches SET count=0,head=%s,total=0 WHERE id=%s",
+            (plan.digest, plan.batch_id),
+        )
     # A coherent old prefix cannot be distinguished without an external pin.
     with pytest.raises(ValueError, match="head"):
         store.read(expected_head_digest=result.digest)
     assert store.read(expected_head_digest=plan.digest).sequence == 0
 
 
-def test_registry_schema_and_file_alias_refused(tmp_path):
-    from trade_rl.evaluation.clearing_registry import ClearingRegistry
-
+def test_registry_schema_and_unlogged_storage_refused(url):
     plan = _plan()
-    root = tmp_path / "pool"
-    store = _registry(root, plan)
-    with sqlite3.connect(root / "clearing.sqlite") as connection:
-        connection.execute("CREATE TABLE sqlitexshadow (a INTEGER)")
+    store = _registry(url, plan)
+    with _connect(url) as connection:
+        connection.execute("CREATE TABLE clearing_registry_v1.extra_table (a INTEGER)")
     with pytest.raises(ValueError, match="schema"):
         store.read()
-    with sqlite3.connect(root / "clearing.sqlite") as connection:
-        connection.execute("DROP TABLE sqlitexshadow")
+    with _connect(url) as connection:
+        connection.execute("DROP TABLE clearing_registry_v1.extra_table")
+        connection.execute("ALTER TABLE clearing_registry_v1.journal SET UNLOGGED")
+    with pytest.raises(ValueError, match="logged"):
+        store.read()
+    with _connect(url) as connection:
+        connection.execute("ALTER TABLE clearing_registry_v1.journal SET LOGGED")
+    with _connect(url) as connection:
+        connection.execute(
+            "ALTER TABLE clearing_registry_v1.claims DROP CONSTRAINT claims_opening_digest_key"
+        )
+    with pytest.raises(ValueError, match="key constraints"):
+        store.read()
+    with _connect(url) as connection:
+        connection.execute(
+            "ALTER TABLE clearing_registry_v1.claims ADD UNIQUE (opening_digest)"
+        )
     assert store.read(expected_head_digest=plan.digest).sequence == 0
 
-    alias = tmp_path / "alias"
-    alias.mkdir()
-    (alias / "clearing.sqlite").hardlink_to(root / "clearing.sqlite")
-    try:
-        with pytest.raises(ValueError, match="unaliased"):
-            ClearingRegistry(alias, plan, expected_plan_digest=plan.digest)
-        with pytest.raises(ValueError, match="unaliased"):
-            store.read()
-    finally:
-        (alias / "clearing.sqlite").unlink()
-    assert store.read(expected_head_digest=plan.digest).sequence == 0
 
-
-def test_two_backstops_share_vault_and_refuse_unfunded_second(tmp_path):
+def test_two_backstops_share_vault_and_refuse_unfunded_second(url):
     from trade_rl.simulation.stateful.clearing_batch import (
         BackstopEvidence,
         ClearingBatchPlan,
@@ -407,7 +460,7 @@ def test_two_backstops_share_vault_and_refuse_unfunded_second(tmp_path):
             BackstopEvidence(b_prior, b_book),
         ),
     )
-    store = _registry(tmp_path / "vault", plan)
+    store = _registry(url, plan)
     a = ClearingRequest(
         "FIRST",
         plan.digest,
@@ -433,7 +486,7 @@ def test_two_backstops_share_vault_and_refuse_unfunded_second(tmp_path):
     assert first.after.member("B") == b_pair.user
 
 
-def test_invalid_request_and_mixed_clock_leave_genesis_unchanged(tmp_path):
+def test_invalid_request_and_mixed_clock_leave_genesis_unchanged(url):
     from trade_rl.simulation.stateful.clearing_batch import (
         ClearingMember,
         ClearingRequest,
@@ -448,7 +501,7 @@ def test_invalid_request_and_mixed_clock_leave_genesis_unchanged(tmp_path):
                 ClearingMember("FUND", replace(plan.members[-1].state, mark_index=2)),
             ),
         )
-    store = _registry(tmp_path / "pool", plan)
+    store = _registry(url, plan)
     request = _request(plan.digest, "ONE")
     with pytest.raises(ValueError, match="request digest"):
         store.commit(request, expected_request_digest="a" * 64)
@@ -463,7 +516,7 @@ def test_invalid_request_and_mixed_clock_leave_genesis_unchanged(tmp_path):
     assert store.read(expected_head_digest=plan.digest).sequence == 0
 
 
-def test_partition_sibling_is_not_external_clearing_fund(tmp_path):
+def test_partition_sibling_is_not_external_clearing_fund(url):
     from tests.simulation.test_hyperliquid_isolated import (
         _market,
         _policy,
@@ -514,7 +567,7 @@ def test_partition_sibling_is_not_external_clearing_fund(tmp_path):
             ClearingMember("FUND", fund),
         ),
     )
-    store = _registry(tmp_path / "scope", plan)
+    store = _registry(url, plan)
     invalid = ClearingRequest(
         "SIBLING", plan.digest, "BTC", "ETH", "flat_debt_payment", limit=F(300)
     )
@@ -552,3 +605,135 @@ def test_partition_sibling_is_not_external_clearing_fund(tmp_path):
     assert applied.after.portfolio.scope_for_symbol("BTC") == result.after.member("BTC")
     assert applied.after.portfolio.scope_for_symbol("ETH") == sibling
     assert applied.payload()["objective_endpoint_authorized"] is False
+
+
+def _independent_plan(plan):
+    from trade_rl.simulation.stateful.clearing_batch import ClearingMember
+
+    members = []
+    for member in plan.members:
+        state = member.state
+        state = replace(
+            state,
+            account=replace(
+                state.account,
+                initial_wallet_quote=state.account.initial_wallet_quote + F(7),
+            ),
+        )
+        members.append(ClearingMember("OTHER-" + member.account_id, state))
+    return replace(plan, batch_id="OTHER", members=tuple(members))
+
+
+def test_database_global_capital_claims_and_atomic_creation(url):
+    from trade_rl.simulation.stateful.clearing_batch import ClearingMember
+
+    plan = _plan()
+    store = _registry(url, plan)
+    aliases = replace(
+        plan,
+        batch_id="ALIASED",
+        members=tuple(
+            ClearingMember("ALIAS-" + m.account_id, m.state) for m in plan.members
+        ),
+    )
+    with pytest.raises(ValueError, match="capital already registered"):
+        _registry(url, aliases)
+    other = _independent_plan(plan)
+    duplicate_identity = replace(
+        other,
+        batch_id="DUPLICATE",
+        members=(ClearingMember("A", other.members[0].state), *other.members[1:]),
+    )
+    with pytest.raises(ValueError, match="capital already registered"):
+        _registry(url, duplicate_identity)
+    with _connect(url) as connection:
+        assert connection.execute(
+            "SELECT id FROM clearing_registry_v1.batches"
+        ).fetchall() == [(plan.batch_id,)]
+        assert connection.execute(
+            "SELECT count(*) FROM clearing_registry_v1.claims"
+        ).fetchone() == (3,)
+    assert store.read(expected_head_digest=plan.digest).sequence == 0
+    independent = _registry(url, other)
+    assert independent.read(expected_head_digest=other.digest).sequence == 0
+
+
+def test_independent_batch_not_blocked_by_frontier_lock(url):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from trade_rl.simulation.stateful.clearing_batch import ClearingRequest
+
+    plan = _plan()
+    store = _registry(url, plan)
+    other = _independent_plan(plan)
+    independent = _registry(url, other)
+    request = ClearingRequest(
+        "ONE", other.digest, "OTHER-A", "OTHER-FUND", "flat_debt_payment", limit=F(400)
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with _connect(url) as connection, connection.transaction():
+            assert connection.execute(
+                "SELECT id FROM clearing_registry_v1.batches WHERE id=%s FOR UPDATE",
+                (plan.batch_id,),
+            ).fetchone() == (plan.batch_id,)
+            future = pool.submit(
+                independent.commit, request, expected_request_digest=request.digest
+            )
+            result = future.result(timeout=8)
+            assert result.after.member("OTHER-FUND").account.wallet_quote == 207
+            # Read-only replay uses a consistent snapshot even while a writer holds a lock.
+            assert store.read(expected_head_digest=plan.digest).sequence == 0
+    assert independent.read(expected_head_digest=result.digest) == result.after
+
+
+def test_connection_configuration_refuses_other_databases_without_connection(
+    monkeypatch,
+):
+    import psycopg
+
+    from trade_rl.evaluation.clearing_registry import URL_ENV, ClearingRegistry
+
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda *a, **kw: pytest.fail("unexpected database connection"),
+    )
+    for value in (
+        "dbname=market_store_test",
+        "dbname=ppo_evidence",
+        "dbname=postgres",
+        "dbname=clearing_registry_other",
+    ):
+        with pytest.raises(ValueError, match="separate clearing_registry"):
+            _connect(value)
+    monkeypatch.delenv(URL_ENV, raising=False)
+    plan = _plan()
+    store = ClearingRegistry(None, plan, expected_plan_digest=plan.digest)
+    with pytest.raises(ValueError, match=URL_ENV):
+        store.read()
+
+
+def test_atomic_frontier_and_journal_abort_after_insert(url, monkeypatch):
+    from trade_rl.evaluation import clearing_registry as api
+
+    plan = _plan()
+    store = _registry(url, plan)
+    request = _request(plan.digest, "ONE")
+    original = api._insert_commit
+
+    def fail(connection, batch_id, result, raw):
+        original(connection, batch_id, result, raw)
+        raise RuntimeError("injected after journal insert")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "_insert_commit", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            store.commit(request, expected_request_digest=request.digest)
+    assert store.read(expected_head_digest=plan.digest).sequence == 0
+    with _connect(url) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM clearing_registry_v1.journal WHERE batch_id=%s",
+            (plan.batch_id,),
+        ).fetchone() == (0,)
+    committed = store.commit(request, expected_request_digest=request.digest)
+    assert committed.after.member("FUND").account.wallet_quote == 200

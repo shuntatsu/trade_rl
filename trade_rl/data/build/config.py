@@ -271,7 +271,11 @@ def load_market_build_request(path: str | Path) -> MarketDatasetBuildRequest:
     """Load and validate one JSON build request without permissive coercions."""
 
     config_path = Path(path)
-    payload = strict_json_loads(config_path.read_text(encoding="utf-8"))
+    text = config_path.read_text(encoding="utf-8")
+    try:
+        payload = strict_json_loads(text)
+    except RecursionError as error:
+        raise ValueError("market build config exceeds JSON recursion limit") from error
     root = _mapping(payload, field="market build config")
     _reject_unknown(
         root,

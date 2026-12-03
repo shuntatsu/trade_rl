@@ -15,7 +15,7 @@ import re
 import stat
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ from tools.agent_repo.coordination.github_state import (
     parse_status_comment,
     render_status_comment,
 )
-from tools.agent_repo.coordination.registry import REGISTRY_V2
+from tools.agent_repo.coordination.registry import REGISTRY_V2, parse_registry_bytes
 from tools.github_coordination_cooperative_bootstrap import (
     _REPO_URL,
     OWNER_ID,
@@ -37,7 +37,10 @@ from tools.github_coordination_cooperative_bootstrap import (
     _BootstrapApi,
 )
 from tools.github_coordination_cooperative_enrollment import _require_registry_tree
-from tools.github_coordination_cooperative_transaction import _record
+from tools.github_coordination_cooperative_transaction import (
+    _record,
+    inspect_cooperative_enrollment,
+)
 from tools.github_coordination_disposable_e2e import (
     _NoRedirect,
     _reject_duplicate_keys,
@@ -51,6 +54,7 @@ from tools.github_coordination_issue_projection import (
     _utf8_text,
 )
 from tools.github_coordination_ref_cas import _mapping, _sha
+from tools.github_coordination_registry_reader import GitHubRegistryObjectReader
 from tools.github_coordination_registry_snapshot import observe_registry_snapshot
 
 _TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -235,7 +239,11 @@ class _PreparedProjection:
 
 
 def _prepare(
-    token: str, expected_registry_oid: str, task_id: str
+    token: str,
+    expected_registry_oid: str,
+    task_id: str,
+    *,
+    previous_status: TaskStatusRecord | None = None,
 ) -> _PreparedProjection:
     expected = _sha(expected_registry_oid, "expected registry OID", allow_zero=False)
     task = _task(task_id)
@@ -294,7 +302,16 @@ def _prepare(
                 getattr(status, name) != getattr(projection.status, name)
                 for name in names
             ):
-                raise ValueError("existing projection has a different Task fence")
+                # Only the separate read-only head-advance proof may inspect
+                # the exact historical status. Neither publish nor recovery
+                # calls _prepare with this argument.
+                if (
+                    previous_status is None
+                    or status != previous_status
+                    or replace(status, head_sha=projection.status.head_sha)
+                    != projection.status
+                ):
+                    raise ValueError("existing projection has a different Task fence")
             matches.append((observed_comment_id, body))
     body = render_status_comment(projection.status)
     if len(body.encode("utf-8")) > _MAX_BODY_BYTES:
@@ -328,6 +345,142 @@ def preview_cooperative_projection(
 ) -> CooperativeProjectionPreview:
     """Classify a stable registry-bound Issue comment; never mutate or authorize."""
     return _prepare(token, expected_registry_oid, task_id).plan
+
+
+@dataclass(frozen=True)
+class CooperativeHeadAdvanceProjectionProof:
+    """A source-bound read-only observation, never a publishable plan."""
+
+    registry_oid: str
+    registry_digest: str
+    previous_registry_oid: str
+    previous_registry_digest: str
+    task_id: str
+    issue_number: int
+    issue_node_id: str
+    previous_head_sha: str
+    head_sha: str
+    comment_id: int
+    previous_body_sha256: str
+    body_sha256: str
+    issue_roster_sha256: str
+    enrollment_journal_sha256: str
+    mutation_authorized: bool = field(default=False, init=False)
+    authoritative_registry_established: bool = field(default=False, init=False)
+    task_registry_complete: bool = field(default=False, init=False)
+    cleanup_authorized: bool = field(default=False, init=False)
+    lease_reassignment_authorized: bool = field(default=False, init=False)
+
+
+def preview_cooperative_head_advance_projection(
+    token: str,
+    *,
+    expected_registry_oid: str,
+    previous_registry_oid: str,
+    previous_head_sha: str,
+    task_id: str,
+    enrollment_journal_directory: Path,
+) -> CooperativeHeadAdvanceProjectionProof:
+    """Prove an exact old comment belongs to one observed HEAD transition.
+
+    Require a retained VERIFIED enrollment journal, direct-child canonical
+    registry transition, immutable first-parent HEAD ancestry, current after
+    ref, and exact prior status bytes. Reobserve enrollment around the stable
+    Issue/comment read. This does not establish historical writer attribution,
+    an atomic multi-object observation, or permission to PATCH the comment.
+    """
+    after = _sha(expected_registry_oid, "expected registry OID", allow_zero=False)
+    before = _sha(previous_registry_oid, "previous registry OID", allow_zero=False)
+    old_head = _sha(previous_head_sha, "previous lease HEAD", allow_zero=False)
+    task = _task(task_id)
+    if type(enrollment_journal_directory) is not type(Path()):
+        raise ValueError("head advance requires a native private POSIX directory")
+
+    def observe() -> dict[str, object]:
+        evidence = inspect_cooperative_enrollment(
+            token,
+            expected_oid=before,
+            candidate_oid=after,
+            expected_previous_head_sha=old_head,
+            journal_directory=enrollment_journal_directory,
+        )
+        if (
+            evidence["classification"] != "AFTER_OBSERVED_UNATTRIBUTED"
+            or evidence["observed_oid"] != after
+            or evidence["journal_stage"] != "VERIFIED"
+            or evidence["journal_intent_matches_candidate"] is not True
+            or evidence["previous_lease_head_sha"] != old_head
+        ):
+            raise ValueError(
+                "head advance requires the observed after ref and VERIFIED journal"
+            )
+        return evidence
+
+    evidence = observe()
+    api = _ProjectionApi(token)
+    api.require_ref(after)
+    reader = GitHubRegistryObjectReader(
+        api, expected_repository=REPOSITORY, registry_path=REGISTRY_PATH
+    )
+    raw = reader.read_registry_bytes(REPOSITORY, before)
+    prior = parse_registry_bytes(raw)
+    _require_registry_tree(api, before, raw)
+    previous = next(
+        (entry for entry in prior.entries if entry.status.task_id == task), None
+    )
+    if (
+        prior.schema_version != REGISTRY_V2
+        or previous is None
+        or previous.status.head_sha != old_head
+    ):
+        raise ValueError("head advance does not match prior Task")
+    prepared = _prepare(token, after, task, previous_status=previous.status)
+    plan = prepared.plan
+    current = plan.projection
+    new_head = _sha(evidence["lease_head_sha"], "advanced lease HEAD", allow_zero=False)
+    journal_digest = evidence["journal_sha256"]
+    old_body = _digest(render_status_comment(previous.status))
+    if (
+        plan.registry_digest != evidence["candidate_registry_digest"]
+        or current.status.head_sha != new_head
+        or new_head == old_head
+        or current.repository != previous.repository
+        or current.issue_number != previous.issue_number
+        or current.issue_node_id != previous.issue_node_id
+        or replace(previous.status, head_sha=new_head) != current.status
+        or plan.action != "update"
+        or plan.comment_id is None
+        or plan.previous_body_sha256 != old_body
+        or type(journal_digest) is not str
+    ):
+        raise ValueError("head advance requires the exact previous Task projection")
+    if observe() != evidence:
+        raise ValueError("head advance evidence changed during projection observation")
+    # Recheck Issue/roster and both ref observations after the last journal
+    # observation. Like the existing preview this is a bounded read, not CAS.
+    prepared.api.require_ref(after)
+    if _stable_issue_comments(prepared.api, current) != (
+        prepared.issue,
+        prepared.comments,
+    ):
+        raise ValueError("Issue projection changed during head advance observation")
+    prepared.api.require_ref(after)
+    return CooperativeHeadAdvanceProjectionProof(
+        registry_oid=after,
+        registry_digest=plan.registry_digest,
+        previous_registry_oid=before,
+        previous_registry_digest=prior.digest(),
+        task_id=task,
+        issue_number=current.issue_number,
+        issue_node_id=current.issue_node_id,
+        previous_head_sha=old_head,
+        head_sha=new_head,
+        comment_id=plan.comment_id,
+        previous_body_sha256=old_body,
+        body_sha256=_digest(plan.body),
+        issue_roster_sha256=plan.issue_roster_sha256,
+        enrollment_journal_sha256=journal_digest,
+    )
 
 
 _JOURNAL_STAGES = ("PREPARED", "DISPATCH-INTENT", "ACKNOWLEDGED", "VERIFIED")
@@ -736,10 +889,12 @@ def publish_cooperative_projection(
 
 
 __all__ = [
+    "CooperativeHeadAdvanceProjectionProof",
     "CooperativeProjectionPreview",
     "ProjectionMutationUnconfirmed",
     "ProjectionReadbackFailed",
     "inspect_cooperative_projection",
+    "preview_cooperative_head_advance_projection",
     "preview_cooperative_projection",
     "publish_cooperative_projection",
 ]

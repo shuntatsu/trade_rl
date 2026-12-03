@@ -146,6 +146,7 @@ def test_consolidated_proof_cannot_override_live_or_reserved_refs(
         "coordination/task-registry",
         "task/lease",
         "lease/task",
+        "agent/T1057-HEAD-ADVANCE-20261203/e0001-shuntatsu",
     )
     branches = (
         BranchInfo("main", merged, False),

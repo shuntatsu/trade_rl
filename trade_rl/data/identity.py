@@ -73,6 +73,8 @@ def _update_digest_array(
     value: np.ndarray,
 ) -> None:
     array = np.ascontiguousarray(value)
+    if array.dtype.hasobject:
+        raise ValueError("content identity arrays must not contain object references")
     if np.issubdtype(array.dtype, np.datetime64):
         array = array.astype("datetime64[ns]").astype("<i8")
     elif array.dtype == np.dtype(np.bool_):

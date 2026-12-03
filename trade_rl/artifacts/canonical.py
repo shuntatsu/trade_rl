@@ -30,6 +30,8 @@ def _mapping_value(value: Mapping[object, object]) -> dict[str, JsonValue]:
     for key, item in value.items():
         if not isinstance(key, str):
             raise TypeError("canonical JSON mapping keys must be strings")
+        if key in converted:
+            raise ValueError("duplicate JSON member")
         converted[key] = to_json_value(item)
     return converted
 

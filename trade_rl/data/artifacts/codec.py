@@ -258,6 +258,46 @@ def _string(value: object, *, field: str) -> str:
     return value
 
 
+def _load_dataset_arrays(
+    payload: bytes, metadata: Mapping[str, object]
+) -> dict[str, np.ndarray]:
+    """Decode one physical NPZ member per declared Dataset array."""
+    # Reject a bare NPY before NumPy can allocate its array.
+    if not payload.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        raise ValueError("malformed dataset arrays archive: expected NPZ")
+    expected_names = set(metadata)
+    arrays: dict[str, np.ndarray] = {}
+    with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
+        members = archive.zip.infolist()
+        names = [member.orig_filename for member in members]
+        if len(names) != len(set(names)):
+            raise ValueError("dataset arrays archive has duplicate members")
+        if any(member.filename != member.orig_filename for member in members) or set(
+            names
+        ) != {f"{name}.npy" for name in expected_names}:
+            raise ValueError("dataset array names do not match manifest")
+        for name in sorted(expected_names):
+            description = _mapping(metadata[name], field=f"arrays.{name}")
+            array = np.asarray(archive[f"{name}.npy"])
+            raw_shape = description.get("shape")
+            if not isinstance(raw_shape, list) or any(
+                isinstance(size, bool) or not isinstance(size, int)
+                for size in raw_shape
+            ):
+                raise ValueError(f"arrays.{name}.shape is invalid")
+            expected_shape = tuple(raw_shape)
+            expected_dtype = _string(
+                description.get("dtype"), field=f"arrays.{name}.dtype"
+            )
+            if array.shape != expected_shape:
+                raise ValueError(f"dataset array shape mismatch: {name}")
+            if array.dtype.str != expected_dtype:
+                raise ValueError(f"dataset array dtype mismatch: {name}")
+            arrays[name] = array
+
+    return arrays
+
+
 def _load_dataset_files_with_digest(
     root: Path,
 ) -> tuple[MarketDataset, str, str]:
@@ -278,7 +318,7 @@ def _load_dataset_files_with_digest(
     if content_digest(manifest) != artifact_digest:
         raise ValueError("dataset manifest digest mismatch")
     artifact_schema = manifest.get("schema_version")
-    if artifact_schema not in {
+    if type(artifact_schema) is not str or artifact_schema not in {
         DATASET_ARTIFACT_SCHEMA,
         DATASET_ARTIFACT_SCHEMA_V4,
         DATASET_ARTIFACT_SCHEMA_V5,
@@ -324,29 +364,7 @@ def _load_dataset_files_with_digest(
     ):
         raise ValueError("dataset arrays digest mismatch")
 
-    expected_names = set(metadata)
-    arrays: dict[str, np.ndarray] = {}
-    with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
-        if set(archive.files) != expected_names:
-            raise ValueError("dataset array names do not match manifest")
-        for name in sorted(expected_names):
-            description = _mapping(metadata[name], field=f"arrays.{name}")
-            array = np.asarray(archive[name])
-            raw_shape = description.get("shape")
-            if not isinstance(raw_shape, list) or any(
-                isinstance(size, bool) or not isinstance(size, int)
-                for size in raw_shape
-            ):
-                raise ValueError(f"arrays.{name}.shape is invalid")
-            expected_shape = tuple(raw_shape)
-            expected_dtype = _string(
-                description.get("dtype"), field=f"arrays.{name}.dtype"
-            )
-            if array.shape != expected_shape:
-                raise ValueError(f"dataset array shape mismatch: {name}")
-            if array.dtype.str != expected_dtype:
-                raise ValueError(f"dataset array dtype mismatch: {name}")
-            arrays[name] = array
+    arrays = _load_dataset_arrays(payload, metadata)
 
     top_level_dataset_id = _string(manifest.get("dataset_id"), field="dataset_id")
     if scalar_meta.get("dataset_id") != top_level_dataset_id:

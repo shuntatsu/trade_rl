@@ -8,10 +8,6 @@ opening an artifact or any economic dataset.
 
 from __future__ import annotations
 
-import io
-
-import numpy as np
-
 from trade_rl.artifacts.canonical import strict_json_loads
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.data.artifacts.codec import (
@@ -22,6 +18,7 @@ from trade_rl.data.artifacts.codec import (
     DATASET_ARTIFACT_SCHEMA_V6,
     DATASET_ARTIFACT_SCHEMA_V7,
     _artifact_schema_for_identity,
+    _load_dataset_arrays,
     _mapping,
     _restore_dataset,
     _sha256_bytes,
@@ -60,7 +57,7 @@ def load_dataset_from_verified_bytes(
     if actual_digest != artifact_digest:
         raise ValueError("dataset manifest digest mismatch")
     artifact_schema = manifest.get("schema_version")
-    if artifact_schema not in {
+    if type(artifact_schema) is not str or artifact_schema not in {
         DATASET_ARTIFACT_SCHEMA,
         DATASET_ARTIFACT_SCHEMA_V4,
         DATASET_ARTIFACT_SCHEMA_V5,
@@ -110,29 +107,7 @@ def load_dataset_from_verified_bytes(
     ):
         raise ValueError("dataset arrays digest mismatch")
 
-    expected_names = set(metadata)
-    arrays: dict[str, np.ndarray] = {}
-    with np.load(io.BytesIO(arrays_bytes), allow_pickle=False) as archive:
-        if set(archive.files) != expected_names:
-            raise ValueError("dataset array names do not match manifest")
-        for name in sorted(expected_names):
-            description = _mapping(metadata[name], field=f"arrays.{name}")
-            array = np.asarray(archive[name])
-            raw_shape = description.get("shape")
-            if not isinstance(raw_shape, list) or any(
-                isinstance(size, bool) or not isinstance(size, int)
-                for size in raw_shape
-            ):
-                raise ValueError(f"arrays.{name}.shape is invalid")
-            expected_shape = tuple(raw_shape)
-            expected_dtype = _string(
-                description.get("dtype"), field=f"arrays.{name}.dtype"
-            )
-            if array.shape != expected_shape:
-                raise ValueError(f"dataset array shape mismatch: {name}")
-            if array.dtype.str != expected_dtype:
-                raise ValueError(f"dataset array dtype mismatch: {name}")
-            arrays[name] = array
+    arrays = _load_dataset_arrays(arrays_bytes, metadata)
 
     top_level_dataset_id = _string(manifest.get("dataset_id"), field="dataset_id")
     if scalar_meta.get("dataset_id") != top_level_dataset_id:

@@ -163,7 +163,8 @@ def verify_accounts() -> tuple[int, int, int]:
     require(set(groups[READER].gr_mem) == set(USERS), "reader group roster mismatch")
     for name, entry in users.items():
         require(
-            entry.pw_gid == groups[name].gr_gid
+            entry.pw_passwd in ("x", "!", "*")
+            and entry.pw_gid == groups[name].gr_gid
             and entry.pw_dir == HOME
             and entry.pw_shell == SHELL
             and set(os.getgrouplist(name, entry.pw_gid)) == {entry.pw_gid, reader_gid}

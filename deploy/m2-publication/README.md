@@ -20,7 +20,7 @@ The worker group may read/traverse according to file modes, never write these
 directories. The publisher owns the disposable probe parent. Neither account
 receives sudo, capabilities, a login shell or an arbitrary command service.
 The operator separately installs trusted read-only probe code/runtime.
-Do not put real research data in the probe parent.
+Do not put real research data in the probe parent. Use a restrictive umask (027 or stricter) for probe children, never group-writable publication content.
 
 ## Administrator procedure
 
@@ -30,7 +30,7 @@ source and copy the script to an administrator-owned, protected directory;
 independently compare its SHA-256 with the approved source. Never execute a
 user-writable checkout as root. The interpreter, stdlib, host OS, account
 database and administrator must be trusted before launching the script.
-The in-process ownership checks do not establish the trust of already-running code.
+The in-process ownership checks do not establish the trust of already-running code. The fixed system binaries are checked at their resolved targets to support standard usrmerge symlinks; the operator must trust their invocation paths before launch.
 
 Using that protected copy and trusted system Python, first obtain a read-only
 plan:

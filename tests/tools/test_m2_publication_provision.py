@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -179,6 +180,7 @@ def test_account_roster_and_membership_rejection(monkeypatch):
     users = {
         name: SimpleNamespace(
             pw_name=name,
+            pw_passwd="x",
             pw_uid=60001 + i,
             pw_gid=61001 + i,
             pw_dir=provision.HOME,
@@ -201,6 +203,47 @@ def test_account_roster_and_membership_rejection(monkeypatch):
     monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [gid, 61003])
     monkeypatch.setattr(provision, "_locked", lambda name: True)
     assert provision.verify_accounts() == (60001, 60002, 61003)
+
+    for value in ("", "$6$synthetic-hash", "unexpected"):
+        users[provision.PUBLISHER].pw_passwd = value
+        with pytest.raises(provision.Hold, match="account policy"):
+            provision.verify_accounts()
+    users[provision.PUBLISHER].pw_passwd = "x"
+    for name in provision.USERS:
+        for attribute, bad_value in (
+            ("pw_uid", 0),
+            ("pw_gid", 0),
+            ("pw_dir", "/home/unexpected"),
+            ("pw_shell", "/bin/sh"),
+        ):
+            entry = users[name]
+            original = getattr(entry, attribute)
+            setattr(entry, attribute, bad_value)
+            try:
+                with pytest.raises(provision.Hold):
+                    provision.verify_accounts()
+            finally:
+                setattr(entry, attribute, original)
+    users[provision.WORKER].pw_uid = users[provision.PUBLISHER].pw_uid
+    with pytest.raises(provision.Hold, match="UIDs not distinct"):
+        provision.verify_accounts()
+    users[provision.WORKER].pw_uid = 60002
+    groups[provision.WORKER].gr_gid = groups[provision.PUBLISHER].gr_gid
+    with pytest.raises(provision.Hold, match="GIDs not distinct"):
+        provision.verify_accounts()
+    groups[provision.WORKER].gr_gid = 61002
+    groups[provision.PUBLISHER].gr_mem.append("unrelated")
+    with pytest.raises(provision.Hold, match="account policy"):
+        provision.verify_accounts()
+    groups[provision.PUBLISHER].gr_mem.pop()
+    monkeypatch.setattr(provision, "_locked", lambda name: False)
+    with pytest.raises(provision.Hold, match="account policy"):
+        provision.verify_accounts()
+    monkeypatch.setattr(provision, "_locked", lambda name: True)
+    users["unrelated"] = SimpleNamespace(pw_name="unrelated", pw_uid=50, pw_gid=61003)
+    with pytest.raises(provision.Hold, match="UID/GID alias"):
+        provision.verify_accounts()
+    del users["unrelated"]
 
     groups[provision.READER].gr_mem.append("unrelated")
     with pytest.raises(provision.Hold, match="reader group roster"):
@@ -300,4 +343,173 @@ def test_account_creation_failure_does_not_publish_layout(tmp_path, monkeypatch)
     with pytest.raises(subprocess.CalledProcessError):
         provision.apply(provision.digest(plan))
     assert calls == [[provision.SYSUSERS, "--inline", *provision.ACCOUNT_LINES]]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only filesystem policy")
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "leaf_symlink",
+        "parent_symlink",
+        "leaf_owner",
+        "parent_owner",
+        "leaf_group_write",
+        "parent_other_write",
+        "leaf_access_acl",
+        "parent_default_acl",
+    ],
+)
+def test_protected_ancestor_and_acl_policy(monkeypatch, bad):
+    path = Path("/synthetic/protected")
+    parent = path.parent
+    chain = (path, *path.parents)
+    values = {
+        item: SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755,
+            st_uid=0,
+            st_gid=0,
+            st_dev=1,
+            st_ino=i + 1,
+        )
+        for i, item in enumerate(chain)
+    }
+    attrs = {}
+    monkeypatch.setattr(Path, "lstat", lambda item: values[item])
+    monkeypatch.setattr(os, "listxattr", lambda item: attrs.get(item, []))
+    assert len(provision._protected(path)) == len(chain)
+    target = parent if bad.startswith("parent") else path
+    if bad.endswith("symlink"):
+        values[target].st_mode = stat.S_IFLNK | 0o777
+    elif bad.endswith("owner"):
+        values[target].st_uid = 1000
+    elif bad.endswith("group_write"):
+        values[target].st_mode |= 0o020
+    elif bad.endswith("other_write"):
+        values[target].st_mode |= 0o002
+    elif bad.endswith("access_acl"):
+        attrs[target] = ["system.posix_acl_access"]
+    else:
+        attrs[target] = ["system.posix_acl_default"]
+    with pytest.raises(provision.Hold):
+        provision._protected(path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only filesystem policy")
+def test_finish_dir_checks_actual_mode_and_readback(tmp_path, monkeypatch):
+    d = tmp_path / "fresh"
+    d.mkdir(mode=0o700)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    uid, gid = os.geteuid(), os.getegid()
+    calls = []
+    monkeypatch.setattr(
+        os, "fchown", lambda descriptor, u, g: calls.append((descriptor, u, g))
+    )
+    try:
+        provision._finish_dir(fd, uid=uid, gid=gid, mode=0o750)
+        assert calls == [(fd, uid, gid)]
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o750
+        monkeypatch.setattr(os, "fchmod", lambda *args: None)
+        with pytest.raises(provision.Hold, match="directory readback"):
+            provision._finish_dir(fd, uid=uid, gid=gid, mode=0o700)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only filesystem policy")
+@pytest.mark.parametrize("bad", ["owner", "group", "mode", "symlink", "acl"])
+def test_verify_layout_actual_policy(monkeypatch, bad):
+    parent = Path("/synthetic")
+    root = parent / provision.PREFIX
+    monkeypatch.setattr(provision, "PARENT", parent)
+    uid, gid = 60001, 61003
+    values = {
+        item: SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_gid=0, st_dev=1, st_ino=i + 1
+        )
+        for i, item in enumerate((parent, *parent.parents))
+    }
+    for i, (leaf, owner, mode) in enumerate(provision.LAYOUT):
+        values[root / leaf] = SimpleNamespace(
+            st_mode=stat.S_IFDIR | mode,
+            st_uid=0 if owner == "root" else uid,
+            st_gid=gid,
+            st_dev=1,
+            st_ino=i + 10,
+        )
+    attrs = {}
+    monkeypatch.setattr(Path, "lstat", lambda item: values[item])
+    monkeypatch.setattr(os, "listxattr", lambda item: attrs.get(item, []))
+    provision.verify_layout(uid, gid)
+    target = root / "probes"
+    if bad == "owner":
+        values[target].st_uid = 60002
+    elif bad == "group":
+        values[target].st_gid = 61002
+    elif bad == "mode":
+        values[target].st_mode |= 0o020
+    elif bad == "symlink":
+        values[target].st_mode = stat.S_IFLNK | 0o777
+    else:
+        attrs[target] = ["system.posix_acl_default"]
+    with pytest.raises(provision.Hold):
+        provision.verify_layout(uid, gid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only check")
+def test_check_revalidates_and_never_applies(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(provision, "_operator_runtime", lambda: calls.append("runtime"))
+    monkeypatch.setattr(provision, "verify_accounts", lambda: (60001, 60002, 61003))
+    monkeypatch.setattr(
+        provision, "verify_layout", lambda uid, gid: calls.append((uid, gid))
+    )
+    monkeypatch.setattr(
+        provision, "apply", lambda *args: pytest.fail("check dispatched apply")
+    )
+    assert provision.main(["check"]) == 0
+    assert calls == ["runtime", (60001, 61003)]
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "PROVISIONED_NOT_CERTIFIED"
+    assert report["deployment_certified"] is False
+
+    def fail(uid, gid):
+        raise provision.Hold("layout policy mismatch")
+
+    monkeypatch.setattr(provision, "verify_layout", fail)
+    assert provision.main(["check"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "HOLD"
+
+
+def test_non_linux_holds(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        provision, "observe_plan", lambda: pytest.fail("non-Linux observed host")
+    )
+    assert provision.main([]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["reason"] == "Linux only"
+    assert report["deployment_certified"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only application lock")
+def test_lock_contention_prevents_dispatch(tmp_path, monkeypatch, capsys):
+    import fcntl
+
+    monkeypatch.setattr(provision, "PARENT", tmp_path)
+    monkeypatch.setattr(provision, "_operator_runtime", lambda: None)
+
+    def locked(*args):
+        raise BlockingIOError("busy")
+
+    monkeypatch.setattr(fcntl, "flock", locked)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("dispatched while locked"),
+    )
+    assert provision.main(["apply", "--confirm", "0" * 64]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "HOLD"
+    assert report["automatic_retry"] is False
     assert list(tmp_path.iterdir()) == []

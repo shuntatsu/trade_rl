@@ -1141,3 +1141,32 @@ def test_partition_bundle_reuses_native_gym_and_optimizer_evidence():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_partition_features_and_comparison_delegate_to_existing_owners():
+    features = PACKAGE / "strategies" / "rl" / "hyperliquid_partition_features.py"
+    comparison = PACKAGE / "evaluation" / "runs" / "hyperliquid_partition_published.py"
+    assert {
+        "trade_rl.strategies.rl.ppo_normalization",
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+    } <= collect_imports(features)
+    assert {
+        "trade_rl.evaluation.hyperliquid_dataset",
+        "trade_rl.strategies.rl.hyperliquid_partition_bundle",
+        "trade_rl.strategies.rl.hyperliquid_partition_replay",
+        "trade_rl.strategies.rl.hyperliquid_partition_features",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(comparison)
+    for path in (features, comparison):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )

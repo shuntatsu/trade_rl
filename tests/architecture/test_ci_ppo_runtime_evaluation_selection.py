@@ -174,3 +174,15 @@ def test_ppo_runtime_requires_actual_partition_raw_and_published_bundles():
     assert '"test_real_published_partition_bundle_with_independent_dataset_pins"' in job
     assert "assert len(partition_bundles) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_partition_fitted_bundle_and_comparison():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/test_hyperliquid_partition_published_comparison.py" in job
+    assert '"test_real_partition_fitted_bundle_and_later_replay"' in job
+    assert '"test_real_published_partition_comparison[False]"' in job
+    assert '"test_real_published_partition_comparison[True]"' in job
+    assert "assert len(partition_feature) == 1" in job
+    assert "assert len(partition_comparison) == 2" in job
+    assert '("skipped", "failure", "error")' in job

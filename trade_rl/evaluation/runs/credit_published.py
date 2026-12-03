@@ -213,6 +213,15 @@ class CreditComparisonPlan:
 
 @dataclass(frozen=True, slots=True)
 class CreditComparisonResult:
+    """Native result projection, not admission of arbitrary receipt bytes.
+
+    payload() decodes the recorded objects; digest additionally canonicalizes
+    that projection and classifies serialization recursion as ValueError.
+    Callers serializing arbitrary projections directly own their error boundary.
+    Published evidence is verified against deterministic replay, not this type
+    or a digest of an independently constructed result alone.
+    """
+
     plan_digest: str
     plan_bytes: bytes
     baseline: CreditPolicyReplay
@@ -225,10 +234,18 @@ class CreditComparisonResult:
         return self.candidate.total_reward - self.baseline.total_reward
 
     def payload(self) -> dict[str, object]:
+        try:
+            plan = strict_json_loads(self.plan_bytes.decode("utf-8"))
+        except RecursionError as error:
+            raise ValueError(
+                "credit comparison plan exceeds JSON recursion limit"
+            ) from error
+        if type(plan) is not dict:
+            raise ValueError("credit comparison plan must be a JSON object")
         return {
             "schema": "published_credit_comparison_result_v1",
             "plan_digest": self.plan_digest,
-            "plan": strict_json_loads(self.plan_bytes.decode("utf-8")),
+            "plan": plan,
             "baseline": self.baseline.payload(),
             "candidate": self.candidate.payload(),
             "comparison_delta": None
@@ -238,7 +255,13 @@ class CreditComparisonResult:
 
     @property
     def digest(self) -> str:
-        return content_digest(self.payload())
+        payload = self.payload()
+        try:
+            return content_digest(payload)
+        except RecursionError as error:
+            raise ValueError(
+                "credit comparison result exceeds canonical JSON recursion limit"
+            ) from error
 
 
 def _require_plan(plan: CreditComparisonPlan, digest: str) -> None:

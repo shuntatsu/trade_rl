@@ -1170,3 +1170,38 @@ def test_partition_features_and_comparison_delegate_to_existing_owners():
                 "trade_rl.simulation.execution",
             )
         )
+
+
+def test_partition_study_experiment_reuse_native_episode_and_existing_store():
+    root = PACKAGE / "evaluation" / "experiments"
+    study = root / "hyperliquid_partition_study.py"
+    samples = root / "hyperliquid_partition_study_samples.py"
+    experiment = root / "hyperliquid_partition_experiment.py"
+    contract = root / "hyperliquid_partition_experiment_contract.py"
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.runs.hyperliquid_partition_published",
+        "trade_rl.strategies.rl.hyperliquid_partition_bundle",
+    } <= collect_imports(study)
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+        "trade_rl.evaluation.comparison.bootstrap",
+        "trade_rl.evaluation.experiments.credit_study_samples",
+    } <= collect_imports(samples)
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.experiments.hyperliquid_partition_study",
+        "trade_rl.evaluation.experiments.hyperliquid_partition_experiment_contract",
+    } <= collect_imports(experiment)
+    for path in (study, samples, experiment, contract):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )

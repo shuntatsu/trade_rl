@@ -186,3 +186,28 @@ def test_ppo_runtime_requires_partition_fitted_bundle_and_comparison():
     assert "assert len(partition_feature) == 1" in job
     assert "assert len(partition_comparison) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_partition_study_experiments():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/experiments/test_hyperliquid_partition_study.py" in job
+    assert (
+        "tests/evaluation/experiments/test_hyperliquid_partition_experiment.py" in job
+    )
+    assert '"test_real_partition_seed_study_preparation_run_and_reverification"' in job
+    assert (
+        '"test_real_hyperliquid_partition_registered_experiment_and_freeze_replayed[budget]"'
+        in job
+    )
+    assert (
+        '"test_real_hyperliquid_partition_registered_experiment_and_freeze_replayed[features]"'
+        in job
+    )
+    assert (
+        '"test_real_hyperliquid_partition_failed_child_prefix_is_retained_without_selection"'
+        in job
+    )
+    assert "assert len(partition_study) == 1" in job
+    assert "assert len(partition_experiment) == 3" in job
+    assert '("skipped", "failure", "error")' in job

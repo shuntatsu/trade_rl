@@ -16,6 +16,11 @@ from trade_rl.simulation.product_accounts._values import (
     roster,
     symbol,
 )
+from trade_rl.simulation.product_accounts.clearing_capital import (
+    ClearingCapitalTransfer,
+    require_idle_capital,
+    transfer_clearing_capital,
+)
 from trade_rl.simulation.product_accounts.collateral import _pin
 from trade_rl.simulation.product_accounts.collateral_conversion import (
     CollateralConversion,
@@ -162,6 +167,7 @@ class ClearingBatchPlan:
     max_operations: int = 128
     clock_enabled: bool = False
     product_clocks: tuple[ProductClock, ...] = ()
+    reserve_account_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         symbol(self.batch_id)
@@ -254,6 +260,24 @@ class ClearingBatchPlan:
             for t in self.tapes
         ):
             raise ValueError("ADL tape does not cover batch clock")
+        if type(self.reserve_account_ids) is not tuple:
+            raise ValueError("reserve identities require native tuple")
+        for reserve_id in self.reserve_account_ids:
+            symbol(reserve_id)
+        if self.reserve_account_ids != tuple(
+            sorted(set(self.reserve_account_ids))
+        ) or not set(self.reserve_account_ids) <= set(ids):
+            raise ValueError("reserve identity roster differs")
+        if self.reserve_account_ids:
+            if len(ids) - len(self.reserve_account_ids) < 2:
+                raise ValueError(
+                    "reserve plan requires at least two initially active accounts"
+                )
+            for m in self.members:
+                if m.account_id in self.reserve_account_ids:
+                    require_idle_capital(m.state)
+                    if m.equity_quote <= ZERO:
+                        raise ValueError("opening reserve capital must be positive")
         _ = self.initial_snapshot().total_equity_quote
 
     def payload(self) -> dict[str, object]:
@@ -281,6 +305,13 @@ class ClearingBatchPlan:
                 product_clocks=[c.payload() for c in self.product_clocks],
                 conversion="explicit_owned_sale_current_row_shared_asset_capacity",
             )
+        if self.reserve_account_ids:
+            payload.update(
+                schema="local_clearing_capital_lifecycle_plan_v1",
+                underlying_plan_schema=payload["schema"],
+                reserve_account_ids=list(self.reserve_account_ids),
+                capital_lifecycle="pre_registered_finite_reserve_activation_and_permanent_retirement",
+            )
         return payload
 
     @property
@@ -289,7 +320,14 @@ class ClearingBatchPlan:
 
     def initial_snapshot(self) -> ClearingSnapshot:
         return ClearingSnapshot(
-            self.digest, self.digest, 0, self.members, self.backstops
+            self.digest,
+            self.digest,
+            0,
+            self.members,
+            self.backstops,
+            ClearingLifecycle(self.reserve_account_ids, ())
+            if self.reserve_account_ids
+            else None,
         )
 
 
@@ -482,8 +520,169 @@ class ClearingCollateralSaleRequest:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ClearingCapitalTransferRequest:
+    operation_id: str
+    expected_head_digest: str
+    source_id: str
+    recipient_id: str
+    asset: str
+    units: Fraction
+
+    def __post_init__(self) -> None:
+        for name in (self.operation_id, self.source_id, self.recipient_id, self.asset):
+            symbol(name)
+        _pin(self.expected_head_digest, "clearing parent")
+        amount(self.units, "capital transfer units", positive=True)
+        if self.source_id == self.recipient_id:
+            raise ValueError("capital transfer requires distinct accounts")
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_capital_transfer_request_v1",
+            "operation_id": self.operation_id,
+            "expected_head_digest": self.expected_head_digest,
+            "source_id": self.source_id,
+            "recipient_id": self.recipient_id,
+            "asset": self.asset,
+            "units": str(self.units),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object) -> ClearingCapitalTransferRequest:
+        p = record(
+            value,
+            {
+                "schema",
+                "operation_id",
+                "expected_head_digest",
+                "source_id",
+                "recipient_id",
+                "asset",
+                "units",
+            },
+            field="capital transfer request",
+        )
+        if (
+            type(p["schema"]) is not str
+            or p["schema"] != "local_clearing_capital_transfer_request_v1"
+        ):
+            raise ValueError("capital transfer request schema differs")
+        return cls(
+            p["operation_id"],
+            p["expected_head_digest"],
+            p["source_id"],
+            p["recipient_id"],
+            p["asset"],
+            fraction(p["units"], "capital units"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClearingMembershipRequest:
+    operation_id: str
+    expected_head_digest: str
+    account_id: str
+    action: Literal["activate", "retire"]
+
+    def __post_init__(self) -> None:
+        symbol(self.operation_id)
+        symbol(self.account_id)
+        _pin(self.expected_head_digest, "clearing parent")
+        action: object = self.action
+        if type(action) is not str or action not in ("activate", "retire"):
+            raise ValueError("invalid clearing membership action")
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_membership_request_v1",
+            "operation_id": self.operation_id,
+            "expected_head_digest": self.expected_head_digest,
+            "account_id": self.account_id,
+            "action": self.action,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object) -> ClearingMembershipRequest:
+        p = record(
+            value,
+            {"schema", "operation_id", "expected_head_digest", "account_id", "action"},
+            field="clearing membership request",
+        )
+        if (
+            type(p["schema"]) is not str
+            or p["schema"] != "local_clearing_membership_request_v1"
+        ):
+            raise ValueError("clearing membership request schema differs")
+        return cls(
+            p["operation_id"], p["expected_head_digest"], p["account_id"], p["action"]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClearingLifecycle:
+    reserve_ids: tuple[str, ...]
+    retired_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for ids in (self.reserve_ids, self.retired_ids):
+            if type(ids) is not tuple:
+                raise ValueError("clearing lifecycle requires native identity tuples")
+            for name in ids:
+                symbol(name)
+            if ids != tuple(sorted(set(ids))):
+                raise ValueError("clearing lifecycle requires unique sorted identities")
+        if set(self.reserve_ids) & set(self.retired_ids):
+            raise ValueError("reserve and retired identities overlap")
+
+    def active(self, account_id: str) -> bool:
+        return account_id not in self.reserve_ids and account_id not in self.retired_ids
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_lifecycle_state_v1",
+            "reserve_ids": list(self.reserve_ids),
+            "retired_ids": list(self.retired_ids),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ClearingMembershipReceipt:
+    account_id: str
+    action: Literal["activate", "retire"]
+    state_digest: str
+    before: ClearingLifecycle
+    after: ClearingLifecycle
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_membership_receipt_v1",
+            "account_id": self.account_id,
+            "action": self.action,
+            "state_digest": self.state_digest,
+            "before": self.before.payload(),
+            "after": self.after.payload(),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
 ClearingOperation = (
-    ClearingRequest | ClearingClockRequest | ClearingCollateralSaleRequest
+    ClearingRequest
+    | ClearingClockRequest
+    | ClearingCollateralSaleRequest
+    | ClearingCapitalTransferRequest
+    | ClearingMembershipRequest
 )
 
 
@@ -500,6 +699,11 @@ def decode_clearing_operation(value: object) -> ClearingOperation:
         and value["schema"] == "local_clearing_collateral_sale_request_v1"
     ):
         return ClearingCollateralSaleRequest.from_payload(value)
+    if type(value) is dict and type(value.get("schema")) is str:
+        if value["schema"] == "local_clearing_capital_transfer_request_v1":
+            return ClearingCapitalTransferRequest.from_payload(value)
+        if value["schema"] == "local_clearing_membership_request_v1":
+            return ClearingMembershipRequest.from_payload(value)
     return ClearingRequest.from_payload(value)
 
 
@@ -548,6 +752,7 @@ class ClearingSnapshot:
     sequence: int
     members: tuple[ClearingMember, ...]
     current_backstops: tuple[BackstopEvidence, ...] = ()
+    lifecycle: ClearingLifecycle | None = None
 
     def entry(self, account_id: str) -> ClearingMember:
         symbol(account_id)
@@ -574,12 +779,15 @@ class ClearingCommit:
         | ClearingClockReceipt
         | ProductClockReceipt
         | CollateralConversion
+        | ClearingCapitalTransfer
+        | ClearingMembershipReceipt
     )
     members: tuple[ClearingMember, ...]
     current_backstops: tuple[BackstopEvidence, ...] = ()
+    lifecycle: ClearingLifecycle | None = None
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_clearing_commit_v1",
             "plan_digest": self.plan_digest,
             "sequence": self.sequence,
@@ -588,6 +796,12 @@ class ClearingCommit:
             "receipt_digest": self.receipt.digest,
             "members": [m.payload() for m in self.members],
         }
+        if self.lifecycle is not None:
+            payload.update(
+                schema="local_clearing_lifecycle_commit_v1",
+                lifecycle=self.lifecycle.payload(),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -601,6 +815,7 @@ class ClearingCommit:
             self.sequence,
             self.members,
             self.current_backstops,
+            self.lifecycle,
         )
 
 
@@ -615,6 +830,37 @@ def apply_clearing_request(
         raise ValueError("clearing request parent is stale")
     if before.sequence >= plan.max_operations:
         raise ValueError("clearing operation bound exhausted")
+    lifecycle = before.lifecycle
+    _require_lifecycle(plan, before)
+    if type(request) in (ClearingCapitalTransferRequest, ClearingMembershipRequest):
+        if lifecycle is None:
+            raise ValueError("clearing capital lifecycle is disabled")
+        if isinstance(request, ClearingCapitalTransferRequest):
+            result = _capital_transfer(plan, before, request, lifecycle)
+        elif isinstance(request, ClearingMembershipRequest):
+            result = _membership_transition(plan, before, request, lifecycle)
+        else:
+            raise ValueError("clearing lifecycle requires a native request")
+    else:
+        if lifecycle is not None:
+            if isinstance(request, ClearingRequest) and not (
+                lifecycle.active(request.user_id) and lifecycle.active(request.fund_id)
+            ):
+                raise ValueError("paired clearing requires active accounts")
+            if isinstance(
+                request, ClearingCollateralSaleRequest
+            ) and not lifecycle.active(request.account_id):
+                raise ValueError("collateral sale requires active account")
+        result = replace(
+            _apply_native_operation(plan, before, request), lifecycle=lifecycle
+        )
+    _require_lifecycle(plan, result.after)
+    return result
+
+
+def _apply_native_operation(
+    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingOperation
+) -> ClearingCommit:
     if type(request) is ClearingClockRequest:
         if plan.product_clocks:
             return _advance_product_clock(plan, before, request)
@@ -1164,4 +1410,131 @@ def _sell_collateral(
         != -request.units * (mark - receipt.execution_price_quote) - receipt.fee_quote
     ):
         raise ValueError("clearing collateral sale equity does not reconcile")
+    return result
+
+
+def _require_lifecycle(plan: ClearingBatchPlan, state: ClearingSnapshot) -> None:
+    life = state.lifecycle
+    if not plan.reserve_account_ids:
+        if life is not None:
+            raise ValueError("unexpected clearing lifecycle state")
+        return
+    if type(life) is not ClearingLifecycle:
+        raise ValueError("missing native clearing lifecycle state")
+    if tuple(m.account_id for m in state.members) != tuple(
+        m.account_id for m in plan.members
+    ) or tuple(m.economic_owner_id for m in state.members) != tuple(
+        m.economic_owner_id for m in plan.members
+    ):
+        raise ValueError("clearing lifecycle roster or ownership differs")
+    if not set(life.reserve_ids) <= set(plan.reserve_account_ids) or not set(
+        life.retired_ids
+    ) <= {m.account_id for m in plan.members}:
+        raise ValueError("clearing lifecycle identities differ")
+    for m in state.members:
+        if m.account_id in life.reserve_ids:
+            require_idle_capital(m.state)
+        elif m.account_id in life.retired_ids:
+            require_idle_capital(m.state, empty=True)
+
+
+def _capital_transfer(
+    plan: ClearingBatchPlan,
+    before: ClearingSnapshot,
+    request: ClearingCapitalTransferRequest,
+    life: ClearingLifecycle,
+) -> ClearingCommit:
+    if request.source_id not in life.reserve_ids:
+        raise ValueError("capital source is not a restricted reserve")
+    if not life.active(request.recipient_id):
+        raise ValueError("capital recipient must be active")
+    source, recipient = (
+        before.entry(request.source_id),
+        before.entry(request.recipient_id),
+    )
+    if source.economic_owner_id == recipient.economic_owner_id:
+        raise ValueError("external capital transfer cannot use the same owner")
+    pair: FuturesClearingPair | CreditClearingPair
+    if isinstance(source.state, FuturesMarginAccount) and isinstance(
+        recipient.state, FuturesMarginAccount
+    ):
+        pair = FuturesClearingPair(
+            recipient.account_id, source.account_id, recipient.state, source.state
+        )
+    elif isinstance(source.state, CreditOrderAccount) and isinstance(
+        recipient.state, CreditOrderAccount
+    ):
+        pair = CreditClearingPair(
+            recipient.account_id, source.account_id, recipient.state, source.state
+        )
+    else:
+        raise ValueError("capital transfer product differs")
+    receipt = transfer_clearing_capital(
+        pair, request.asset, request.units, expected_pair_digest=pair.digest
+    )
+    updated = {
+        source.account_id: receipt.source_after,
+        recipient.account_id: receipt.recipient_after,
+    }
+    members = tuple(
+        replace(m, state=updated[m.account_id]) if m.account_id in updated else m
+        for m in before.members
+    )
+    result = ClearingCommit(
+        request,
+        plan.digest,
+        before.sequence + 1,
+        receipt,
+        members,
+        tuple(
+            e
+            for e in before.current_backstops
+            if any(m.state == e.book.after for m in members)
+        ),
+        life,
+    )
+    if result.after.total_equity_quote != before.total_equity_quote:
+        raise ValueError("batch capital transfer does not conserve equity")
+    return result
+
+
+def _membership_transition(
+    plan: ClearingBatchPlan,
+    before: ClearingSnapshot,
+    request: ClearingMembershipRequest,
+    life: ClearingLifecycle,
+) -> ClearingCommit:
+    entry = before.entry(request.account_id)
+    if request.action == "activate":
+        if request.account_id not in life.reserve_ids:
+            raise ValueError("activation requires a restricted reserve")
+        require_idle_capital(entry.state)
+        if entry.equity_quote <= ZERO:
+            raise ValueError("activation requires positive reserve capital")
+        updated = ClearingLifecycle(
+            tuple(x for x in life.reserve_ids if x != request.account_id),
+            life.retired_ids,
+        )
+    else:
+        if request.account_id in life.retired_ids:
+            raise ValueError("account is already retired")
+        require_idle_capital(entry.state, empty=True)
+        updated = ClearingLifecycle(
+            tuple(x for x in life.reserve_ids if x != request.account_id),
+            tuple(sorted((*life.retired_ids, request.account_id))),
+        )
+    receipt = ClearingMembershipReceipt(
+        request.account_id, request.action, entry.state.digest, life, updated
+    )
+    result = ClearingCommit(
+        request,
+        plan.digest,
+        before.sequence + 1,
+        receipt,
+        before.members,
+        before.current_backstops,
+        updated,
+    )
+    if result.after.total_equity_quote != before.total_equity_quote:
+        raise ValueError("membership transition cannot change capital")
     return result

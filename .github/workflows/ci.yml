@@ -580,6 +580,9 @@ jobs:
               "test_clock_postgres_process_exit_before_commit_rolls_back_all_members",
               "test_credit_clock_postgres_repayment_interest_and_restart",
               "test_multi_clock_postgres_collateral_sale_shared_capacity_and_recovery",
+              "test_capital_lifecycle_postgres_topup_retirement_replay_and_claims",
+              "test_capital_lifecycle_postgres_activation_topup_race_and_crash",
+              "test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment",
           }
           assert required <= names, "mandatory PostgreSQL clearing cases missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases)

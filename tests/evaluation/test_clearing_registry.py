@@ -1045,3 +1045,181 @@ def test_multi_clock_postgres_collateral_sale_shared_capacity_and_recovery(url):
             if process.is_alive():
                 process.terminate()
                 process.join(5)
+
+
+def test_capital_lifecycle_postgres_topup_retirement_replay_and_claims(url):
+    from tests.simulation.test_clearing_capital_lifecycle import funded_plan
+    from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+    from trade_rl.artifacts.hashing import content_digest
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingCapitalTransferRequest,
+        ClearingMembershipRequest,
+    )
+
+    plan = funded_plan()
+    store = _registry(url, plan)
+    before = store.read(expected_head_digest=plan.digest)
+    q = _request(before.head_digest, "PAY", cap=F(600))
+    paid = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingCapitalTransferRequest(
+        "TOPUP", paid.digest, "RESERVE", "FUND", "USDT", F(250)
+    )
+    topup = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingMembershipRequest("RETIRE", topup.digest, "RESERVE", "retire")
+    retired = store.commit(q, expected_request_digest=q.digest)
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=retired.digest) == retired.after
+    assert (
+        reopened.commit(topup.request, expected_request_digest=topup.request.digest)
+        == topup
+    )
+    assert retired.after.lifecycle.retired_ids == ("RESERVE",)
+    assert retired.after.member("FUND").account.wallet_quote == 250
+    assert retired.after.member("RESERVE").account.wallet_quote == 0
+    assert retired.after.total_equity_quote == before.total_equity_quote
+    with _connect(url) as c:
+        assert c.execute(
+            "SELECT count(*) FROM clearing_registry_v1.claims WHERE batch_id=%s",
+            (plan.batch_id,),
+        ).fetchone() == (4,)
+    # Retiring an identity does not release its claim or let its original
+    # opening snapshot be enrolled in another batch.
+    with pytest.raises(ValueError, match="capital already registered"):
+        _registry(url, replace(plan, batch_id="OTHER"))
+    # Reseal a false lifecycle state and frontier: native replay must refuse.
+    with _connect(url) as c, c.transaction():
+        raw = c.execute(
+            "SELECT payload FROM clearing_registry_v1.journal WHERE batch_id=%s AND sequence=%s",
+            (plan.batch_id, retired.sequence),
+        ).fetchone()[0]
+        value = strict_json_loads(raw.decode())
+        value["lifecycle"]["retired_ids"] = []
+        value["receipt"]["after"]["retired_ids"] = []
+        value["receipt_digest"] = content_digest(value["receipt"])
+        changed = canonical_json_bytes(value)
+        digest = content_digest(value)
+        c.execute(
+            "UPDATE clearing_registry_v1.journal SET payload=%s,digest=%s WHERE batch_id=%s AND sequence=%s",
+            (changed, digest, plan.batch_id, retired.sequence),
+        )
+        c.execute(
+            "UPDATE clearing_registry_v1.batches SET head=%s,total=total+%s WHERE id=%s",
+            (digest, len(changed) - len(raw), plan.batch_id),
+        )
+    with pytest.raises(ValueError, match="replay"):
+        reopened.read()
+
+
+def test_capital_lifecycle_postgres_activation_topup_race_and_crash(url):
+    from tests.simulation.test_clearing_capital_lifecycle import funded_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingCapitalTransferRequest,
+        ClearingMembershipRequest,
+    )
+
+    plan = funded_plan()
+    store = _registry(url, plan)
+    q = ClearingCapitalTransferRequest(
+        "CRASH", plan.digest, "RESERVE", "FUND", "USDT", F(50)
+    )
+    ctx = mp.get_context("spawn")
+    child = ctx.Process(target=_crash_worker, args=(url, plan, q))
+    child.start()
+    try:
+        child.join(20)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(5)
+    assert store.read(expected_head_digest=plan.digest) == plan.initial_snapshot()
+    first = store.commit(q, expected_request_digest=q.digest)
+    requests = (
+        ClearingCapitalTransferRequest(
+            "DRAIN", first.digest, "RESERVE", "FUND", "USDT", F(200)
+        ),
+        ClearingMembershipRequest("ACTIVATE", first.digest, "RESERVE", "activate"),
+    )
+    ready, results, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    processes = [
+        ctx.Process(target=_worker, args=(url, plan, r, ready, go, results))
+        for r in requests
+    ]
+    try:
+        for process in processes:
+            process.start()
+        assert {ready.get(timeout=15), ready.get(timeout=15)} == {"DRAIN", "ACTIVATE"}
+        go.set()
+        outcomes = [results.get(timeout=25), results.get(timeout=25)]
+        for process in processes:
+            process.join(10)
+            assert process.exitcode == 0
+        assert sorted(k for k, v in outcomes) == ["committed", "refused"]
+        assert "stale" in next(v for k, v in outcomes if k == "refused")
+        head = next(v for k, v in outcomes if k == "committed")
+        reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+        state = reopened.read(expected_head_digest=head)
+        if state.lifecycle.reserve_ids:
+            assert state.member("RESERVE").account.wallet_quote == 0
+            assert state.member("FUND").account.wallet_quote == 850
+            bad = ClearingMembershipRequest("EMPTY", head, "RESERVE", "activate")
+            with pytest.raises(ValueError, match="positive"):
+                reopened.commit(bad, expected_request_digest=bad.digest)
+        else:
+            assert state.member("RESERVE").account.wallet_quote == 200
+            assert state.member("FUND").account.wallet_quote == 650
+            bad = ClearingCapitalTransferRequest(
+                "ACTIVE", head, "RESERVE", "FUND", "USDT", F(200)
+            )
+            with pytest.raises(ValueError, match="reserve"):
+                reopened.commit(bad, expected_request_digest=bad.digest)
+        assert state.total_equity_quote == plan.initial_snapshot().total_equity_quote
+        assert reopened.read(expected_head_digest=head) == state
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
+def test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment(url):
+    from tests.simulation.test_clearing_capital_lifecycle import credit_funded_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingCapitalTransferRequest,
+        ClearingClockRequest,
+        ClearingMembershipRequest,
+        ClearingRequest,
+    )
+
+    plan = credit_funded_plan()
+    store = _registry(url, plan)
+    q = ClearingClockRequest("MARK2", plan.digest, 2)
+    a = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingCapitalTransferRequest(
+        "TOPUP", a.digest, "RESERVE", "FUND", "AAA", F(2)
+    )
+    b = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingRequest(
+        "PAY", b.digest, "A", "FUND", "credit_payment", asset="AAA", limit=F(3)
+    )
+    c = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingClockRequest("MARK3", c.digest, 3)
+    d = store.commit(q, expected_request_digest=q.digest)
+    assert d.receipt.interest_delta_quote == -660
+    q = ClearingCapitalTransferRequest(
+        "CASH", d.digest, "RESERVE", "FUND", "USDT", F(700)
+    )
+    e = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingMembershipRequest("RETIRE", e.digest, "RESERVE", "retire")
+    f = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingClockRequest("MARK4", f.digest, 4)
+    g = store.commit(q, expected_request_digest=q.digest)
+    assert g.receipt.interest_delta_quote == -330
+    assert g.after.lifecycle.retired_ids == ("RESERVE",)
+    assert g.after.member("RESERVE").credit.account.equity_quote == 0
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=g.digest) == g.after
+    assert reopened.commit(b.request, expected_request_digest=b.request.digest) == b

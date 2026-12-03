@@ -18,9 +18,11 @@ from trade_rl.simulation.product_accounts._values import record
 from trade_rl.simulation.product_accounts.collateral import _pin
 from trade_rl.simulation.stateful.clearing_batch import (
     ClearingBatchPlan,
+    ClearingCapitalTransferRequest,
     ClearingClockRequest,
     ClearingCollateralSaleRequest,
     ClearingCommit,
+    ClearingMembershipRequest,
     ClearingOperation,
     ClearingRequest,
     ClearingSnapshot,
@@ -360,7 +362,8 @@ class ClearingRegistry:
                             "receipt",
                             "receipt_digest",
                             "members",
-                        },
+                        }
+                        | ({"lifecycle"} if self._plan.reserve_account_ids else set()),
                         field="clearing commit",
                     )
                     request = decode_clearing_operation(p["request"])
@@ -412,6 +415,8 @@ class ClearingRegistry:
                 ClearingRequest,
                 ClearingClockRequest,
                 ClearingCollateralSaleRequest,
+                ClearingCapitalTransferRequest,
+                ClearingMembershipRequest,
             )
             or request.digest != expected_request_digest
         ):

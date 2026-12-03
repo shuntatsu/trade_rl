@@ -1368,3 +1368,21 @@ def test_clearing_product_clock_delegates_native_interest_funding_and_liquidatio
         "trade_rl.simulation.stateful.clearing_product_clock",
         "trade_rl.simulation.product_accounts.collateral_conversion",
     } <= collect_imports(batch)
+
+
+def test_clearing_capital_uses_paired_native_accounts_and_no_strategy_authority():
+    capital = PACKAGE / "simulation" / "product_accounts" / "clearing_capital.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert {
+        "trade_rl.simulation.product_accounts.credit_clearing",
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.reservation",
+    } <= collect_imports(capital)
+    assert not {"sqlite3", "psycopg"} & collect_imports(capital)
+    assert "trade_rl.simulation.product_accounts.clearing_capital" in collect_imports(
+        batch
+    )
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.clearing_capital",),
+    )

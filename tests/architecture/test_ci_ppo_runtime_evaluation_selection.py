@@ -93,3 +93,16 @@ def test_ppo_runtime_requires_actual_credit_experiment_and_failure():
     assert '"test_real_failed_child_prefix_is_retained_without_selection"' in job
     assert "assert len(credit_experiment) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_multi_collateral_features_and_comparison():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/test_multi_collateral_published_comparison.py" in job
+    assert '"test_multi_collateral_features"' in job
+    assert '"test_real_published_fitted_bundle_and_frozen_later_replay"' in job
+    assert "assert len(multi_features) == 1" in job
+    assert '"test_real_published_multi_collateral_comparison[False]"' in job
+    assert '"test_real_published_multi_collateral_comparison[True]"' in job
+    assert "assert len(multi_comparison) == 2" in job
+    assert '("skipped", "failure", "error")' in job

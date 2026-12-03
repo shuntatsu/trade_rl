@@ -327,7 +327,7 @@ jobs:
         run: uv sync --extra dev --extra train-sb3 --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_multi_collateral_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
 
       - name: Require actual dedicated PostgreSQL PPO tests
         shell: bash
@@ -355,6 +355,13 @@ jobs:
           assert len(multi_collateral_bundles) == 2 and len({case.attrib["name"] for case in multi_collateral_bundles}) == 2, "multi-collateral PPO bundle test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_collateral_bundles), "multi-collateral PPO bundle tests did not all pass"
           print("Multi-collateral raw/published PPO bundles: 2 passed, no skips")
+          multi_features = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_features" and case.attrib.get("name") == "test_real_published_fitted_bundle_and_frozen_later_replay"]
+          assert len(multi_features) == 1, "multi-collateral fitted PPO bundle test missing"
+          assert not any(multi_features[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral fitted PPO bundle test did not pass"
+          multi_comparison = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_published_comparison" and case.attrib.get("name") in {"test_real_published_multi_collateral_comparison[False]", "test_real_published_multi_collateral_comparison[True]"}]
+          assert len(multi_comparison) == 2 and len({case.attrib["name"] for case in multi_comparison}) == 2, "multi-collateral comparison test roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_comparison), "multi-collateral comparison tests did not all pass"
+          print("Multi-collateral fitted PPO and raw/fitted comparison: 3 passed, no skips")
           credit_bundle = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_bundle" and case.attrib.get("name") == "test_real_credit_bundle_fit_and_verified_later_replay"]
           assert len(credit_bundle) == 1, "credit PPO bundle test missing"
           assert not any(credit_bundle[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit PPO bundle test did not pass"

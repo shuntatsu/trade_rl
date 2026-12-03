@@ -16,8 +16,13 @@ from trade_rl.simulation.stateful.multi_collateral_episode import (
 )
 from trade_rl.simulation.stateful.multi_collateral_session import MultiCollateralSession
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.multi_collateral_features import (
+    MultiCollateralFeatureTransform,
+    MultiCollateralFeatureView,
+)
 
 OBSERVATION_SCHEMA = "local_multi_collateral_gym_observation_v1"
+_FEATURE_OBSERVATION_SCHEMA = "local_multi_collateral_feature_gym_observation_v1"
 POSITION_FIELDS = (
     "quantity",
     "mark_price",
@@ -92,6 +97,7 @@ class MultiCollateralGymEnv(gym.Env):
         *,
         config: MultiCollateralEpisodeConfig,
         exposure_grid: ExposureActionGrid,
+        feature_view: MultiCollateralFeatureView | None = None,
     ) -> None:
         super().__init__()
         MultiCollateralEpisode.open(opening, config=config)
@@ -118,6 +124,9 @@ class MultiCollateralGymEnv(gym.Env):
                 "multi-collateral exposure grid differs from roster or risk"
             )
         self._opening, self._config, self._grid = opening, config, exposure_grid
+        self._feature_view = feature_view
+        self._require_feature_view()
+        self.observation_schema = self._resolved_observation_schema()
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
             np.asarray(exposure_grid.action_counts, dtype=np.int64)
@@ -130,17 +139,49 @@ class MultiCollateralGymEnv(gym.Env):
         self._episode_digest: str | None = None
         self._done = True
 
+    def _require_feature_view(self) -> None:
+        view = self._feature_view
+        if view is not None and (
+            type(view) is not MultiCollateralFeatureView
+            or view.tape.digest != self._opening.tape_digest
+            or view.dataset.dataset_id != self._opening.state.dataset_id
+            or view.config.digest != self._config.digest
+            or view.dataset_artifact_digest
+            != self._opening.published_dataset_artifact_digest
+        ):
+            raise ValueError(
+                "multi-collateral feature view differs from opening context"
+            )
+
+    def _resolved_observation_schema(self) -> str:
+        return (
+            OBSERVATION_SCHEMA
+            if self._feature_view is None
+            else _FEATURE_OBSERVATION_SCHEMA
+        )
+
+    @property
+    def fitted_feature_transform(self) -> MultiCollateralFeatureTransform | None:
+        self._require_context()
+        return None if self._feature_view is None else self._feature_view.transform
+
+    def require_training_feature_scope(self) -> None:
+        self._require_context()
+        if self._feature_view is not None:
+            self._feature_view.require_training_fit()
+
     def _observation_shape(self) -> tuple[int]:
         return (
             len(POSITION_FIELDS) * len(self._opening.policy.symbols)
             + len(COLLATERAL_FIELDS) * len(self._opening.policy.collateral.assets)
-            + len(ACCOUNT_FIELDS),
+            + len(ACCOUNT_FIELDS)
+            + (0 if self._feature_view is None else self._feature_view.width),
         )
 
     def context_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_gym_context_v1",
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self._resolved_observation_schema(),
             "position_fields": list(POSITION_FIELDS),
             "collateral_fields": list(COLLATERAL_FIELDS),
             "account_fields": list(ACCOUNT_FIELDS),
@@ -150,6 +191,10 @@ class MultiCollateralGymEnv(gym.Env):
             "config": self._config.payload(),
             "exposure_grid": self._grid.payload(),
         }
+        if self._feature_view is not None:
+            payload["schema"] = "local_multi_collateral_feature_gym_context_v1"
+            payload["feature_view"] = self._feature_view.context_payload()
+        return payload
 
     def semantic_payload(self) -> dict[str, object]:
         """Window-independent economics and observation contract, not data authority."""
@@ -179,6 +224,9 @@ class MultiCollateralGymEnv(gym.Env):
             rules.append(row)
         payload["liquidation_rules"] = rules
         context["event_policy"] = payload
+        if self._feature_view is not None:
+            context["schema"] = "local_multi_collateral_feature_gym_semantics_v1"
+            context["feature_view"] = self._feature_view.semantic_payload()
         return context
 
     @property
@@ -202,11 +250,12 @@ class MultiCollateralGymEnv(gym.Env):
         return self._grid.decode(action)
 
     def _require_context(self) -> None:
+        self._require_feature_view()
         if (
             type(self._opening) is not MultiCollateralSession
             or type(self._config) is not MultiCollateralEpisodeConfig
             or type(self._grid) is not ExposureActionGrid
-            or self.observation_schema != OBSERVATION_SCHEMA
+            or self.observation_schema != self._resolved_observation_schema()
             or content_digest(self.context_payload()) != self._environment_digest
         ):
             raise ValueError("multi-collateral Gym context drift")
@@ -255,7 +304,10 @@ class MultiCollateralGymEnv(gym.Env):
     def fresh(self) -> MultiCollateralGymEnv:
         self._require_context()
         return MultiCollateralGymEnv(
-            self._opening, config=self._config, exposure_grid=self._grid
+            self._opening,
+            config=self._config,
+            exposure_grid=self._grid,
+            feature_view=self._feature_view,
         )
 
     def _observe(self) -> np.ndarray:
@@ -343,9 +395,18 @@ class MultiCollateralGymEnv(gym.Env):
             raise ValueError(
                 "multi-collateral observation is not representable"
             ) from error
-        if any(
-            v != 0 and x == 0 for v, x in zip(values, observation, strict=True)
-        ) or not self.observation_space.contains(observation):
+        if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
+            raise ValueError("multi-collateral observation is not representable")
+        if self._feature_view is not None:
+            observation = np.concatenate(
+                (
+                    observation,
+                    self._feature_view.observe(
+                        event.index, terminated=episode.terminated
+                    ),
+                )
+            )
+        if not self.observation_space.contains(observation):
             raise ValueError("multi-collateral observation is not representable")
         return observation
 
@@ -362,7 +423,7 @@ class MultiCollateralGymEnv(gym.Env):
         observation = self._observe()
         self._done = False
         return observation, {
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self.observation_schema,
             "environment_digest": self.environment_digest,
             "episode_digest": self._episode_digest,
         }

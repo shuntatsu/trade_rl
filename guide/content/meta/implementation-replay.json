@@ -49,7 +49,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "8f43ac4ac2ebd1c40bed262032d922cbdbb2e6c36ec497334e8d035967c283e0"
+      "sha256": "64261e7f5817337ff16e3ab1f23a2fa322a25b60df92eaed319f6a7fe95f1fbd"
     },
     {
       "path": "docs/architecture/lean-core.md",

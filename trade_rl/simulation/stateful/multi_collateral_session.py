@@ -150,6 +150,10 @@ class MultiCollateralSession:
         return self._tape.events[0].index, self._tape.events[-1].index
 
     @property
+    def tape_digest(self) -> str:
+        return self._tape.digest
+
+    @property
     def time_window_ns(self) -> tuple[int, int]:
         return self._tape.events[0].timestamp_ns, self._tape.events[-1].timestamp_ns
 

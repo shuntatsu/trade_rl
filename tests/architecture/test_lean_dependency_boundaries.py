@@ -949,3 +949,32 @@ def test_multi_collateral_bundle_reuses_native_gym_and_optimizer_evidence():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_multi_collateral_features_and_published_comparison_reuse_native_owners():
+    features = PACKAGE / "strategies" / "rl" / "multi_collateral_features.py"
+    comparison = PACKAGE / "evaluation" / "runs" / "multi_collateral_published.py"
+    assert "trade_rl.strategies.rl.ppo_normalization" in collect_imports(features)
+    assert {
+        "trade_rl.evaluation.multi_collateral_dataset",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.strategies.rl.multi_collateral_bundle",
+        "trade_rl.strategies.rl.multi_collateral_replay",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(comparison)
+    for path in (features, comparison):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )
+    assert not any(
+        within_module(module, "trade_rl.evaluation")
+        for module in collect_imports(features)
+    )

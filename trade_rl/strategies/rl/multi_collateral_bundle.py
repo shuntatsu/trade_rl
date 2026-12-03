@@ -121,6 +121,7 @@ def fit_multi_collateral_ppo_bundle(
     config: SharedPortfolioPPOConfig,
 ) -> MultiCollateralPPOBundleReceipt:
     pinned_env(env, expected_environment_digest)
+    env.require_training_feature_scope()
     bounded_config(config)
     root = Path(root).absolute()
     if ".." in root.parts or any(
@@ -258,6 +259,7 @@ def _verify_inputs(
         raise ValueError("multi_collateral PPO manifest digest mismatch")
     manifest = decode_manifest(raw)
     pinned_env(training_env, manifest["training_environment_digest"])
+    training_env.require_training_feature_scope()
     if training_env.time_window_ns[1] >= evaluation_env.time_window_ns[0]:
         raise ValueError(
             "multi_collateral PPO evaluation must be strictly later than training"

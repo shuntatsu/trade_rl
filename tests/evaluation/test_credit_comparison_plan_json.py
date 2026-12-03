@@ -5,6 +5,7 @@ import sys
 from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -89,9 +90,53 @@ def test_comparison_rejects_malformed_replay_receipt(raw: bytes) -> None:
             invalid.digest
 
 
-@pytest.mark.parametrize("member", ["plan", "terminal", "receipt"])
+@pytest.mark.parametrize("arm_name", ["baseline", "candidate"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"[]",
+        b"null",
+        b"true",
+        b"1",
+        b'"x"',
+        b"[" * 10000 + b"0" + b"]" * 10000,
+        b'{"x":' * 10000 + b"0" + b"}" * 10000,
+    ],
+)
+def test_comparison_rejects_malformed_terminal_state(raw: bytes, arm_name: str) -> None:
+    result = _result(b"{}")
+    arm = replace(
+        getattr(result, arm_name),
+        terminal_state_bytes=raw,
+        terminal_state_digest=sha256(raw).hexdigest(),
+    )
+    invalid = replace(result, **{arm_name: arm})
+    for read in (invalid.payload, lambda: invalid.digest):
+        with pytest.raises(ValueError, match="terminal state") as caught:
+            read()
+        if len(raw) > 10000:
+            assert "recursion" in str(caught.value)
+            assert isinstance(caught.value.__cause__, RecursionError)
+        else:
+            assert "JSON object" in str(caught.value)
+    assert arm.terminal_state_bytes == raw
+    assert arm.terminal_state_digest == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "member,arm_name",
+    [
+        ("plan", "baseline"),
+        ("terminal", "baseline"),
+        ("terminal", "candidate"),
+        ("receipt", "baseline"),
+        ("receipt", "candidate"),
+    ],
+)
 @pytest.mark.parametrize("shape", ["object", "array"])
-def test_digest_classifies_real_canonical_recursion(member: str, shape: str) -> None:
+def test_digest_classifies_real_canonical_recursion(
+    member: str, arm_name: str, shape: str
+) -> None:
     # Isolate the interpreter limit from pytest and prove decoding succeeds
     # before the real canonical serializer fails on the composed payload.
     script = """
@@ -103,17 +148,18 @@ from hashlib import sha256
 from trade_rl.artifacts.canonical import canonical_json_bytes
 
 result = runpy.run_path("tests/evaluation/test_credit_comparison_plan_json.py")["_result"]
-member, shape = sys.argv[1:]
+member, arm_name, shape = sys.argv[1:]
 raw = (b'{"x":' * 300 + b"0" + b"}" * 300 if shape == "object"
        else b'{"x":' + b'[{"x":' * 200 + b"0" + b"}]" * 200 + b"}")
 comparison = result(raw if member == "plan" else b"{}")
-arm = comparison.baseline
+arm = getattr(comparison, arm_name)
 if member == "terminal":
     arm = replace(arm, terminal_state_bytes=raw, terminal_state_digest=sha256(raw).hexdigest())
 elif member == "receipt":
     arm = replace(arm, actions=((0,),), step_receipts=(raw,),
                   step_digests=(sha256(raw).hexdigest(),))
-comparison = replace(comparison, baseline=arm)
+comparison = replace(comparison, **{arm_name: arm})
+plan_bytes, plan_digest = comparison.plan_bytes, comparison.plan_digest
 normal = result(b"{}")
 expected = sha256(canonical_json_bytes(normal.payload())).hexdigest()
 sys.setrecursionlimit(500)
@@ -130,12 +176,16 @@ for target in targets:
     try:
         target.digest
     except ValueError as exc:
+        assert "canonical JSON recursion limit" in str(exc), repr(exc)
         assert isinstance(exc.__cause__, RecursionError), repr(exc)
     else:
         raise AssertionError("recursive digest accepted")
+assert comparison.plan_bytes == plan_bytes
+assert comparison.plan_digest == plan_digest == sha256(plan_bytes).hexdigest()
 """
     completed = subprocess.run(
-        [sys.executable, "-c", script, member, shape],
+        [sys.executable, "-c", script, member, arm_name, shape],
+        cwd=Path(__file__).resolve().parents[2],
         capture_output=True,
         text=True,
         check=False,

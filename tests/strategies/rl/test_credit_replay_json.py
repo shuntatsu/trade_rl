@@ -35,6 +35,8 @@ def test_terminal_state_requires_object(raw: bytes) -> None:
         replay.terminal_state_payload
     with pytest.raises(ValueError, match="terminal state.*JSON object"):
         replay.payload()
+    with pytest.raises(ValueError, match="terminal state.*JSON object"):
+        replay.digest
     assert replay.terminal_state_bytes == raw
 
 
@@ -50,6 +52,9 @@ def test_terminal_state_decoder_recursion(raw: bytes) -> None:
     assert isinstance(caught.value.__cause__, RecursionError)
     with pytest.raises(ValueError, match="terminal state.*recursion"):
         replay.payload()
+    with pytest.raises(ValueError, match="terminal state.*recursion") as digest_error:
+        replay.digest
+    assert isinstance(digest_error.value.__cause__, RecursionError)
     assert replay.terminal_state_bytes == raw
 
 
@@ -60,6 +65,9 @@ def test_terminal_state_valid_payload_preserves_bytes_and_identity() -> None:
     original_digest = replay.digest
     decoded = replay.terminal_state_payload
     decoded["account"]["value"] = "changed"
+    cast(dict[str, dict[str, str]], replay.payload()["terminal_state"])["account"][
+        "value"
+    ] = "changed"
     assert replay.payload() == original_payload
     assert replay.digest == original_digest
     assert replay.terminal_state_bytes == raw

@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -28,17 +29,24 @@ def test_credit_sample_rejects_decoder_recursion(boundary, container):
     assert sum(credit_event_rewards(first, **context)) == first.total_reward
 
 
-def test_credit_sample_rejects_step_canonical_recursion():
+@pytest.mark.parametrize("position", ["first", "last"])
+def test_credit_sample_rejects_step_canonical_recursion(position):
     script = """
 import sys
 from dataclasses import replace
+from hashlib import sha256
 from tests.evaluation.experiments.test_credit_study import _replays
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
 from trade_rl.evaluation.experiments.credit_study_samples import credit_event_rewards
 
 first, _, context = _replays()
 raw = b'{"x":' * 300 + b'0' + b'}' * 300
-malformed = replace(first, step_receipts=(raw, *first.step_receipts[1:]))
+index = 0 if sys.argv[1] == "first" else len(first.step_receipts) - 1
+receipts = list(first.step_receipts)
+digests = list(first.step_digests)
+receipts[index] = raw
+digests[index] = sha256(raw).hexdigest()
+malformed = replace(first, step_receipts=tuple(receipts), step_digests=tuple(digests))
 sys.setrecursionlimit(500)
 decoded = strict_json_loads(raw.decode("utf-8"))
 try:
@@ -57,7 +65,8 @@ else:
 assert sum(credit_event_rewards(first, **context)) == first.total_reward
 """
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", script, position],
+        cwd=Path(__file__).resolve().parents[3],
         capture_output=True,
         text=True,
         timeout=30,
@@ -90,8 +99,10 @@ for index in (0, len(first.step_receipts) - 1):
         try:
             credit_event_rewards(malformed, **context)
         except ValueError as error:
-            assert ('differs from sample context' in str(error)
-                    or isinstance(error.__cause__, RecursionError)), str(error)
+            if isinstance(error.__cause__, RecursionError):
+                assert "JSON recursion limit" in str(error), str(error)
+            else:
+                assert 'differs from sample context' in str(error), str(error)
         else:
             raise AssertionError('accepted invalid receipt schema')
 assert sum(credit_event_rewards(first, **context)) == first.total_reward
@@ -107,6 +118,7 @@ for index in (0, len(first.step_receipts) - 1):
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[3],
         capture_output=True,
         text=True,
         timeout=30,

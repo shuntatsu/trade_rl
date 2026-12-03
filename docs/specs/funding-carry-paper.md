@@ -497,18 +497,33 @@ which is created exclusively so the first recorded cause is kept:
   supervisor status, a child that has not yet beaten since its launch, and the
   grace not yet spent. The status reader requires a positive integer supervisor
   PID, finite positive numeric startup grace and poll intervals, grace at most
-  900 s, and a finite three-times-poll freshness window. Unusable status cannot
-  defer a stale check; the supervisor policy uses the same timing validation.
-  Its stale, restart-margin and termination-grace intervals must also be finite
-  positive numbers, restart delay a finite non-negative number and maximum
-  restart count a non-negative integer.
+  900 s, poll at most 900 s, and a finite three-times-poll freshness window.
+  Unusable status cannot defer a stale check; the supervisor policy uses the
+  same timing validation. Its stale and restart-margin intervals must also be
+  finite positive numbers, termination grace a finite positive number, restart
+  delay a finite non-negative number and maximum restart count a non-negative
+  integer. Poll, restart delay and termination grace are OS wait intervals with
+  an absolute 900 s operational input ceiling (the same ceiling as startup
+  grace). Invalid policies are refused before launch; no waiting or status
+  write occurs. This ceiling does not guarantee scheduler latency or that a
+  particular interval fits the frozen observation gap.
   `check` exit codes: 0 healthy (including `not_started`,
   `running`, `relaunch_in_progress` and a terminal state); 3 a failure marker exists
   or was just written (`halted`, `failed_stale`, `failed_never_started`); 5 unhealthy
   without a marker (`stale_before_start`, `heartbeat_invalid`), which writes nothing
   and needs a human look;
 * `cli supervise`, which writes the marker for a hang, a death inside a cycle, an
-  unrecoverable gap, a refused or early-exited child and a restart loop.
+  unrecoverable gap, a refused or early-exited child and a restart loop. Before
+  scheduling a restart, the projected gap includes the elapsed time, requested
+  restart delay and separate launch margin. After waiting, the supervisor checks
+  the actual elapsed time plus the launch margin again before relaunch, after
+  the existing failure-marker, terminal-heartbeat and live-lock checks and a
+  fresh read-only control check for an unacknowledged cycle. Lock contention
+  after waiting leaves the live owner's supervisor heartbeat untouched. This
+  prevents a planned or overslept delay from authorizing an out-of-gap relaunch;
+  it is not a hard real-time guarantee about the subsequent launch. The
+  restart count retains its scheduled-attempt meaning. The frozen gap and
+  default policy values are unchanged.
 
 Only one collector may own a root. A second `cli run`, a supervisor started
 while its predecessor's child is still alive, and `attempt2 launch` against a live

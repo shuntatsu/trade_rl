@@ -1004,6 +1004,29 @@ def test_check_does_not_defer_for_a_dead_stopped_or_unbounded_supervisor(
     assert report["state"] == "failed_stale" and report["severity"] == "failed"
 
 
+@pytest.mark.parametrize("poll_token", ["1e400", "1e308"])
+def test_check_does_not_defer_for_nonfinite_supervisor_freshness(sealed, poll_token):
+    root, digest = sealed
+    launched = START + timedelta(seconds=200)
+    now = launched + timedelta(seconds=100)
+    beat(root, digest, WallClock(START))
+    supervisor_beat(root, digest, at=launched, child_launched_at=launched)
+    heartbeat = read_heartbeat(root, digest)
+    assert heartbeat is not None
+    assert not watchdog._relaunch_in_progress(root, digest, heartbeat, now)
+    path = root / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    record = json.loads(path.read_bytes())
+    record["poll_seconds"] = "invalid_numeric_token"
+    invalid = json.dumps(record).replace('"invalid_numeric_token"', poll_token).encode()
+    path.write_bytes(invalid)
+    before = journal_fingerprint(root)
+    report = check_collection(root, protocol_sha256=digest, clock=WallClock(now))
+    assert report["state"] == "failed_stale" and report["severity"] == "failed"
+    assert failure_of(root)["error_type"] == "CollectorHeartbeatStale"
+    assert path.read_bytes() == invalid
+    assert journal_fingerprint(root) == before
+
+
 def test_check_does_not_defer_once_the_relaunched_child_has_beaten(sealed):
     root, digest = sealed
     now = START + timedelta(seconds=400)

@@ -33,3 +33,41 @@ def test_content_identity_preserves_native_view_and_owned_buffer() -> None:
         np.frombuffer(payload, dtype="<i8"),
     ):
         assert content_and_arrays_digest({}, [("values", value)]) == expected
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "direct-buffer",
+        "readonly-buffer",
+        "strided-buffer",
+        "empty-buffer",
+        "nomask-buffer",
+    ],
+)
+def test_content_identity_rejects_direct_masked_buffer(mode: str) -> None:
+    masked = np.ma.array([1, 2, 3, 4], mask=[False, True, False, True])
+    if mode == "nomask-buffer":
+        masked = np.ma.array([1, 2, 3, 4], mask=np.ma.nomask)
+    value = memoryview(masked)
+    if mode == "readonly-buffer":
+        value = value.toreadonly()
+    elif mode == "strided-buffer":
+        value = value[::-2]
+    elif mode == "empty-buffer":
+        value = value[:0]
+    with pytest.raises(ValueError, match="masked array"):
+        content_and_arrays_digest({}, [("values", value)])
+
+
+def test_content_identity_preserves_direct_native_buffer_bytes() -> None:
+    values = np.array([1, 0, -1, 0], dtype="<i8")
+    owned = np.array([1, -1], dtype="<i8")
+    expected = content_and_arrays_digest({}, [("values", owned)])
+    for value in (
+        memoryview(owned),
+        memoryview(values)[::2],
+        np.asarray(memoryview(values)[::2]),
+        np.frombuffer(bytearray(owned.tobytes()), dtype="<i8"),
+    ):
+        assert content_and_arrays_digest({}, [("values", value)]) == expected

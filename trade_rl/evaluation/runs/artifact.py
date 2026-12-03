@@ -1311,7 +1311,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
     }
     if not isinstance(ledger, Mapping) or set(ledger) != ledger_fields:
         raise ValueError("candidate shared-cash ledger evidence is malformed")
-    if ledger["schema_version"] not in {
+    if type(ledger["schema_version"]) is not str or ledger["schema_version"] not in {
         "shared_cash_replay_ledger_v1",
         "shared_cash_replay_ledger_v2",
     }:

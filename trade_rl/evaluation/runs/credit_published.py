@@ -246,7 +246,13 @@ class CreditComparisonResult:
 
     @property
     def digest(self) -> str:
-        return content_digest(self.payload())
+        payload = self.payload()
+        try:
+            return content_digest(payload)
+        except RecursionError as error:
+            raise ValueError(
+                "credit comparison result exceeds canonical JSON recursion limit"
+            ) from error
 
 
 def _require_plan(plan: CreditComparisonPlan, digest: str) -> None:

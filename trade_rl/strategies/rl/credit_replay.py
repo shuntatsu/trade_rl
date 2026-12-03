@@ -89,7 +89,13 @@ class CreditPolicyReplay:
 
     @property
     def digest(self) -> str:
-        return content_digest(self.payload())
+        payload = self.payload()
+        try:
+            return content_digest(payload)
+        except RecursionError as error:
+            raise ValueError(
+                "credit replay exceeds canonical JSON recursion limit"
+            ) from error
 
 
 def replay_credit_actor(

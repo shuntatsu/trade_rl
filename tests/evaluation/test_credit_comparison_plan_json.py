@@ -1,5 +1,7 @@
 """Synthetic comparison result serialization; no fit, replay or market access."""
 
+import subprocess
+import sys
 from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
@@ -85,3 +87,58 @@ def test_comparison_rejects_malformed_replay_receipt(raw: bytes) -> None:
             invalid.payload()
         with pytest.raises(ValueError, match="step receipt"):
             invalid.digest
+
+
+@pytest.mark.parametrize("member", ["plan", "terminal", "receipt"])
+@pytest.mark.parametrize("shape", ["object", "array"])
+def test_digest_classifies_real_canonical_recursion(member: str, shape: str) -> None:
+    # Isolate the interpreter limit from pytest and prove decoding succeeds
+    # before the real canonical serializer fails on the composed payload.
+    script = """
+import runpy
+import sys
+from dataclasses import replace
+from hashlib import sha256
+
+from trade_rl.artifacts.canonical import canonical_json_bytes
+
+result = runpy.run_path("tests/evaluation/test_credit_comparison_plan_json.py")["_result"]
+member, shape = sys.argv[1:]
+raw = (b'{"x":' * 300 + b"0" + b"}" * 300 if shape == "object"
+       else b'{"x":' + b'[{"x":' * 200 + b"0" + b"}]" * 200 + b"}")
+comparison = result(raw if member == "plan" else b"{}")
+arm = comparison.baseline
+if member == "terminal":
+    arm = replace(arm, terminal_state_bytes=raw, terminal_state_digest=sha256(raw).hexdigest())
+elif member == "receipt":
+    arm = replace(arm, actions=((0,),), step_receipts=(raw,),
+                  step_digests=(sha256(raw).hexdigest(),))
+comparison = replace(comparison, baseline=arm)
+normal = result(b"{}")
+expected = sha256(canonical_json_bytes(normal.payload())).hexdigest()
+sys.setrecursionlimit(500)
+assert normal.digest == expected
+targets = (comparison,) if member == "plan" else (arm, comparison)
+for target in targets:
+    payload = target.payload()
+    try:
+        canonical_json_bytes(payload)
+    except RecursionError:
+        pass
+    else:
+        raise AssertionError("canonical recursion oracle did not reproduce")
+    try:
+        target.digest
+    except ValueError as exc:
+        assert isinstance(exc.__cause__, RecursionError), repr(exc)
+    else:
+        raise AssertionError("recursive digest accepted")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, member, shape],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

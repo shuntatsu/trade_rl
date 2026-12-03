@@ -152,3 +152,14 @@ def test_ppo_runtime_requires_actual_multi_collateral_experiment_and_failure():
     )
     assert "assert len(multi_experiment) == 3" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_partition_ppo():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_hyperliquid_partition_gym"' in job
+    assert '"test_real_sb3_partition_ppo_learning_and_checkpoint_smoke"' in job
+    assert "assert len(partition_gym) == 1" in job
+    assert "partition_gym[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

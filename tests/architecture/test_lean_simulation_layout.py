@@ -59,6 +59,7 @@ EXPECTED_PACKAGE_FILES = {
         "portfolio_session.py",
         "hyperliquid_session.py",
         "hyperliquid_collateral_session.py",
+        "hyperliquid_partition_episode.py",
         "multi_collateral_session.py",
         "multi_collateral_episode.py",
         "credit_session.py",

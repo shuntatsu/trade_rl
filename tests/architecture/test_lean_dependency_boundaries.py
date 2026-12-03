@@ -1061,3 +1061,34 @@ def test_multi_collateral_controlled_experiment_delegates_to_study_and_store():
                 "trade_rl.evaluation.runs",
             )
         )
+
+
+def test_partition_episode_and_gym_reuse_native_scope_accounting():
+    episode = PACKAGE / "simulation" / "stateful" / "hyperliquid_partition_episode.py"
+    env = PACKAGE / "strategies" / "rl" / "hyperliquid_partition_env.py"
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_collateral_session",
+        "trade_rl.simulation.product_accounts.isolated",
+    } <= collect_imports(episode)
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+        "trade_rl.strategies.portfolio_policy_codec",
+    } <= collect_imports(env)
+    for path in (episode, env):
+        assert not any(
+            within_module(name, prefix)
+            for name in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    assert not any(
+        within_module(name, prefix)
+        for name in collect_imports(episode)
+        for prefix in ("gymnasium", "trade_rl.strategies")
+    )

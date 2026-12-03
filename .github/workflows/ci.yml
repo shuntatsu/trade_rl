@@ -351,6 +351,10 @@ jobs:
           assert len(multi_collateral) == 1, "multi-collateral Gym actual PPO test missing"
           assert not any(multi_collateral[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral Gym actual PPO test did not pass"
           print("Multi-collateral Gym actual PPO: passed, no skips")
+          partition_gym = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_gym" and case.attrib.get("name") == "test_real_sb3_partition_ppo_learning_and_checkpoint_smoke"]
+          assert len(partition_gym) == 1, "partition Gym actual PPO test missing"
+          assert not any(partition_gym[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "partition Gym actual PPO test did not pass"
+          print("Partition Gym actual PPO: passed, no skips")
           multi_collateral_bundles = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_bundle" and case.attrib.get("name") in {"test_real_multi_collateral_bundle_fit_verified_later_replay", "test_real_published_multi_collateral_bundle_with_independent_dataset_pins"}]
           assert len(multi_collateral_bundles) == 2 and len({case.attrib["name"] for case in multi_collateral_bundles}) == 2, "multi-collateral PPO bundle test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_collateral_bundles), "multi-collateral PPO bundle tests did not all pass"

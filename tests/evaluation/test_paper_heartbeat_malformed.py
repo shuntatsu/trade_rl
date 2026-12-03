@@ -114,3 +114,24 @@ def test_heartbeat_rejects_excessive_json_nesting(
     else:
         heartbeat = watchdog.read_heartbeat(tmp_path, DIGEST)
         assert heartbeat is not None and heartbeat.state == "sleeping"
+
+
+def test_supervisor_does_not_hide_unexpected_reader_failure(tmp_path, monkeypatch):
+    original = _supervisor_bytes(tmp_path)
+    path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    _assert_supervisor_valid(tmp_path)
+    failure = RuntimeError("synthetic unexpected reader failure")
+
+    def fail_read(self):
+        assert self == path
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", fail_read)
+        with pytest.raises(RuntimeError) as caught:
+            watchdog.read_supervisor_heartbeat(tmp_path, DIGEST)
+        assert caught.value is failure
+    assert path.read_bytes() == original
+    _assert_supervisor_valid(tmp_path)
+    path.unlink()
+    assert watchdog.read_supervisor_heartbeat(tmp_path, DIGEST) is None

@@ -114,16 +114,16 @@ def credit_event_rewards(
     amount(replay.final_equity_quote, "credit sample terminal equity")
     try:
         terminal = replay.terminal_state_payload
+        state = CreditEventState.from_payload(
+            terminal,
+            expected_digest=replay.terminal_state_digest,
+            policy=policy,
+            expected_policy_digest=policy.digest,
+        )
     except RecursionError as error:
         raise ValueError(
             "credit terminal state exceeds JSON recursion limit"
         ) from error
-    state = CreditEventState.from_payload(
-        terminal,
-        expected_digest=replay.terminal_state_digest,
-        policy=policy,
-        expected_policy_digest=policy.digest,
-    )
     ledger = state.account.credit.account
     balances = ledger.balances
     settled = (

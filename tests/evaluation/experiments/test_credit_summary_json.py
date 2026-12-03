@@ -48,3 +48,14 @@ def test_summary_digest_is_raw_identity_not_admission() -> None:
     assert outcome.summary_bytes == raw
     assert outcome.summary_digest == sha256(raw).hexdigest()
     assert outcome.summary_digest != CreditStudyOutcome(canonical).summary_digest
+
+
+@pytest.mark.parametrize(
+    "raw", [b'{"x":', b'{"x":"\xff"}', b'{"x":NaN}', b'{"x":Infinity}']
+)
+def test_summary_rejects_invalid_wire_json_but_retains_raw_identity(raw):
+    outcome = CreditStudyOutcome(raw)
+    with pytest.raises(ValueError):
+        outcome.summary
+    assert outcome.summary_bytes == raw
+    assert outcome.summary_digest == sha256(raw).hexdigest()

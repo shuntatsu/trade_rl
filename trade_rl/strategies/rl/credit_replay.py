@@ -35,6 +35,15 @@ def _decode_replay_object(raw: bytes, label: str) -> dict[str, Any]:
 
 @dataclass(frozen=True, slots=True)
 class CreditPolicyReplay:
+    """Native result projection, not admission of arbitrary receipt bytes.
+
+    payload() decodes the recorded objects; digest additionally canonicalizes
+    that projection and classifies serialization recursion as ValueError.
+    Callers serializing arbitrary projections directly own their error boundary.
+    Published evidence is verified against deterministic replay, not this type
+    or a digest of an independently constructed result alone.
+    """
+
     environment_digest: str
     actions: tuple[tuple[int, ...], ...]
     step_digests: tuple[str, ...]

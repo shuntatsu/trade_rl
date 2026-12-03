@@ -6,7 +6,9 @@ into ``origin/main``, not an open PR head or branch, not locked, not
 mid-operation, free of nested worktrees, symlinks/junctions and non-cache
 ignored data, and idle.
 The tool never forces a removal, never deletes remote branches and never
-touches the stash.  Local branches are deleted only with
+touches the stash.  Missing worktree registrations and their detached HEAD
+metadata are kept; the tool never runs repository-wide worktree pruning.
+Local branches are deleted only with
 ``--delete-local-branches`` and only via ``git branch -d``.
 
 Failure behaviour: any uncertainty *before* removal starts (``gh`` failure,
@@ -15,7 +17,7 @@ failure for one worktree during ``--apply`` is reported, the others are still
 processed, and the exit code is 1; an unexpected error after removals began
 reports the actual removed count and also exits 1.
 If the rename probe cannot restore a directory, the run stops at once (exit 1),
-skips ``git worktree prune`` and prints the probe path for manual restore.
+prints the probe path for manual restore.
 While such a leftover ``*.hygiene-probe-*`` directory exists next to an in-scope
 worktree, ``--apply`` refuses to start (exit 2); the read-only plan still works.
 
@@ -407,7 +409,7 @@ def _classify(
     if worktree.locked:
         return "locked", "git worktree lock is set"
     if worktree.prunable or not worktree.path.is_dir():
-        return "missing-directory", "directory is gone; `git worktree prune` handles it"
+        return "missing-directory", "directory is gone; registration kept for recovery"
     if worktree.head is None:
         return "head-unreadable", "no HEAD commit reported"
     try:
@@ -646,14 +648,6 @@ def apply_removals(
     return out
 
 
-def prune_worktrees(repo_root: Path) -> str | None:
-    """Run ``git worktree prune``; return an error message on failure."""
-    process = _git(repo_root, "worktree", "prune")
-    if process.returncode != 0:
-        return process.stderr.strip() or "git worktree prune failed"
-    return None
-
-
 def _decision_dict(decision: WorktreeDecision) -> dict[str, object]:
     worktree = decision.worktree
     return {
@@ -828,7 +822,6 @@ def main(
         return 2
     results: list[ApplyResult] = []
     errors: list[str] = []
-    restore_failed = False
     if args.apply:
         try:
             apply_removals(
@@ -838,18 +831,8 @@ def main(
                 allow_ignored_data=args.allow_ignored_data,
                 results=results,
             )
-        except ProbeRestoreError as exc:
-            errors.append(f"apply stopped, git worktree prune skipped: {exc}")
-            restore_failed = True
         except (WorktreeHygieneError, OSError) as exc:
             errors.append(f"apply stopped: {exc}")
-        if not restore_failed:
-            try:
-                prune_error = prune_worktrees(repo_root)
-            except (WorktreeHygieneError, OSError) as exc:
-                prune_error = str(exc)
-            if prune_error:
-                errors.append(f"git worktree prune: {prune_error}")
     summary = summarize(decisions, results, errors)
     if args.json:
         print(

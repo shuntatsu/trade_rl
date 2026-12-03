@@ -1,4 +1,4 @@
-"""Synthetic comparison result serialization; no fit, replay or market access."""
+"""Synthetic comparison result serialization; no fit or real market access."""
 
 import subprocess
 import sys
@@ -53,7 +53,7 @@ def _synthetic_multistep_result(root: Path) -> CreditComparisonResult:
     )
     baseline = replay_credit_actor(env, lambda _: env.flat_action, require_settled=True)
     candidate = replace(
-        replay_credit_actor(env, lambda _: env.flat_action, require_settled=True),
+        replay_credit_actor(env, lambda _: [3, 0], require_settled=True),
         manifest_digest=plan.bundle_digest,
     )
     for arm in (baseline, candidate):
@@ -63,7 +63,9 @@ def _synthetic_multistep_result(root: Path) -> CreditComparisonResult:
             sha256(raw).hexdigest() for raw in arm.step_receipts
         )
     assert baseline.environment_digest == candidate.environment_digest
-    assert baseline.actions == candidate.actions
+    assert baseline.actions != candidate.actions
+    assert baseline.step_digests != candidate.step_digests
+    assert len(baseline.actions) == len(candidate.actions)
     assert baseline.start_index == candidate.start_index
     assert baseline.expected_end_index == candidate.expected_end_index
     result = CreditComparisonResult(
@@ -122,6 +124,18 @@ def test_valid_plan_payload_and_digest_are_stable() -> None:
     assert result.plan_digest == sha256(raw).hexdigest()
 
 
+def test_multistep_payload_returns_independent_arm_receipts(multistep_result):
+    first = multistep_result.payload()
+    original_digest = multistep_result.digest
+    changed = multistep_result.payload()
+    for arm in ("baseline", "candidate"):
+        changed[arm]["actions"][0].append(999)
+        changed[arm]["step_receipts"][0]["reward"] = "999"
+        changed[arm]["terminal_state"]["schema"] = "mutated"
+    assert multistep_result.payload() == first
+    assert multistep_result.digest == original_digest
+
+
 @pytest.mark.parametrize("position", ["first", "last"])
 @pytest.mark.parametrize("arm_name", ["baseline", "candidate"])
 @pytest.mark.parametrize(
@@ -178,8 +192,10 @@ def test_comparison_rejects_malformed_replay_receipt(
         b'{"x":' * 10000 + b"0" + b"}" * 10000,
     ],
 )
-def test_comparison_rejects_malformed_terminal_state(raw: bytes, arm_name: str) -> None:
-    result = _result(b"{}")
+def test_comparison_rejects_malformed_terminal_state(
+    raw: bytes, arm_name: str, multistep_result: CreditComparisonResult
+) -> None:
+    result = multistep_result
     arm = replace(
         getattr(result, arm_name),
         terminal_state_bytes=raw,

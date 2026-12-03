@@ -213,6 +213,15 @@ class CreditComparisonPlan:
 
 @dataclass(frozen=True, slots=True)
 class CreditComparisonResult:
+    """Native result projection, not admission of arbitrary receipt bytes.
+
+    payload() decodes the recorded objects; digest additionally canonicalizes
+    that projection and classifies serialization recursion as ValueError.
+    Callers serializing arbitrary projections directly own their error boundary.
+    Published evidence is verified against deterministic replay, not this type
+    or a digest of an independently constructed result alone.
+    """
+
     plan_digest: str
     plan_bytes: bytes
     baseline: CreditPolicyReplay

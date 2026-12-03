@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
@@ -47,9 +47,15 @@ class CreditPolicyReplay:
 
     @property
     def terminal_state_payload(self) -> dict[str, Any]:
-        return cast(
-            dict[str, Any], strict_json_loads(self.terminal_state_bytes.decode("utf-8"))
-        )
+        try:
+            value = strict_json_loads(self.terminal_state_bytes.decode("utf-8"))
+        except RecursionError as error:
+            raise ValueError(
+                "credit replay terminal state exceeds JSON recursion limit"
+            ) from error
+        if type(value) is not dict:
+            raise ValueError("credit replay terminal state must be a JSON object")
+        return value
 
     def payload(self) -> dict[str, object]:
         result: dict[str, object] = {

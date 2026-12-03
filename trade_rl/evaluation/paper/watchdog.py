@@ -166,7 +166,7 @@ def read_heartbeat(root: Path, protocol_sha256: str) -> Heartbeat | None:
         return None
     try:
         record = json.loads(path.read_bytes())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError("collector heartbeat is unreadable") from error
     expected = {
         "schema",
@@ -183,6 +183,7 @@ def read_heartbeat(root: Path, protocol_sha256: str) -> Heartbeat | None:
         or set(record) != expected
         or record["schema"] != HEARTBEAT_SCHEMA
         or record["protocol_sha256"] != protocol_sha256
+        or not isinstance(record["state"], str)
         or record["state"] not in HEARTBEAT_STATES
         or isinstance(record["pid"], bool)
         or not isinstance(record["pid"], int)
@@ -336,7 +337,7 @@ def read_supervisor_heartbeat(
             startup_grace_seconds=float(record["startup_grace_seconds"]),
             poll_seconds=float(record["poll_seconds"]),
         )
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
 
 

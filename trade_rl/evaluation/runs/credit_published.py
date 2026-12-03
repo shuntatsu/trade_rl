@@ -225,10 +225,18 @@ class CreditComparisonResult:
         return self.candidate.total_reward - self.baseline.total_reward
 
     def payload(self) -> dict[str, object]:
+        try:
+            plan = strict_json_loads(self.plan_bytes.decode("utf-8"))
+        except RecursionError as error:
+            raise ValueError(
+                "credit comparison plan exceeds JSON recursion limit"
+            ) from error
+        if type(plan) is not dict:
+            raise ValueError("credit comparison plan must be a JSON object")
         return {
             "schema": "published_credit_comparison_result_v1",
             "plan_digest": self.plan_digest,
-            "plan": strict_json_loads(self.plan_bytes.decode("utf-8")),
+            "plan": plan,
             "baseline": self.baseline.payload(),
             "candidate": self.candidate.payload(),
             "comparison_delta": None

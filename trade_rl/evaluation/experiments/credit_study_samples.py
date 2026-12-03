@@ -112,8 +112,14 @@ def credit_event_rewards(
         raise ValueError("credit event sample receipts exceed byte bound")
     amount(replay.total_reward, "credit sample total reward")
     amount(replay.final_equity_quote, "credit sample terminal equity")
+    try:
+        terminal = replay.terminal_state_payload
+    except RecursionError as error:
+        raise ValueError(
+            "credit terminal state exceeds JSON recursion limit"
+        ) from error
     state = CreditEventState.from_payload(
-        replay.terminal_state_payload,
+        terminal,
         expected_digest=replay.terminal_state_digest,
         policy=policy,
         expected_policy_digest=policy.digest,
@@ -146,11 +152,17 @@ def credit_event_rewards(
     for i, (raw, digest) in enumerate(
         zip(replay.step_receipts, replay.step_digests, strict=True)
     ):
-        receipt = strict_json_loads(raw.decode("utf-8"))
+        try:
+            receipt = strict_json_loads(raw.decode("utf-8"))
+            canonical = canonical_json_bytes(receipt) if type(receipt) is dict else None
+        except RecursionError as error:
+            raise ValueError(
+                "credit actor receipt exceeds JSON recursion limit"
+            ) from error
         final_step = i == len(replay.step_receipts) - 1
         if (
             type(receipt) is not dict
-            or canonical_json_bytes(receipt) != raw
+            or canonical != raw
             or content_digest(receipt) != digest
             or receipt.get("schema") != "local_credit_weight_step_v1"
             or receipt.get("session_digest") != session_digest

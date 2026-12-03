@@ -77,7 +77,7 @@ def observe(read: Callable[[Sequence[str]], bytes]) -> dict[str, int | bool]:
 
 def _read(args: Sequence[str], cwd: Path) -> bytes:
     try:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", *args],
             cwd=cwd,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"},
@@ -85,9 +85,14 @@ def _read(args: Sequence[str], cwd: Path) -> bytes:
             stderr=subprocess.PIPE,
             check=True,
             timeout=30,
-        ).stdout
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise BudgetError(f"could not observe local Git {args[0]}") from exc
+    # for-each-ref can exit zero while silently omitting a broken ref from
+    # stdout and warning on stderr. An incomplete count must not pass.
+    if result.stderr:
+        raise BudgetError(f"local Git {args[0]} emitted diagnostics")
+    return result.stdout
 
 
 def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:

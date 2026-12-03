@@ -963,11 +963,28 @@ def test_candidate_writer_checks_combined_metadata_before_publication(
     ],
 )
 @pytest.mark.parametrize(
-    "field",
-    ["forecast_switch_cost", "max_gross", "max_turnover"],
+    "oversized", [10**400, -(10**400)], ids=["positive", "negative"]
+)
+@pytest.mark.parametrize(
+    ("field", "scope"),
+    [
+        ("forecast_switch_cost", "candidate"),
+        *[
+            (field, scope)
+            for field in (
+                "max_gross",
+                "max_abs_weight",
+                "max_turnover",
+                "drawdown_start",
+                "drawdown_stop",
+                "fail_closed_tolerance",
+            )
+            for scope in ("candidate", "evaluation", "both")
+        ],
+    ],
 )
 def test_candidate_reader_rejects_unrepresentable_numeric_config(
-    shared_cash_candidate_artifact, reader, field
+    shared_cash_candidate_artifact, reader, field, scope, oversized
 ) -> None:
     published = shared_cash_candidate_artifact
     path = published.summary_path
@@ -975,14 +992,20 @@ def test_candidate_reader_rejects_unrepresentable_numeric_config(
     before = reader(published.root).artifact_digest
     summary = json.loads(original)
     config = summary["candidate_config"]
-    oversized = 10**400
     if field == "forecast_switch_cost":
+        assert scope == "candidate"
         config[field] = oversized
         message = "candidate forecast switch cost is malformed"
     else:
-        config["pretrade_risk_config"][field] = oversized
-        summary["evaluation"]["pretrade_risk_config"][field] = oversized
-        message = "candidate pre-trade risk config is malformed"
+        if scope in ("candidate", "both"):
+            config["pretrade_risk_config"][field] = oversized
+        if scope in ("evaluation", "both"):
+            summary["evaluation"]["pretrade_risk_config"][field] = oversized
+        message = (
+            "candidate pre-trade risk config is inconsistent"
+            if scope == "evaluation"
+            else "candidate pre-trade risk config is malformed"
+        )
     malformed = json.dumps(summary).encode()
     path.write_bytes(malformed)
     with pytest.raises(ValueError, match=message):

@@ -15,16 +15,19 @@ import re
 import stat
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from tools import github_coordination_cooperative_enrollment as _enrollment
 from tools.agent_repo.coordination.enrollment import EnrollmentProjection
 from tools.agent_repo.coordination.github_state import (
     TaskStatusRecord,
     parse_status_comment,
     render_status_comment,
 )
+from tools.agent_repo.coordination.leases import _utc_us
 from tools.agent_repo.coordination.registry import REGISTRY_V2, parse_registry_bytes
 from tools.github_coordination_cooperative_bootstrap import (
     _REPO_URL,
@@ -38,6 +41,8 @@ from tools.github_coordination_cooperative_bootstrap import (
 )
 from tools.github_coordination_cooperative_enrollment import _require_registry_tree
 from tools.github_coordination_cooperative_transaction import (
+    _canonical_record,
+    _file_identity,
     _record,
     inspect_cooperative_enrollment,
 )
@@ -46,6 +51,7 @@ from tools.github_coordination_disposable_e2e import (
     _reject_duplicate_keys,
     _reject_nonfinite_json_constant,
 )
+from tools.github_coordination_enrollment_audit import _read_state
 from tools.github_coordination_issue_projection import (
     _MARKER,
     _MAX_ISSUE_COMMENTS,
@@ -302,9 +308,9 @@ def _prepare(
                 getattr(status, name) != getattr(projection.status, name)
                 for name in names
             ):
-                # Only the separate read-only head-advance proof may inspect
-                # the exact historical status. Neither publish nor recovery
-                # calls _prepare with this argument.
+                # Only the explicit source-bound HEAD transition observation
+                # may inspect the exact historical status. The ordinary
+                # publisher and recovery never pass this argument.
                 if (
                     previous_status is None
                     or status != previous_status
@@ -372,7 +378,26 @@ class CooperativeHeadAdvanceProjectionProof:
     lease_reassignment_authorized: bool = field(default=False, init=False)
 
 
-def preview_cooperative_head_advance_projection(
+@dataclass(frozen=True)
+class _HeadAdvanceBinding:
+    previous_registry_oid: str
+    previous_registry_digest: str
+    previous_head_sha: str
+    head_sha: str
+    enrollment_journal_sha256: str
+    previous_body_sha256: str
+
+    def journal_fields(self) -> dict[str, str]:
+        return {
+            "previous_registry_oid": self.previous_registry_oid,
+            "previous_registry_digest": self.previous_registry_digest,
+            "previous_head_sha": self.previous_head_sha,
+            "head_sha": self.head_sha,
+            "enrollment_journal_sha256": self.enrollment_journal_sha256,
+        }
+
+
+def _observe_head_advance_projection(
     token: str,
     *,
     expected_registry_oid: str,
@@ -380,15 +405,8 @@ def preview_cooperative_head_advance_projection(
     previous_head_sha: str,
     task_id: str,
     enrollment_journal_directory: Path,
-) -> CooperativeHeadAdvanceProjectionProof:
-    """Prove an exact old comment belongs to one observed HEAD transition.
-
-    Require a retained VERIFIED enrollment journal, direct-child canonical
-    registry transition, immutable first-parent HEAD ancestry, current after
-    ref, and exact prior status bytes. Reobserve enrollment around the stable
-    Issue/comment read. This does not establish historical writer attribution,
-    an atomic multi-object observation, or permission to PATCH the comment.
-    """
+) -> tuple[_PreparedProjection, _HeadAdvanceBinding]:
+    """Observe the immutable transition independently of comment publication."""
     after = _sha(expected_registry_oid, "expected registry OID", allow_zero=False)
     before = _sha(previous_registry_oid, "previous registry OID", allow_zero=False)
     old_head = _sha(previous_head_sha, "previous lease HEAD", allow_zero=False)
@@ -448,12 +466,9 @@ def preview_cooperative_head_advance_projection(
         or current.issue_number != previous.issue_number
         or current.issue_node_id != previous.issue_node_id
         or replace(previous.status, head_sha=new_head) != current.status
-        or plan.action != "update"
-        or plan.comment_id is None
-        or plan.previous_body_sha256 != old_body
         or type(journal_digest) is not str
     ):
-        raise ValueError("head advance requires the exact previous Task projection")
+        raise ValueError("head advance differs from the exact Task transition")
     if observe() != evidence:
         raise ValueError("head advance evidence changed during projection observation")
     # Recheck Issue/roster and both ref observations after the last journal
@@ -465,21 +480,63 @@ def preview_cooperative_head_advance_projection(
     ):
         raise ValueError("Issue projection changed during head advance observation")
     prepared.api.require_ref(after)
-    return CooperativeHeadAdvanceProjectionProof(
-        registry_oid=after,
-        registry_digest=plan.registry_digest,
+    return prepared, _HeadAdvanceBinding(
         previous_registry_oid=before,
         previous_registry_digest=prior.digest(),
-        task_id=task,
-        issue_number=current.issue_number,
-        issue_node_id=current.issue_node_id,
         previous_head_sha=old_head,
         head_sha=new_head,
-        comment_id=plan.comment_id,
+        enrollment_journal_sha256=journal_digest,
         previous_body_sha256=old_body,
+    )
+
+
+def _head_advance_proof(
+    prepared: _PreparedProjection, binding: _HeadAdvanceBinding
+) -> CooperativeHeadAdvanceProjectionProof:
+    plan = prepared.plan
+    if (
+        plan.action != "update"
+        or plan.comment_id is None
+        or plan.previous_body_sha256 != binding.previous_body_sha256
+    ):
+        raise ValueError("head advance requires the exact previous Task projection")
+    return CooperativeHeadAdvanceProjectionProof(
+        registry_oid=plan.registry_oid,
+        registry_digest=plan.registry_digest,
+        previous_registry_oid=binding.previous_registry_oid,
+        previous_registry_digest=binding.previous_registry_digest,
+        task_id=plan.projection.status.task_id,
+        issue_number=plan.projection.issue_number,
+        issue_node_id=plan.projection.issue_node_id,
+        previous_head_sha=binding.previous_head_sha,
+        head_sha=binding.head_sha,
+        comment_id=plan.comment_id,
+        previous_body_sha256=binding.previous_body_sha256,
         body_sha256=_digest(plan.body),
         issue_roster_sha256=plan.issue_roster_sha256,
-        enrollment_journal_sha256=journal_digest,
+        enrollment_journal_sha256=binding.enrollment_journal_sha256,
+    )
+
+
+def preview_cooperative_head_advance_projection(
+    token: str,
+    *,
+    expected_registry_oid: str,
+    previous_registry_oid: str,
+    previous_head_sha: str,
+    task_id: str,
+    enrollment_journal_directory: Path,
+) -> CooperativeHeadAdvanceProjectionProof:
+    """Bind exact old comment and VERIFIED enrollment journal, without writes."""
+    return _head_advance_proof(
+        *_observe_head_advance_projection(
+            token,
+            expected_registry_oid=expected_registry_oid,
+            previous_registry_oid=previous_registry_oid,
+            previous_head_sha=previous_head_sha,
+            task_id=task_id,
+            enrollment_journal_directory=enrollment_journal_directory,
+        )
     )
 
 
@@ -516,16 +573,25 @@ def _read_projection_journal(
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
+        identity = _file_identity(info)
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
             or info.st_mode & 0o077
+            or info.st_nlink != 1
             or info.st_size > _MAX_JOURNAL_BYTES
         ):
             raise ValueError("projection journal is not trusted")
         raw = stream.read(_MAX_JOURNAL_BYTES + 1)
-    if len(raw) > _MAX_JOURNAL_BYTES or not raw.endswith(b"\n"):
-        raise ValueError("projection journal is incomplete")
+        if (
+            len(raw) != info.st_size
+            or len(raw) > _MAX_JOURNAL_BYTES
+            or not raw.endswith(b"\n")
+            or _file_identity(os.fstat(stream.fileno())) != identity
+            or _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            != identity
+        ):
+            raise ValueError("projection journal is incomplete or changed during read")
     try:
         rows = [
             _mapping(
@@ -561,7 +627,7 @@ def _validate_projection_journal(
 ) -> tuple[dict[str, Any], int | None]:
     intent = {key: value for key, value in rows[0].items() if key != "stage"}
     if (
-        set(intent) != _INTENT_FIELDS
+        set(intent) not in (_INTENT_FIELDS, _INTENT_FIELDS | {"head_advance"})
         or intent["repository"] != REPOSITORY
         or intent["ref"] != REGISTRY_REF
         or intent["registry_oid"] != oid
@@ -578,6 +644,33 @@ def _validate_projection_journal(
             r"[0-9a-f]{64}", intent[key]
         ):
             raise ValueError("projection journal digest differs")
+    if "head_advance" in intent:
+        transition = _mapping(intent["head_advance"], "head advance binding")
+        if (
+            set(transition)
+            != {
+                "previous_registry_oid",
+                "previous_registry_digest",
+                "previous_head_sha",
+                "head_sha",
+                "enrollment_journal_sha256",
+            }
+            or intent["action"] != "update"
+            or _sha(
+                transition["previous_registry_oid"],
+                "previous registry OID",
+                allow_zero=False,
+            )
+            == oid
+            or _sha(transition["previous_head_sha"], "previous HEAD", allow_zero=False)
+            == _sha(transition["head_sha"], "advanced HEAD", allow_zero=False)
+        ):
+            raise ValueError("projection head advance journal binding differs")
+        for key in ("previous_registry_digest", "enrollment_journal_sha256"):
+            if type(transition[key]) is not str or not re.fullmatch(
+                r"[0-9a-f]{64}", transition[key]
+            ):
+                raise ValueError("projection head advance journal digest differs")
     previous = intent["previous_comment_id"]
     previous_digest = intent["previous_body_sha256"]
     if intent["action"] == "create":
@@ -607,7 +700,7 @@ def _validate_projection_journal(
     if len(rows) == 4:
         receipt = _mapping(rows[3].get("receipt"), "journal receipt")
         expected_receipt = {
-            "schema": "cooperative_issue_projection_observation_v1",
+            "schema": _projection_receipt_schema(intent),
             **intent,
             "comment_id": comment_id,
             "publisher_user_id": OWNER_ID,
@@ -692,6 +785,10 @@ def inspect_cooperative_projection(
     try:
         rows, journal_digest = _read_projection_journal(directory, name)
         intent, acknowledged_id = _validate_projection_journal(rows, oid=oid, task=task)
+        if "head_advance" in intent:
+            raise ValueError(
+                "head advance journal requires explicit transition inspection"
+            )
         prepared = _prepare(token, oid, task)
         plan = prepared.plan
         if (
@@ -797,93 +894,421 @@ def publish_cooperative_projection(
         prepared = _prepare(token, oid, task)
         if prepared.plan != expected:
             raise ValueError("projection plan changed since preview")
-        api, plan = prepared.api, prepared.plan
-        intent = {
-            "repository": REPOSITORY,
-            "ref": REGISTRY_REF,
-            "registry_oid": oid,
-            "registry_digest": plan.registry_digest,
-            "task_id": task,
-            "issue_number": plan.projection.issue_number,
-            "issue_node_id": plan.projection.issue_node_id,
-            "action": plan.action,
-            "previous_comment_id": plan.comment_id,
-            "previous_body_sha256": plan.previous_body_sha256,
-            "body_sha256": _digest(plan.body),
-            "issue_roster_sha256": plan.issue_roster_sha256,
-        }
-        fd = os.open(
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory,
-        )
-        with os.fdopen(fd, "wb") as log:
-            _record(log, "PREPARED", **intent)
-            os.fsync(directory)
-            api.require_ref(oid)
-            if _stable_issue_comments(api, plan.projection) != (
+
+        def require_before() -> None:
+            prepared.api.require_ref(oid)
+            if _stable_issue_comments(prepared.api, prepared.plan.projection) != (
                 prepared.issue,
                 prepared.comments,
             ):
                 raise ValueError("projection Issue changed before dispatch")
-            api.require_ref(oid)
-            _record(log, "DISPATCH-INTENT", **intent)
-            # fsync may have taken arbitrarily long. Detect drift after the
-            # durable intent too; any failure leaves the journal reserved.
-            api.require_ref(oid)
-            if _stable_issue_comments(api, plan.projection) != (
-                prepared.issue,
-                prepared.comments,
+            prepared.api.require_ref(oid)
+
+        return _dispatch_projection(
+            prepared,
+            directory=directory,
+            journal_directory=journal_directory,
+            name=name,
+            intent=_projection_intent(prepared.plan),
+            require_before=require_before,
+            observe_after=lambda: _prepare(token, oid, task),
+        )
+    finally:
+        os.close(directory)
+
+
+def _projection_intent(plan: CooperativeProjectionPreview) -> dict[str, Any]:
+    return {
+        "repository": REPOSITORY,
+        "ref": REGISTRY_REF,
+        "registry_oid": plan.registry_oid,
+        "registry_digest": plan.registry_digest,
+        "task_id": plan.projection.status.task_id,
+        "issue_number": plan.projection.issue_number,
+        "issue_node_id": plan.projection.issue_node_id,
+        "action": plan.action,
+        "previous_comment_id": plan.comment_id,
+        "previous_body_sha256": plan.previous_body_sha256,
+        "body_sha256": _digest(plan.body),
+        "issue_roster_sha256": plan.issue_roster_sha256,
+    }
+
+
+def _projection_receipt_schema(intent: dict[str, Any]) -> str:
+    return (
+        "cooperative_head_advance_projection_observation_v1"
+        if "head_advance" in intent
+        else "cooperative_issue_projection_observation_v1"
+    )
+
+
+def _dispatch_projection(
+    prepared: _PreparedProjection,
+    *,
+    directory: int,
+    journal_directory: Path,
+    name: str,
+    intent: dict[str, Any],
+    require_before: Callable[[], None],
+    observe_after: Callable[[], _PreparedProjection],
+) -> dict[str, object]:
+    api, plan = prepared.api, prepared.plan
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    with os.fdopen(fd, "wb") as log:
+        directory_info = os.fstat(directory)
+        expected_rows: list[dict[str, Any]] = []
+
+        def record(stage: str, **fields: object) -> None:
+            _record(log, stage, **fields)
+            expected_rows.append({"stage": stage, **fields})
+
+        def require_named_journal() -> None:
+            # A private directory lock serializes cooperative callers only.
+            # Detect observed rename/replacement or content drift rather than
+            # claiming a durable intent on an unlinked or substituted inode.
+            current_directory = journal_directory.lstat()
+            writer_info = _file_identity(os.fstat(log.fileno()))
+            rows, _ = _read_projection_journal(directory, name)
+            if (
+                (
+                    current_directory.st_dev,
+                    current_directory.st_ino,
+                    current_directory.st_mode,
+                    current_directory.st_uid,
+                )
+                != (
+                    directory_info.st_dev,
+                    directory_info.st_ino,
+                    directory_info.st_mode,
+                    directory_info.st_uid,
+                )
+                or _file_identity(
+                    os.stat(name, dir_fd=directory, follow_symlinks=False)
+                )
+                != writer_info
+                or _file_identity(os.fstat(log.fileno())) != writer_info
+                or _canonical_record({"rows": rows})
+                != _canonical_record({"rows": expected_rows})
             ):
-                raise ValueError("projection Issue changed after durable intent")
-            api.require_ref(oid)
-            try:
-                comment_id = api.publish(plan)
-            except Exception as exc:
-                raise ProjectionMutationUnconfirmed(
-                    "projection outcome unconfirmed; inspect without retry"
-                ) from exc
-            try:
-                _record(log, "ACKNOWLEDGED", comment_id=comment_id)
-                final = _prepare(token, oid, task)
-                if (
-                    final.plan.action != "unchanged"
-                    or final.plan.comment_id != comment_id
-                    or final.plan.projection != plan.projection
-                    or final.issue[:5] != prepared.issue[:5]
-                ):
-                    raise ValueError("projection readback differs")
-                prior_others = {
-                    row[0]: row
-                    for row in prepared.comments
-                    if row[0] != plan.comment_id
-                }
-                final_others = {
-                    row[0]: row for row in final.comments if row[0] != comment_id
-                }
-                if prior_others != final_others:
-                    raise ValueError("other Issue comments changed during publication")
-                receipt: dict[str, object] = {
-                    "schema": "cooperative_issue_projection_observation_v1",
-                    **intent,
-                    "comment_id": comment_id,
-                    "publisher_user_id": OWNER_ID,
-                    "projection_published": True,
-                    "issue_readback_verified": True,
-                    "authoritative_registry_established": False,
-                    "task_registry_complete": False,
-                    "lease_reassignment_authorized": False,
-                    "cleanup_authorized": False,
-                    "retry_authorized": False,
-                    "server_comment_cas_verified": False,
-                }
-                _record(log, "VERIFIED", receipt=receipt)
-            except Exception as exc:
-                raise ProjectionReadbackFailed(
-                    "projection acknowledged but readback failed; inspect without retry"
-                ) from exc
-        return receipt
+                raise ValueError("projection journal changed during publication")
+
+        record("PREPARED", **intent)
+        os.fsync(directory)
+        require_before()
+        require_named_journal()
+        record("DISPATCH-INTENT", **intent)
+        # Never dispatch on the strength of a pre-fsync observation.
+        require_before()
+        require_named_journal()
+        try:
+            comment_id = api.publish(plan)
+        except Exception as exc:
+            raise ProjectionMutationUnconfirmed(
+                "projection outcome unconfirmed; inspect without retry"
+            ) from exc
+        try:
+            require_named_journal()
+            record("ACKNOWLEDGED", comment_id=comment_id)
+            final = observe_after()
+            if (
+                final.plan.action != "unchanged"
+                or final.plan.comment_id != comment_id
+                or final.plan.projection != plan.projection
+                or final.issue[:5] != prepared.issue[:5]
+            ):
+                raise ValueError("projection readback differs")
+            prior_others = {
+                row[0]: row for row in prepared.comments if row[0] != plan.comment_id
+            }
+            final_others = {
+                row[0]: row for row in final.comments if row[0] != comment_id
+            }
+            if prior_others != final_others:
+                raise ValueError("other Issue comments changed during publication")
+            receipt: dict[str, object] = {
+                "schema": _projection_receipt_schema(intent),
+                **intent,
+                "comment_id": comment_id,
+                "publisher_user_id": OWNER_ID,
+                "projection_published": True,
+                "issue_readback_verified": True,
+                **{key: False for key in _FALSE_RECEIPT_FLAGS},
+            }
+            require_named_journal()
+            record("VERIFIED", receipt=receipt)
+            require_named_journal()
+        except Exception as exc:
+            raise ProjectionReadbackFailed(
+                "projection acknowledged but readback failed; inspect without retry"
+            ) from exc
+    return receipt
+
+
+def _require_live_advance_source(
+    token: str, prepared: _PreparedProjection, minimum_us: int | None
+) -> int:
+    """Bound the active lease and current source, not a server-side clock fence."""
+    plan = prepared.plan
+    projection = plan.projection
+    status = projection.status
+    branch = status.lease_branch
+    timing = projection.lease_timing
+    if branch is None or timing is None:
+        raise ValueError("head advance requires a durable live lease")
+    api = _enrollment._EnrollmentReadApi(
+        token, issue_number=projection.issue_number, lease_branch=branch
+    )
+    api.identity()
+    api.require_registry_oid(plan.registry_oid)
+    source = _read_state(
+        api,
+        repository=REPOSITORY,
+        issue_number=projection.issue_number,
+        lease_branch=branch,
+    )
+    if (
+        source.repository != (REPOSITORY_ID, REPOSITORY_NODE_ID)
+        or source.main_sha != status.base_sha
+        or source.branch_sha != status.head_sha
+        or source.issue
+        != (prepared.issue[0], prepared.issue[1], prepared.issue[2], prepared.issue[6])
+    ):
+        raise ValueError("head advance publication source changed")
+    api.require_registry_oid(plan.registry_oid)
+    observed_us = _utc_us(_enrollment._clock())
+    if not timing.heartbeat_us <= observed_us < timing.expires_us or (
+        minimum_us is not None and observed_us < minimum_us
+    ):
+        raise ValueError("head advance publication lease expired or clock regressed")
+    return observed_us
+
+
+def _require_native_advance_proof(
+    expected: CooperativeHeadAdvanceProjectionProof,
+) -> None:
+    for value in (
+        expected.registry_oid,
+        expected.previous_registry_oid,
+        expected.previous_head_sha,
+        expected.head_sha,
+    ):
+        _sha(value, "head advance proof SHA", allow_zero=False)
+    _task(expected.task_id)
+    _positive_id(expected.issue_number, "head advance Issue")
+    _positive_id(expected.comment_id, "head advance comment")
+    if not _utf8_text(expected.issue_node_id) or not expected.issue_node_id.strip():
+        raise ValueError("head advance proof Issue identity differs")
+    for value in (
+        expected.registry_digest,
+        expected.previous_registry_digest,
+        expected.previous_body_sha256,
+        expected.body_sha256,
+        expected.issue_roster_sha256,
+        expected.enrollment_journal_sha256,
+    ):
+        if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("head advance proof digest differs")
+    if (
+        expected.registry_oid == expected.previous_registry_oid
+        or expected.head_sha == expected.previous_head_sha
+        or any(
+            value is not False
+            for value in (
+                expected.mutation_authorized,
+                expected.authoritative_registry_established,
+                expected.task_registry_complete,
+                expected.cleanup_authorized,
+                expected.lease_reassignment_authorized,
+            )
+        )
+    ):
+        raise ValueError("head advance proof identity or authority differs")
+
+
+def publish_cooperative_head_advance_projection(
+    token: str,
+    *,
+    expected: CooperativeHeadAdvanceProjectionProof,
+    enrollment_journal_directory: Path,
+    journal_directory: Path,
+    apply: bool = False,
+) -> dict[str, object]:
+    """Explicitly PATCH one exact old comment after a verified HEAD transition.
+
+    Trusted owner must serialize registry/Issue writers. Proof alone grants no
+    authority; this separate operation uses the same projection journal slot
+    as the ordinary publisher and cannot retry an uncertain dispatch.
+    """
+    if apply is not True or type(expected) is not CooperativeHeadAdvanceProjectionProof:
+        raise ValueError(
+            "head advance publication requires an explicit native proof and apply=True"
+        )
+    _require_native_advance_proof(expected)
+    if type(enrollment_journal_directory) is not type(Path()):
+        raise ValueError("head advance requires a native private POSIX directory")
+    oid, task = expected.registry_oid, expected.task_id
+    name = f"projection-{oid}-{task}.jsonl"
+
+    def observe() -> tuple[_PreparedProjection, _HeadAdvanceBinding]:
+        return _observe_head_advance_projection(
+            token,
+            expected_registry_oid=oid,
+            previous_registry_oid=expected.previous_registry_oid,
+            previous_head_sha=expected.previous_head_sha,
+            task_id=task,
+            enrollment_journal_directory=enrollment_journal_directory,
+        )
+
+    directory = _open_journal_directory(journal_directory, exclusive=True)
+    try:
+        _require_prior_journals(directory, task=task, current=name)
+        prepared, binding = observe()
+        if _head_advance_proof(prepared, binding) != expected:
+            raise ValueError("head advance proof changed since preview")
+        observed_us = _require_live_advance_source(token, prepared, None)
+
+        def require_before() -> None:
+            nonlocal observed_us
+            fresh, fresh_binding = observe()
+            if (
+                _head_advance_proof(fresh, fresh_binding) != expected
+                or fresh.plan != prepared.plan
+                or fresh.issue != prepared.issue
+                or fresh.comments != prepared.comments
+                or fresh_binding != binding
+            ):
+                raise ValueError("head advance projection changed before dispatch")
+            observed_us = _require_live_advance_source(token, fresh, observed_us)
+
+        def observe_after() -> _PreparedProjection:
+            final, final_binding = observe()
+            if final_binding != binding:
+                raise ValueError(
+                    "head advance journal or transition changed after dispatch"
+                )
+            _require_live_advance_source(token, final, observed_us)
+            return final
+
+        return _dispatch_projection(
+            prepared,
+            directory=directory,
+            journal_directory=journal_directory,
+            name=name,
+            intent={
+                **_projection_intent(prepared.plan),
+                "head_advance": binding.journal_fields(),
+            },
+            require_before=require_before,
+            observe_after=observe_after,
+        )
+    finally:
+        os.close(directory)
+
+
+def inspect_cooperative_head_advance_projection(
+    token: str,
+    *,
+    expected_registry_oid: str,
+    task_id: str,
+    enrollment_journal_directory: Path,
+    journal_directory: Path,
+) -> dict[str, object]:
+    """GET-only recovery, including expired leases; never retry or attribute."""
+    oid = _sha(expected_registry_oid, "expected registry OID", allow_zero=False)
+    task = _task(task_id)
+    if type(enrollment_journal_directory) is not type(Path()):
+        raise ValueError("head advance requires a native private POSIX directory")
+    name = f"projection-{oid}-{task}.jsonl"
+    directory = _open_journal_directory(journal_directory, exclusive=False)
+    try:
+        directory_info = os.fstat(directory)
+        identity = _file_identity(
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        )
+        rows, journal_digest = _read_projection_journal(directory, name)
+        intent, acknowledged_id = _validate_projection_journal(rows, oid=oid, task=task)
+        if "head_advance" not in intent:
+            raise ValueError("head advance inspection requires a transition journal")
+        transition = intent["head_advance"]
+        prepared, binding = _observe_head_advance_projection(
+            token,
+            expected_registry_oid=oid,
+            previous_registry_oid=transition["previous_registry_oid"],
+            previous_head_sha=transition["previous_head_sha"],
+            task_id=task,
+            enrollment_journal_directory=enrollment_journal_directory,
+        )
+        plan = prepared.plan
+        if (
+            binding.journal_fields() != transition
+            or binding.previous_body_sha256 != intent["previous_body_sha256"]
+            or plan.registry_digest != intent["registry_digest"]
+            or plan.projection.issue_number != intent["issue_number"]
+            or plan.projection.issue_node_id != intent["issue_node_id"]
+            or _digest(plan.body) != intent["body_sha256"]
+        ):
+            raise ValueError(
+                "head advance projection journal intent differs from transition"
+            )
+        required_id = (
+            acknowledged_id
+            if acknowledged_id is not None
+            else intent["previous_comment_id"]
+        )
+        if plan.action == "unchanged" and plan.comment_id == required_id:
+            classification = "AFTER_OBSERVED_UNATTRIBUTED"
+        elif (
+            plan.action == "update"
+            and plan.comment_id == intent["previous_comment_id"]
+            and plan.previous_body_sha256 == intent["previous_body_sha256"]
+            and plan.issue_roster_sha256 == intent["issue_roster_sha256"]
+        ):
+            classification = "BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"
+        else:
+            classification = "CONFLICTING_PROJECTION_OBSERVED"
+        current_directory = journal_directory.lstat()
+        if (
+            _read_projection_journal(directory, name)[1] != journal_digest
+            or _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            != identity
+            or (
+                current_directory.st_dev,
+                current_directory.st_ino,
+                current_directory.st_mode,
+                current_directory.st_uid,
+            )
+            != (
+                directory_info.st_dev,
+                directory_info.st_ino,
+                directory_info.st_mode,
+                directory_info.st_uid,
+            )
+        ):
+            raise ValueError(
+                "head advance projection journal changed during inspection"
+            )
+        return {
+            "schema": "cooperative_head_advance_projection_reconciliation_v1",
+            "repository": REPOSITORY,
+            "ref": REGISTRY_REF,
+            "registry_oid": oid,
+            "task_id": task,
+            "head_advance": transition,
+            "journal_stage": rows[-1]["stage"],
+            "journal_sha256": journal_digest,
+            "classification": classification,
+            "observed_comment_id": plan.comment_id,
+            "mutation_attempted": False,
+            "rollback_authorized": False,
+            "writer_attribution_verified": False,
+            "transaction_outcome_proven": False,
+            **{key: False for key in _FALSE_RECEIPT_FLAGS},
+        }
     finally:
         os.close(directory)
 
@@ -893,8 +1318,10 @@ __all__ = [
     "CooperativeProjectionPreview",
     "ProjectionMutationUnconfirmed",
     "ProjectionReadbackFailed",
+    "inspect_cooperative_head_advance_projection",
     "inspect_cooperative_projection",
     "preview_cooperative_head_advance_projection",
     "preview_cooperative_projection",
+    "publish_cooperative_head_advance_projection",
     "publish_cooperative_projection",
 ]

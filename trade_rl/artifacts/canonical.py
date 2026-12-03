@@ -28,8 +28,11 @@ def _datetime_value(value: datetime) -> str:
 def _mapping_value(value: Mapping[object, object]) -> dict[str, JsonValue]:
     converted: dict[str, JsonValue] = {}
     for key, item in value.items():
-        if not isinstance(key, str):
-            raise TypeError("canonical JSON mapping keys must be strings")
+        if type(key) is not str:
+            if not issubclass(type(key), str) or not isinstance(key, str):
+                raise TypeError("canonical JSON mapping keys must be strings")
+            # Compare the actual JSON member name, not subclass hash/equality hooks.
+            key = str.__str__(key)
         if key in converted:
             raise ValueError("duplicate JSON member")
         converted[key] = to_json_value(item)

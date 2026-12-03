@@ -65,6 +65,7 @@ EXPECTED_PACKAGE_FILES = {
         "hyperliquid_partition_episode.py",
         "hyperliquid_partition_clearing.py",
         "clearing_batch.py",
+        "clearing_product_clock.py",
         "multi_collateral_session.py",
         "multi_collateral_allocation.py",
         "multi_collateral_episode.py",

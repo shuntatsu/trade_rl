@@ -17,11 +17,19 @@ from trade_rl.simulation.product_accounts._values import (
     symbol,
 )
 from trade_rl.simulation.product_accounts.collateral import _pin
+from trade_rl.simulation.product_accounts.collateral_conversion import (
+    CollateralConversion,
+    convert_collateral,
+)
+from trade_rl.simulation.product_accounts.collateral_event import (
+    MultiCollateralMarketEvent,
+)
 from trade_rl.simulation.product_accounts.credit_clearing import (
     CreditClearingPair,
     CreditClearingResult,
     pay_credit_default,
 )
+from trade_rl.simulation.product_accounts.credit_event import CreditMarketEvent
 from trade_rl.simulation.product_accounts.credit_reservation import CreditOrderAccount
 from trade_rl.simulation.product_accounts.event import (
     HyperliquidEventResult,
@@ -48,6 +56,17 @@ from trade_rl.simulation.product_accounts.liquidation_clearing import (
     transfer_backstop_scope,
 )
 from trade_rl.simulation.product_accounts.reservation import FuturesMarginAccount
+from trade_rl.simulation.stateful.clearing_product_clock import (
+    CreditClearingClock,
+    MultiCollateralClearingClock,
+    ProductClock,
+    ProductClockReceipt,
+    ProductEvent,
+    ProductEventResult,
+    advance_credit_clock,
+    advance_multi_clock,
+    common_market,
+)
 
 NativeAccount = FuturesMarginAccount | CreditOrderAccount
 NativeReceipt = FuturesClearingResult | CreditClearingResult
@@ -134,7 +153,7 @@ class BackstopEvidence:
 
 @dataclass(frozen=True, slots=True)
 class ClearingBatchPlan:
-    """Trusted fixed roster and evidence at one observed clock, not a venue registry."""
+    """Trusted fixed roster and pinned evidence, not a venue registry."""
 
     batch_id: str
     members: tuple[ClearingMember, ...]
@@ -142,6 +161,7 @@ class ClearingBatchPlan:
     tapes: tuple[HyperliquidEventTape, ...] = ()
     max_operations: int = 128
     clock_enabled: bool = False
+    product_clocks: tuple[ProductClock, ...] = ()
 
     def __post_init__(self) -> None:
         symbol(self.batch_id)
@@ -154,6 +174,10 @@ class ClearingBatchPlan:
         digests = {m.state.digest for m in self.members}
         if len(digests) != len(ids):
             raise ValueError("clearing genesis refuses snapshot alias")
+        if type(self.product_clocks) is not tuple or (
+            self.product_clocks and not self.clock_enabled
+        ):
+            raise ValueError("product clearing clocks require explicit clock mode")
         if type(self.clock_enabled) is not bool:
             raise ValueError("clearing clock flag must be native bool")
         if type(self.max_operations) is not int or not 1 <= self.max_operations <= 1024:
@@ -220,7 +244,9 @@ class ClearingBatchPlan:
             raise ValueError("credit batch rejects futures evidence")
         if any(e.book.after.digest not in digests for e in self.backstops):
             raise ValueError("backstop evidence does not bind registered state")
-        if self.clock_enabled:
+        if self.product_clocks:
+            _validate_product_plan(self)
+        elif self.clock_enabled:
             _validate_clock_plan(self)
         elif any(
             t.events[0].dataset_id != first.dataset_id
@@ -247,6 +273,13 @@ class ClearingBatchPlan:
                 schema="local_clearing_clock_plan_v1",
                 clock_enabled=True,
                 clock_order="next_mark_all_then_account_id_order_funding_book_shared_capacity",
+            )
+        if self.product_clocks:
+            payload.update(
+                schema="local_clearing_product_clock_plan_v1",
+                clock_order="next_row_native_account_id_order_shared_market_capacity",
+                product_clocks=[c.payload() for c in self.product_clocks],
+                conversion="explicit_owned_sale_current_row_shared_asset_capacity",
             )
         return payload
 
@@ -393,7 +426,65 @@ class ClearingClockRequest:
         )
 
 
-ClearingOperation = ClearingRequest | ClearingClockRequest
+@dataclass(frozen=True, slots=True)
+class ClearingCollateralSaleRequest:
+    operation_id: str
+    expected_head_digest: str
+    account_id: str
+    asset: str
+    units: Fraction
+
+    def __post_init__(self) -> None:
+        for name in (self.operation_id, self.account_id, self.asset):
+            symbol(name)
+        _pin(self.expected_head_digest, "clearing parent")
+        amount(self.units, "owned collateral sale units", positive=True)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_collateral_sale_request_v1",
+            "operation_id": self.operation_id,
+            "expected_head_digest": self.expected_head_digest,
+            "account_id": self.account_id,
+            "asset": self.asset,
+            "units": str(self.units),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object) -> ClearingCollateralSaleRequest:
+        p = record(
+            value,
+            {
+                "schema",
+                "operation_id",
+                "expected_head_digest",
+                "account_id",
+                "asset",
+                "units",
+            },
+            field="clearing collateral sale request",
+        )
+        if (
+            type(p["schema"]) is not str
+            or p["schema"] != "local_clearing_collateral_sale_request_v1"
+        ):
+            raise ValueError("clearing collateral sale request schema differs")
+        return cls(
+            p["operation_id"],
+            p["expected_head_digest"],
+            p["account_id"],
+            p["asset"],
+            fraction(p["units"], "collateral sale units"),
+        )
+
+
+ClearingOperation = (
+    ClearingRequest | ClearingClockRequest | ClearingCollateralSaleRequest
+)
 
 
 def decode_clearing_operation(value: object) -> ClearingOperation:
@@ -403,6 +494,12 @@ def decode_clearing_operation(value: object) -> ClearingOperation:
         and value["schema"] == "local_clearing_clock_request_v1"
     ):
         return ClearingClockRequest.from_payload(value)
+    if (
+        type(value) is dict
+        and type(value.get("schema")) is str
+        and value["schema"] == "local_clearing_collateral_sale_request_v1"
+    ):
+        return ClearingCollateralSaleRequest.from_payload(value)
     return ClearingRequest.from_payload(value)
 
 
@@ -472,7 +569,12 @@ class ClearingCommit:
     request: ClearingOperation
     plan_digest: str
     sequence: int
-    receipt: NativeReceipt | ClearingClockReceipt
+    receipt: (
+        NativeReceipt
+        | ClearingClockReceipt
+        | ProductClockReceipt
+        | CollateralConversion
+    )
     members: tuple[ClearingMember, ...]
     current_backstops: tuple[BackstopEvidence, ...] = ()
 
@@ -513,8 +615,12 @@ def apply_clearing_request(
         raise ValueError("clearing request parent is stale")
     if before.sequence >= plan.max_operations:
         raise ValueError("clearing operation bound exhausted")
-    if isinstance(request, ClearingClockRequest):
+    if type(request) is ClearingClockRequest:
+        if plan.product_clocks:
+            return _advance_product_clock(plan, before, request)
         return _advance_clock(plan, before, request)
+    if type(request) is ClearingCollateralSaleRequest:
+        return _sell_collateral(plan, before, request)
     if type(request) is not ClearingRequest:
         raise ValueError("clearing requires a native operation")
     user_entry, fund_entry = (
@@ -873,3 +979,189 @@ def _advance_clock(
     ):
         raise ValueError("clearing clock total equity does not reconcile")
     return commit
+
+
+def _require_product_current(clock: ProductClock, state: NativeAccount) -> ProductEvent:
+    if type(clock) is CreditClearingClock and type(state) is CreditOrderAccount:
+        return clock.require_current(state)
+    if (
+        type(clock) is MultiCollateralClearingClock
+        and type(state) is FuturesMarginAccount
+    ):
+        return clock.require_current(state)
+    raise ValueError("clearing product clock differs from native account")
+
+
+def _require_sale_capacity(members: tuple[ClearingMember, ...]) -> dict[str, Fraction]:
+    available: dict[str, Fraction] = {}
+    used: dict[str, Fraction] = {}
+    for m in members:
+        s = m.state
+        if not isinstance(s, FuturesMarginAccount) or s.account.collateral is None:
+            raise ValueError("collateral capacity requires multi-collateral accounts")
+        inv = s.account.collateral
+        for p, u in zip(inv.observation.prices, inv.used_capacity_units, strict=True):
+            if available.setdefault(p.asset, p.executable_units) != p.executable_units:
+                raise ValueError(
+                    "shared collateral conversion capacity observation differs"
+                )
+            used[p.asset] = used.get(p.asset, ZERO) + u
+    if any(used[name] > q for name, q in available.items()):
+        raise ValueError("shared collateral conversion capacity exceeded")
+    return {name: q - used[name] for name, q in available.items()}
+
+
+def _validate_product_plan(plan: ClearingBatchPlan) -> None:
+    clocks = plan.product_clocks
+    if (
+        plan.tapes
+        or plan.backstops
+        or len(clocks) != len(plan.members)
+        or any(
+            type(c) not in (CreditClearingClock, MultiCollateralClearingClock)
+            for c in clocks
+        )
+        or tuple(c.account_id for c in clocks)
+        != tuple(m.account_id for m in plan.members)
+    ):
+        raise ValueError(
+            "product clearing requires one ordered native clock per member"
+        )
+    first = clocks[0]
+    opening = plan.members[0].state.mark_index
+    start, end = first.tape.events[0].index, first.tape.events[-1].index
+    if not start <= opening < end <= opening + plan.max_operations:
+        raise ValueError("product clearing opening or clock work bound differs")
+    work = 0
+    for m, c in zip(plan.members, clocks, strict=True):
+        if type(c) is not type(first) or (
+            c.tape.events[0].index,
+            c.tape.events[-1].index,
+        ) != (start, end):
+            raise ValueError("product clearing clock rosters differ")
+        _require_product_current(c, m.state)
+        work += len(c.tape.events) * len(c.tape.events[0].rows)
+        if isinstance(c, MultiCollateralClearingClock):
+            work += len(c.tape.events) * len(c.tape.events[0].collateral.prices)
+        if work > 100_000:
+            raise ValueError("product clearing clock work bound exceeded")
+    for index in range(start, end + 1):
+        common_market(tuple(c.at(index) for c in clocks))
+    if isinstance(first, MultiCollateralClearingClock):
+        _require_sale_capacity(plan.members)
+
+
+def _advance_product_clock(
+    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingClockRequest
+) -> ClearingCommit:
+    current = before.members[0].state.mark_index
+    if request.next_index != current + 1:
+        raise ValueError("clearing clock requires next observed index")
+    clocks = plan.product_clocks
+    for m, c in zip(before.members, clocks, strict=True):
+        if (
+            m.account_id != c.account_id
+            or m.state.mark_index != current
+            or m.state.order_book.active_orders
+            or m.state.reservations
+        ):
+            raise ValueError(
+                "product clearing current roster or pending orders differs"
+            )
+        _require_product_current(c, m.state)
+    events = tuple(c.at(request.next_index) for c in clocks)
+    capacity = common_market(events)
+    mark = interest = funding = execution = ZERO
+    members = []
+    receipts = []
+    for m, c, e in zip(before.members, clocks, events, strict=True):
+        state = m.state
+        result: ProductEventResult
+        updated: NativeAccount
+        if (
+            isinstance(c, CreditClearingClock)
+            and isinstance(state, CreditOrderAccount)
+            and isinstance(e, CreditMarketEvent)
+        ):
+            result, delta, charge, trade = advance_credit_clock(c, state, e, capacity)
+            interest += charge
+            updated = result.after.account
+        elif (
+            isinstance(c, MultiCollateralClearingClock)
+            and isinstance(state, FuturesMarginAccount)
+            and isinstance(e, MultiCollateralMarketEvent)
+        ):
+            result, delta, charge, trade = advance_multi_clock(c, state, e, capacity)
+            funding += charge
+            updated = result.after
+        else:
+            raise ValueError("product clearing clock type differs")
+        mark += delta
+        execution += trade
+        members.append(replace(m, state=updated))
+        receipts.append((m.account_id, e.digest, result))
+    receipt = ProductClockReceipt(
+        request.next_index,
+        events[0].timestamp_ns,
+        tuple(receipts),
+        tuple(sorted(capacity.items())),
+        amount(mark, "clock mark delta"),
+        amount(interest, "clock interest delta"),
+        amount(funding, "clock funding delta"),
+        amount(execution, "clock execution delta"),
+    )
+    result_commit = ClearingCommit(
+        request, plan.digest, before.sequence + 1, receipt, tuple(members)
+    )
+    if (
+        result_commit.after.total_equity_quote - before.total_equity_quote
+        != mark + interest + funding + execution
+    ):
+        raise ValueError("product clearing batch equity does not reconcile")
+    return result_commit
+
+
+def _sell_collateral(
+    plan: ClearingBatchPlan,
+    before: ClearingSnapshot,
+    request: ClearingCollateralSaleRequest,
+) -> ClearingCommit:
+    if not plan.product_clocks or not isinstance(
+        plan.product_clocks[0], MultiCollateralClearingClock
+    ):
+        raise ValueError("collateral sale requires multi-collateral clearing clock")
+    member = before.entry(request.account_id)
+    clock = next(c for c in plan.product_clocks if c.account_id == request.account_id)
+    state = member.state
+    if not isinstance(state, FuturesMarginAccount) or not isinstance(
+        clock, MultiCollateralClearingClock
+    ):
+        raise ValueError("collateral sale requires native inventory")
+    clock.require_current(state)
+    available = _require_sale_capacity(before.members)
+    if request.asset not in available or request.units > available[request.asset]:
+        raise ValueError("shared collateral sale capacity exceeded")
+    receipt = convert_collateral(
+        state, request.asset, -request.units, processing_index=state.mark_index
+    )
+    clock.require_current(receipt.after)
+    members = tuple(
+        replace(m, state=receipt.after) if m.account_id == request.account_id else m
+        for m in before.members
+    )
+    after_capacity = _require_sale_capacity(members)
+    if after_capacity != {
+        name: q - (request.units if name == request.asset else ZERO)
+        for name, q in available.items()
+    }:
+        raise ValueError("shared collateral sale capacity does not reconcile")
+    result = ClearingCommit(request, plan.digest, before.sequence + 1, receipt, members)
+    inv = state.account.collateral
+    assert inv is not None
+    mark = inv.observation.prices[inv.policy.symbols.index(request.asset)].mark_quote
+    if (
+        result.after.total_equity_quote - before.total_equity_quote
+        != -request.units * (mark - receipt.execution_price_quote) - receipt.fee_quote
+    ):
+        raise ValueError("clearing collateral sale equity does not reconcile")
+    return result

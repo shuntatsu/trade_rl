@@ -1352,3 +1352,19 @@ def test_clearing_registry_persists_only_native_replayed_batch_transitions():
     assert not _offenders(
         PACKAGE / "strategies", ("trade_rl.simulation.stateful.clearing_batch",)
     )
+
+
+def test_clearing_product_clock_delegates_native_interest_funding_and_liquidation():
+    clock = PACKAGE / "simulation" / "stateful" / "clearing_product_clock.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert {
+        "trade_rl.simulation.product_accounts.credit_event",
+        "trade_rl.simulation.product_accounts.credit_tape",
+        "trade_rl.simulation.product_accounts.collateral_event",
+        "trade_rl.simulation.product_accounts.collateral_tape",
+    } <= collect_imports(clock)
+    assert not {"sqlite3", "psycopg"} & collect_imports(clock)
+    assert {
+        "trade_rl.simulation.stateful.clearing_product_clock",
+        "trade_rl.simulation.product_accounts.collateral_conversion",
+    } <= collect_imports(batch)

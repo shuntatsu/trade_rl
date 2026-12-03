@@ -904,3 +904,144 @@ def test_clock_postgres_process_exit_before_commit_rolls_back_all_members(url):
     assert result.after.member("B").account.funding_pnl_quote == -F(9, 10)
     assert result.after.member("A").account.wallet_quote == -F(508, 5)
     assert store.read(expected_head_digest=result.digest) == result.after
+
+
+def test_credit_clock_postgres_repayment_interest_and_restart(url):
+    from tests.simulation.test_clearing_product_clock import credit_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingClockRequest,
+        ClearingRequest,
+        apply_clearing_request,
+    )
+
+    plan = credit_plan()
+    store = _registry(url, plan)
+    state = plan.initial_snapshot()
+    commits = []
+
+    def submit(request):
+        nonlocal state
+        expected = apply_clearing_request(plan, state, request)
+        result = store.commit(request, expected_request_digest=request.digest)
+        assert result == expected
+        commits.append(result)
+        state = result.after
+        return result
+
+    submit(ClearingClockRequest("MARK2", state.head_digest, 2))
+    first = submit(
+        ClearingRequest(
+            "PAY",
+            state.head_digest,
+            "A",
+            "FUND",
+            "credit_payment",
+            asset="AAA",
+            limit=F(1),
+        )
+    )
+    submit(ClearingClockRequest("MARK3", state.head_digest, 3))
+    submit(
+        ClearingRequest(
+            "PAY2",
+            state.head_digest,
+            "A",
+            "FUND",
+            "credit_payment",
+            asset="AAA",
+            limit=F(100),
+        )
+    )
+    final = submit(ClearingClockRequest("MARK4", state.head_digest, 4))
+    assert final.receipt.interest_delta_quote == -440
+    assert state.member("FUND").credit.account.balance("AAA").free == 0
+    assert state.member("A").credit.account.balance("AAA").principal == 4
+    assert state.total_equity_quote == -4140
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=final.digest) == state
+    assert (
+        reopened.commit(first.request, expected_request_digest=first.request.digest)
+        == first
+    )
+    assert reopened.read(expected_head_digest=final.digest) == state
+
+
+def test_multi_clock_postgres_collateral_sale_shared_capacity_and_recovery(url):
+    from tests.simulation.test_clearing_product_clock import multi_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingClockRequest,
+        ClearingCollateralSaleRequest,
+    )
+
+    plan = multi_plan()
+    store = _registry(url, plan)
+    a = ClearingClockRequest("MARK1", plan.digest, 1)
+    r = store.commit(a, expected_request_digest=a.digest)
+    a = ClearingClockRequest("MARK2", r.digest, 2)
+    r = store.commit(a, expected_request_digest=a.digest)
+    requests = tuple(
+        ClearingCollateralSaleRequest(f"SALE{key}", r.digest, key, "BTC", F(2))
+        for key in ("A", "B")
+    )
+    ctx = mp.get_context("spawn")
+    ready, results, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    processes = [
+        ctx.Process(target=_worker, args=(url, plan, q, ready, go, results))
+        for q in requests
+    ]
+    try:
+        for process in processes:
+            process.start()
+        assert {ready.get(timeout=15), ready.get(timeout=15)} == {"SALEA", "SALEB"}
+        go.set()
+        outcomes = [results.get(timeout=25), results.get(timeout=25)]
+        for process in processes:
+            process.join(10)
+            assert process.exitcode == 0
+        assert sorted(k for k, v in outcomes) == ["committed", "refused"]
+        assert "stale" in next(v for k, v in outcomes if k == "refused")
+        head = next(v for k, v in outcomes if k == "committed")
+        state = store.read(expected_head_digest=head)
+        sold = next(
+            key
+            for key in ("A", "B")
+            if state.member(key).account.collateral.quantities[0] == 0
+        )
+        loser = "B" if sold == "A" else "A"
+        assert state.member(loser).account.collateral.quantities[0] == 2
+        q = ClearingCollateralSaleRequest("DOUBLE", head, loser, "BTC", F(1))
+        with pytest.raises(ValueError, match="shared.*capacity"):
+            store.commit(q, expected_request_digest=q.digest)
+        assert store.read(expected_head_digest=head) == state
+        q = ClearingClockRequest("MARK3", head, 3)
+        advanced = store.commit(q, expected_request_digest=q.digest)
+        q = ClearingCollateralSaleRequest(
+            "NEXTSALE", advanced.digest, loser, "BTC", F(1)
+        )
+        sale = store.commit(q, expected_request_digest=q.digest)
+        assert sale.after.member(loser).account.collateral.quantities[0] == 1
+        # A process crash after the sale insert must not spend the remaining
+        # one unit; the identical pinned request can then be committed once.
+        q = ClearingCollateralSaleRequest("CRASH", sale.digest, loser, "BTC", F(1))
+        child = ctx.Process(target=_crash_worker, args=(url, plan, q))
+        child.start()
+        try:
+            child.join(20)
+            assert child.exitcode == 73
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+        reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+        assert reopened.read(expected_head_digest=sale.digest) == sale.after
+        final = reopened.commit(q, expected_request_digest=q.digest)
+        assert final.after.member(loser).account.collateral.quantities[0] == 0
+        assert reopened.commit(q, expected_request_digest=q.digest) == final
+        assert reopened.read(expected_head_digest=final.digest) == final.after
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)

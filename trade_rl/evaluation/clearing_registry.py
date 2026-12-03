@@ -19,6 +19,7 @@ from trade_rl.simulation.product_accounts.collateral import _pin
 from trade_rl.simulation.stateful.clearing_batch import (
     ClearingBatchPlan,
     ClearingClockRequest,
+    ClearingCollateralSaleRequest,
     ClearingCommit,
     ClearingOperation,
     ClearingRequest,
@@ -406,7 +407,12 @@ class ClearingRegistry:
         """Atomically compare-and-append, or return the exact prior commit."""
         _pin(expected_request_digest, "clearing request")
         if (
-            type(request) not in (ClearingRequest, ClearingClockRequest)
+            type(request)
+            not in (
+                ClearingRequest,
+                ClearingClockRequest,
+                ClearingCollateralSaleRequest,
+            )
             or request.digest != expected_request_digest
         ):
             raise ValueError("clearing request digest differs")

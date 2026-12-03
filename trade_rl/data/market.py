@@ -11,6 +11,7 @@ from numbers import Integral
 import numpy as np
 
 from trade_rl._validation import require_sha256, require_unique_non_empty
+from trade_rl.data._array_owners import require_unmasked_array_owners
 from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
 from trade_rl.data.contracts import MarketCalendarKind, VolumeUnit
 from trade_rl.data.identity import (
@@ -23,11 +24,7 @@ from trade_rl.data.identity import (
     compute_market_dataset_id,
     parse_identity_json,
 )
-from trade_rl.data.native_clock import (
-    NativeBarClock,
-    NativeClockKind,
-    _require_unmasked_array_owners,
-)
+from trade_rl.data.native_clock import NativeBarClock, NativeClockKind
 from trade_rl.data.native_execution_clock import (
     calendar_month_clock_payload,
     calendar_month_execution_frequency,
@@ -282,7 +279,7 @@ class MarketDataset:
             if descriptor.init:
                 value = getattr(self, descriptor.name)
                 if issubclass(type(value), np.ndarray) or type(value) is memoryview:
-                    _require_unmasked_array_owners(value, field_name=descriptor.name)
+                    require_unmasked_array_owners(value, field_name=descriptor.name)
         require_sha256(self.dataset_id, field="dataset_id")
         require_sha256(self.feature_config_digest, field="feature_config_digest")
         require_sha256(self.normalization_digest, field="normalization_digest")

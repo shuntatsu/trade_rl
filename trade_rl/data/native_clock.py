@@ -13,6 +13,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from trade_rl.data._array_owners import require_unmasked_array_owners
 from trade_rl.data._timestamps import (
     _MAX_DATETIME64_NS,
     _MIN_FINITE_DATETIME64_NS,
@@ -26,27 +27,6 @@ _WEEK_NS = 7 * _NANOSECONDS_PER_DAY
 _MONDAY_ANCHOR_NS = 4 * _NANOSECONDS_PER_DAY
 
 
-def _require_unmasked_array_owners(
-    value: np.ndarray | memoryview, *, field_name: str
-) -> None:
-    """Verify only closed native owner chains, before reading numeric values."""
-    owner: object = value
-    while True:
-        if type(owner) is np.ndarray:
-            owner = np.ndarray.base.__get__(owner)
-        elif type(owner) is memoryview:
-            owner = owner.obj
-        elif owner is None or type(owner) is bytes or type(owner) is bytearray:
-            return
-        elif issubclass(type(owner), np.ma.MaskedArray):
-            raise ValueError(f"{field_name} must not contain a masked array")
-        else:
-            # Never invoke foreign base or __class__ getters. A subclass or
-            # opaque array-interface wrapper may retain missingness we cannot
-            # authenticate through native owner links.
-            raise ValueError(f"{field_name} has opaque or subclass array ownership")
-
-
 def _native_unmasked_array(value: np.ndarray, *, field_name: str) -> np.ndarray:
     """Require native arrays before a conversion can erase missingness.
 
@@ -54,7 +34,7 @@ def _native_unmasked_array(value: np.ndarray, *, field_name: str) -> np.ndarray:
     """
     if not issubclass(type(value), np.ndarray):
         raise ValueError(f"{field_name} must be a NumPy ndarray")
-    _require_unmasked_array_owners(value, field_name=field_name)
+    require_unmasked_array_owners(value, field_name=field_name)
     return np.asarray(value)
 
 

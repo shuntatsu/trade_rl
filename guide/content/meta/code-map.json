@@ -50,7 +50,7 @@
     {
       "path": "docs/architecture/package-boundaries.md",
       "heading": "Ownership",
-      "sha256": "487f98d90ba6482a0c02e571cf298f5857abbb536b4af4982bfd847494fee092"
+      "sha256": "04104c98c7883f35a34a02e18b2ad68f9ba8e4826e09e0c51ded318bddbce1ad"
     },
     {
       "path": "docs/architecture/package-boundaries.md",
@@ -99,7 +99,7 @@
       "id": "market-dataset",
       "symbol": "trade_rl.data.market.MarketDataset",
       "kind": "class",
-      "source_sha256": "752b8fbbb426a14533db014f8be4e9649c4b22274ba20c5c04e36b0a2a45199e",
+      "source_sha256": "8a6579920b09901bd6d53d1090dcf9786b6922a3cad6cb79505f62620d9d1907",
       "label_ja": "市場データの共通契約",
       "description_ja": "causalな市場配列、利用可能性、staleness、execution economics、dataset identityを一つの不変データ契約として保持し、timestampsと明示available_atのns範囲・精度をlosslessに検証します。constructor配列の欠損マスクと不明な所有元も正規化前に拒否します。経過時間の履歴・将来検索でも符号付きnsの範囲外を安全に扱います。",
       "variables": [],

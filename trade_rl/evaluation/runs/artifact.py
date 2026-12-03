@@ -1040,7 +1040,7 @@ def _validate_replay_evidence(
                 or any(
                     isinstance(value, bool)
                     or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
+                    or not _finite_config_number(value)
                     for value in quantities
                 )
                 or not isinstance(remainders, list)
@@ -1057,7 +1057,7 @@ def _validate_replay_evidence(
                     or not order["order_id"]
                     or isinstance(order["remaining_quantity"], bool)
                     or not isinstance(order["remaining_quantity"], (int, float))
-                    or not math.isfinite(float(order["remaining_quantity"]))
+                    or not _finite_config_number(order["remaining_quantity"])
                 ):
                     raise ValueError("candidate replay order remainder is malformed")
             for terminal_reason in terminal_reasons:
@@ -1108,7 +1108,7 @@ def _validate_replay_evidence(
                     or any(
                         isinstance(event[field], bool)
                         or not isinstance(event[field], (int, float))
-                        or not math.isfinite(float(event[field]))
+                        or not _finite_config_number(event[field])
                         for field in (
                             "position_quantity_before",
                             "position_quantity_after",
@@ -1222,7 +1222,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
         ):
             raise ValueError("candidate shared-cash metric is malformed")
     termination_count = metrics["termination_count"]
@@ -1247,7 +1247,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         or any(
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
             for value in quantities
         )
         or not isinstance(remainders, list)
@@ -1263,7 +1263,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
             or not order["order_id"]
             or isinstance(order["remaining_quantity"], bool)
             or not isinstance(order["remaining_quantity"], (int, float))
-            or not math.isfinite(float(order["remaining_quantity"]))
+            or not _finite_config_number(order["remaining_quantity"])
         ):
             raise ValueError("candidate shared-cash order remainder is malformed")
     for order in terminal_reasons:
@@ -1291,7 +1291,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
         ):
             raise ValueError("candidate shared-cash final account value is malformed")
     fill_count = portfolio["fill_count"]

@@ -25,6 +25,9 @@ from trade_rl.simulation.product_accounts._values import (
     rows,
     symbol,
 )
+from trade_rl.simulation.product_accounts.credit_borrowing import (
+    CreditBorrowingObservation,
+)
 from trade_rl.simulation.product_accounts.credit_liquidation import (
     CreditLiquidationResult,
     CreditLiquidationRule,
@@ -198,6 +201,7 @@ class CreditMarketEvent:
     available_at_ns: int
     rows: tuple[CreditMarketRow, ...]
     next_annual_rates: tuple[Fraction, ...]
+    borrowing: CreditBorrowingObservation | None = None
 
     def __post_init__(self) -> None:
         for key in ("dataset_id", "policy_digest", "source_sha256"):
@@ -213,9 +217,17 @@ class CreditMarketEvent:
         if len({r.asset for r in self.rows}) != len(self.rows):
             raise ValueError("duplicate credit market asset")
         _rates(self.next_annual_rates, len(self.rows) + 1)
+        if self.borrowing is not None and (
+            type(self.borrowing) is not CreditBorrowingObservation
+            or self.borrowing.index != self.index
+            or self.borrowing.assets[1:] != tuple(row.asset for row in self.rows)
+        ):
+            raise ValueError(
+                "credit event borrowing observation differs from index or asset roster"
+            )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_market_event_v1",
             "dataset_id": self.dataset_id,
             "policy_digest": self.policy_digest,
@@ -226,6 +238,11 @@ class CreditMarketEvent:
             "rows": [r.payload() for r in self.rows],
             "next_annual_rates": [str(r) for r in self.next_annual_rates],
         }
+        if self.borrowing is not None:
+            payload["schema"] = "local_credit_dynamic_market_event_v1"
+            payload["borrowing"] = self.borrowing.payload()
+            payload["borrowing_digest"] = self.borrowing.digest
+        return payload
 
     @property
     def digest(self) -> str:
@@ -233,6 +250,10 @@ class CreditMarketEvent:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> CreditMarketEvent:
+        dynamic = (
+            type(value) is dict
+            and value.get("schema") == "local_credit_dynamic_market_event_v1"
+        )
         p = record(
             value,
             {
@@ -245,7 +266,8 @@ class CreditMarketEvent:
                 "available_at_ns",
                 "rows",
                 "next_annual_rates",
-            },
+            }
+            | ({"borrowing", "borrowing_digest"} if dynamic else set()),
             field="credit market event",
         )
         event = cls(
@@ -263,6 +285,11 @@ class CreditMarketEvent:
                 fraction(r, "next rate")
                 for r in rows(p["next_annual_rates"], field="credit rates")
             ),
+            CreditBorrowingObservation.from_payload(
+                p["borrowing"], expected_digest=p["borrowing_digest"]
+            )
+            if dynamic
+            else None,
         )
         require_payload(event.payload(), value, expected_digest)
         return event
@@ -507,7 +534,9 @@ def advance_credit_event(
         positive=True,
     )
     state = before.account.mark(
-        tuple(r.mark_price for r in event.rows), processing_index=event.index
+        tuple(r.mark_price for r in event.rows),
+        processing_index=event.index,
+        borrowing=event.borrowing,
     )
     active = {o.order_id for o in state.order_book.active_orders}
     expired = tuple(

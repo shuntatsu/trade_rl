@@ -45,6 +45,12 @@ class CreditEventTape:
                 event.dataset_id != first.dataset_id
                 or event.policy_digest != first.policy_digest
                 or tuple(row.asset for row in event.rows) != roster
+                or (event.borrowing is None) != (first.borrowing is None)
+                or (
+                    event.borrowing is not None
+                    and first.borrowing is not None
+                    and event.borrowing.assets != first.borrowing.assets
+                )
                 or event.index != prior.index + 1
                 or event.timestamp_ns <= prior.timestamp_ns
             ):
@@ -98,7 +104,7 @@ class CreditEventTape:
             tuple(row.mark_price for row in first.rows),
         )
         account = CreditOrderAccount.open(
-            CreditMarginAccount.open(ledger, policy=limits),
+            CreditMarginAccount.open(ledger, policy=limits, borrowing=first.borrowing),
             dataset_id=first.dataset_id,
             mark_index=first.index,
         )
@@ -112,7 +118,9 @@ class CreditEventTape:
 
     def payload(self) -> dict[str, object]:
         return {
-            "schema": "local_credit_event_tape_v1",
+            "schema": "local_credit_event_tape_v1"
+            if self.events[0].borrowing is None
+            else "local_credit_dynamic_event_tape_v1",
             "events": [event.payload() for event in self.events],
             "event_digests": list(self.event_digests),
         }
@@ -122,7 +130,8 @@ class CreditEventTape:
         _pin(expected_digest, "credit tape")
         p = record(value, {"schema", "events", "event_digests"}, field="credit tape")
         if (
-            p["schema"] != "local_credit_event_tape_v1"
+            p["schema"]
+            not in ("local_credit_event_tape_v1", "local_credit_dynamic_event_tape_v1")
             or type(p["events"]) is not list
             or not 3 <= len(p["events"]) <= _MAX_EVENTS
             or type(p["event_digests"]) is not list

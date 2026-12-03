@@ -41,6 +41,7 @@ _SOURCE_MODULES = (
     "trade_rl.simulation.product_accounts._values",
     "trade_rl.simulation.product_accounts.credit",
     "trade_rl.simulation.product_accounts.credit_margin",
+    "trade_rl.simulation.product_accounts.credit_borrowing",
     "trade_rl.simulation.product_accounts.credit_reservation",
     "trade_rl.simulation.product_accounts.credit_liquidation",
     "trade_rl.simulation.product_accounts.credit_event",

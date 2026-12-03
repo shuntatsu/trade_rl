@@ -21,6 +21,18 @@ _MAX_STEPS = 100_000
 _MAX_RECEIPT_BYTES = 64 * 1024 * 1024
 
 
+def _decode_replay_object(raw: bytes, label: str) -> dict[str, Any]:
+    try:
+        value = strict_json_loads(raw.decode("utf-8"))
+    except RecursionError as error:
+        raise ValueError(
+            f"credit replay {label} exceeds JSON recursion limit"
+        ) from error
+    if type(value) is not dict:
+        raise ValueError(f"credit replay {label} must be a JSON object")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class CreditPolicyReplay:
     environment_digest: str
@@ -47,15 +59,7 @@ class CreditPolicyReplay:
 
     @property
     def terminal_state_payload(self) -> dict[str, Any]:
-        try:
-            value = strict_json_loads(self.terminal_state_bytes.decode("utf-8"))
-        except RecursionError as error:
-            raise ValueError(
-                "credit replay terminal state exceeds JSON recursion limit"
-            ) from error
-        if type(value) is not dict:
-            raise ValueError("credit replay terminal state must be a JSON object")
-        return value
+        return _decode_replay_object(self.terminal_state_bytes, "terminal state")
 
     def payload(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -66,7 +70,7 @@ class CreditPolicyReplay:
             "actions": [list(a) for a in self.actions],
             "step_digests": list(self.step_digests),
             "step_receipts": [
-                strict_json_loads(b.decode("utf-8")) for b in self.step_receipts
+                _decode_replay_object(b, "step receipt") for b in self.step_receipts
             ],
             "total_reward": str(self.total_reward),
             "final_equity_quote": str(self.final_equity_quote),

@@ -38,3 +38,13 @@ def test_summary_returns_fresh_object_and_preserves_bytes_and_digest() -> None:
     assert result.summary == payload
     assert result.summary_bytes == raw
     assert result.summary_digest == sha256(raw).hexdigest()
+
+
+def test_summary_digest_is_raw_identity_not_admission() -> None:
+    canonical = canonical_json_bytes({"schema": "synthetic", "results": []})
+    raw = b" " + canonical + b"\n"
+    outcome = CreditStudyOutcome(raw)
+    assert outcome.summary == CreditStudyOutcome(canonical).summary
+    assert outcome.summary_bytes == raw
+    assert outcome.summary_digest == sha256(raw).hexdigest()
+    assert outcome.summary_digest != CreditStudyOutcome(canonical).summary_digest

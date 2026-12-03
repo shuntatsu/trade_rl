@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from fractions import Fraction as F
+from hashlib import sha256
 
 import pytest
 
@@ -235,6 +236,19 @@ def test_real_credit_seed_study_preparation_run_and_reverification(
             expected_plan_digest=plan.digest,
             expected_summary_digest="f" * 64,
         )
+    # Rehashed, semantically identical but noncanonical bytes must not pass
+    # the actual persisted verification boundary.
+    noncanonical = b" " + outcome.summary_bytes + b"\n"
+    (root / "summary.json").write_bytes(noncanonical)
+    with pytest.raises(ValueError, match="replayed"):
+        api.verify_credit_study(
+            root,
+            plan,
+            bundle_roots=roots,
+            expected_plan_digest=plan.digest,
+            expected_summary_digest=sha256(noncanonical).hexdigest(),
+        )
+    assert (root / "summary.json").read_bytes() == noncanonical
     raw = outcome.summary
     raw["median_total_reward"] = "999"
     (root / "summary.json").write_bytes(canonical_json_bytes(raw))

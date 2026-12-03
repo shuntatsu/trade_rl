@@ -286,6 +286,13 @@ def prepare_credit_study(
 
 @dataclass(frozen=True, slots=True)
 class CreditStudyOutcome:
+    """Summary bytes and their raw identity, not evidence admission.
+
+    The summary accessor decodes an object; summary_digest hashes exactly the
+    stored bytes. verify_credit_study independently requires the replayed
+    canonical bytes to match the persisted snapshot, even with a valid raw pin.
+    """
+
     summary_bytes: bytes
 
     @property

@@ -34,6 +34,51 @@ def _result(raw: bytes) -> CreditComparisonResult:
     return CreditComparisonResult(sha256(raw).hexdigest(), raw, arm, arm)
 
 
+def _synthetic_multistep_result(root: Path) -> CreditComparisonResult:
+    # Actual published synthetic Dataset and native replay receipts. The
+    # deterministic candidate is a test actor, not a trained PPO bundle.
+    from tests.evaluation.test_credit_published_comparison import _plan, _publish
+    from tests.simulation.test_credit_event import DAY
+    from trade_rl.evaluation.runs.credit_published import build_published_credit_env
+    from trade_rl.strategies.rl.credit_replay import replay_credit_actor
+
+    train, limits = _publish(root / "train")
+    evaluation, _ = _publish(root / "eval", shift=10 * DAY)
+    plan = _plan(train, evaluation, limits, "a" * 64, features=False)
+    env = build_published_credit_env(
+        plan.evaluation,
+        limits=plan.limits,
+        config=plan.config,
+        exposure_grid=plan.exposure_grid,
+    )
+    baseline = replay_credit_actor(env, lambda _: env.flat_action, require_settled=True)
+    candidate = replace(
+        replay_credit_actor(env, lambda _: env.flat_action, require_settled=True),
+        manifest_digest=plan.bundle_digest,
+    )
+    for arm in (baseline, candidate):
+        assert arm.comparable
+        assert len(arm.actions) == len(arm.step_digests) == len(arm.step_receipts) >= 2
+        assert arm.step_digests == tuple(
+            sha256(raw).hexdigest() for raw in arm.step_receipts
+        )
+    assert baseline.environment_digest == candidate.environment_digest
+    assert baseline.actions == candidate.actions
+    assert baseline.start_index == candidate.start_index
+    assert baseline.expected_end_index == candidate.expected_end_index
+    result = CreditComparisonResult(
+        plan.digest, canonical_json_bytes(plan.payload()), baseline, candidate
+    )
+    assert result.plan_digest == sha256(result.plan_bytes).hexdigest()
+    assert result.digest == sha256(canonical_json_bytes(result.payload())).hexdigest()
+    return result
+
+
+@pytest.fixture(scope="module")
+def multistep_result(tmp_path_factory):
+    return _synthetic_multistep_result(tmp_path_factory.mktemp("credit-json-oracle"))
+
+
 @pytest.mark.parametrize("raw", [b"[]", b"null", b"true", b"1", b'"x"'])
 def test_comparison_plan_requires_object(raw: bytes) -> None:
     result = _result(raw)
@@ -77,6 +122,7 @@ def test_valid_plan_payload_and_digest_are_stable() -> None:
     assert result.plan_digest == sha256(raw).hexdigest()
 
 
+@pytest.mark.parametrize("position", ["first", "last"])
 @pytest.mark.parametrize("arm_name", ["baseline", "candidate"])
 @pytest.mark.parametrize(
     "raw",
@@ -91,15 +137,17 @@ def test_valid_plan_payload_and_digest_are_stable() -> None:
     ],
     ids=["array", "null", "bool", "int", "string", "deep-array", "deep-object"],
 )
-def test_comparison_rejects_malformed_replay_receipt(raw: bytes, arm_name: str) -> None:
-    result = _result(b"{}")
+def test_comparison_rejects_malformed_replay_receipt(
+    raw: bytes, arm_name: str, position: str, multistep_result: CreditComparisonResult
+) -> None:
+    result = multistep_result
     original = getattr(result, arm_name)
-    arm = replace(
-        original,
-        actions=((0,),),
-        step_digests=(sha256(raw).hexdigest(),),
-        step_receipts=(raw,),
-    )
+    index = 0 if position == "first" else len(original.actions) - 1
+    receipts = list(original.step_receipts)
+    digests = list(original.step_digests)
+    receipts[index] = raw
+    digests[index] = sha256(raw).hexdigest()
+    arm = replace(original, step_digests=tuple(digests), step_receipts=tuple(receipts))
     invalid = replace(result, **{arm_name: arm})
     for read in (invalid.payload, lambda: invalid.digest):
         with pytest.raises(ValueError, match="step receipt") as caught:
@@ -110,18 +158,11 @@ def test_comparison_rejects_malformed_replay_receipt(raw: bytes, arm_name: str) 
         else:
             assert "JSON object" in str(caught.value)
             assert caught.value.__cause__ is None
-    assert arm.actions == ((0,),)
-    assert arm.step_receipts == (raw,)
-    assert arm.step_digests == (sha256(raw).hexdigest(),)
+    assert arm.actions == original.actions
+    assert arm.step_receipts[index] == raw
+    assert arm.step_digests[index] == sha256(raw).hexdigest()
     assert getattr(result, arm_name) is original
-    valid_raw = b"{}"
-    valid_arm = replace(
-        arm,
-        step_receipts=(valid_raw,),
-        step_digests=(sha256(valid_raw).hexdigest(),),
-    )
-    valid = replace(result, **{arm_name: valid_arm})
-    assert valid.digest == sha256(canonical_json_bytes(valid.payload())).hexdigest()
+    assert result.digest == sha256(canonical_json_bytes(result.payload())).hexdigest()
 
 
 @pytest.mark.parametrize("arm_name", ["baseline", "candidate"])
@@ -158,18 +199,20 @@ def test_comparison_rejects_malformed_terminal_state(raw: bytes, arm_name: str) 
 
 
 @pytest.mark.parametrize(
-    "member,arm_name",
+    "member,arm_name,position",
     [
-        ("plan", "baseline"),
-        ("terminal", "baseline"),
-        ("terminal", "candidate"),
-        ("receipt", "baseline"),
-        ("receipt", "candidate"),
+        ("plan", "baseline", "first"),
+        ("terminal", "baseline", "first"),
+        ("terminal", "candidate", "first"),
+        ("receipt", "baseline", "first"),
+        ("receipt", "baseline", "last"),
+        ("receipt", "candidate", "first"),
+        ("receipt", "candidate", "last"),
     ],
 )
 @pytest.mark.parametrize("shape", ["object", "array"])
 def test_digest_classifies_real_canonical_recursion(
-    member: str, arm_name: str, shape: str
+    member: str, arm_name: str, position: str, shape: str
 ) -> None:
     # Isolate the interpreter limit from pytest and prove decoding succeeds
     # before the real canonical serializer fails on the composed payload.
@@ -178,23 +221,29 @@ import runpy
 import sys
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+sys.path.insert(0, str(Path.cwd()))
 from trade_rl.artifacts.canonical import canonical_json_bytes
 
-result = runpy.run_path("tests/evaluation/test_credit_comparison_plan_json.py")["_result"]
-member, arm_name, shape = sys.argv[1:]
+make = runpy.run_path("tests/evaluation/test_credit_comparison_plan_json.py")["_synthetic_multistep_result"]
+member, arm_name, position, shape = sys.argv[1:]
 raw = (b'{"x":' * 300 + b"0" + b"}" * 300 if shape == "object"
        else b'{"x":' + b'[{"x":' * 200 + b"0" + b"}]" * 200 + b"}")
-comparison = result(raw if member == "plan" else b"{}")
+with TemporaryDirectory() as directory:
+    normal = make(Path(directory))
+comparison = replace(normal, plan_bytes=raw, plan_digest=sha256(raw).hexdigest()) if member == "plan" else normal
 arm = getattr(comparison, arm_name)
 if member == "terminal":
     arm = replace(arm, terminal_state_bytes=raw, terminal_state_digest=sha256(raw).hexdigest())
 elif member == "receipt":
-    arm = replace(arm, actions=((0,),), step_receipts=(raw,),
-                  step_digests=(sha256(raw).hexdigest(),))
+    index = 0 if position == "first" else len(arm.actions) - 1
+    receipts, digests = list(arm.step_receipts), list(arm.step_digests)
+    receipts[index], digests[index] = raw, sha256(raw).hexdigest()
+    arm = replace(arm, step_receipts=tuple(receipts), step_digests=tuple(digests))
 comparison = replace(comparison, **{arm_name: arm})
 plan_bytes, plan_digest = comparison.plan_bytes, comparison.plan_digest
-normal = result(b"{}")
 expected = sha256(canonical_json_bytes(normal.payload())).hexdigest()
 sys.setrecursionlimit(500)
 assert normal.digest == expected
@@ -218,7 +267,7 @@ assert comparison.plan_bytes == plan_bytes
 assert comparison.plan_digest == plan_digest == sha256(plan_bytes).hexdigest()
 """
     completed = subprocess.run(
-        [sys.executable, "-c", script, member, arm_name, shape],
+        [sys.executable, "-c", script, member, arm_name, position, shape],
         cwd=Path(__file__).resolve().parents[2],
         capture_output=True,
         text=True,

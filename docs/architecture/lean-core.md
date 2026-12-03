@@ -1237,7 +1237,17 @@ Historical or explicitly constructed datasets with an event-price funding input
 use artifact v4 / identity v7. V7 binds `funding_price_rate` immediately after
 `funding_rate` in the canonical array identity, and v4 requires that exact array.
 The reader rejects v3/v7 or v4/v6 pairings, missing or undeclared arrays, and
-identity mismatches. Dataset views preserve the field when slicing rows.
+identity mismatches. Both file and verified-bytes readers require the physical
+NPZ roster to match the manifest exactly: one `<name>.npy` member per declared
+array, with no duplicate member names, normalized/truncated names,
+extensionless aliases, extra or missing members. Bare NPY is rejected before array materialization. Raw arrays digest
+verification precedes NPZ decoding, and reconstruction uses the explicit
+physical member names. Valid compressed or reordered NPZ members retain their
+Dataset identity if the raw arrays and manifest digests are correctly bound;
+existing canonical writer bytes and historical artifacts are not rewritten.
+Previously accepted malformed archives are rejected. This roster check is not a
+comprehensive decompression or memory-resource bound. Dataset views preserve
+the field when slicing rows.
 Explicit variable-session identity v10 / artifact v7 additionally binds the
 one-dimensional immutable datetime64[ns] array `session_open_at`, one open per
 close including the first row. Older schemas never serialize this optional

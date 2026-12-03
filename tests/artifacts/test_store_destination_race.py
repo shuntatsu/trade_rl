@@ -53,13 +53,16 @@ def test_pointer_rollback_preserves_competing_empty_stage(
             observed.append(destination.stat())
         original(source, destination)
 
+    failure = OSError("pointer failed")
+
     def fail_pointer(path: Path, payload: bytes) -> None:
-        raise OSError("pointer failed")
+        raise failure
 
     monkeypatch.setattr(store_module, "_replace_directory", compete_on_rollback)
     monkeypatch.setattr(store_module, "_atomic_write", fail_pointer)
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as caught:
         store.publish_run("run", validate=lambda _: True)
+    assert caught.value.__context__ is failure
 
     assert len(observed) == 1
     assert stage.stat().st_ino == observed[0].st_ino
@@ -93,18 +96,22 @@ def test_directory_transition_refuses_collision_at_native_rename(
             observed.append(destination.stat())
         original(source, destination)
 
+    failure = OSError("pointer failed")
+
     def fail_pointer(path: Path, payload: bytes) -> None:
-        raise OSError("pointer failed")
+        raise failure
 
     monkeypatch.setattr(atomic_write, "_rename_directory_no_replace", compete)
     if operation == "rollback":
         monkeypatch.setattr(store_module, "_atomic_write", fail_pointer)
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError) as caught:
         if operation == "failed":
             store.mark_failed("run")
         else:
             store.publish_run("run", validate=lambda _: True)
 
+    if operation == "rollback":
+        assert caught.value.__context__ is failure
     assert len(observed) == 1
     assert target.stat().st_ino == observed[0].st_ino
     assert list(target.iterdir()) == []

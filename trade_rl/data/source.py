@@ -12,8 +12,8 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from trade_rl.data._array_owners import require_unmasked_array_owners
 from trade_rl.data._timestamps import _datetime64_values_to_ns_exact
-from trade_rl.data.native_clock import _require_unmasked_array_owners
 
 NEVER_PUBLISHED_AT = np.datetime64(np.iinfo(np.int64).max, "ns")
 """``available_at`` of a row that is never published (a non-tradable placeholder).
@@ -92,7 +92,7 @@ class RawMarketSeries:
         ):
             value = getattr(self, field_name)
             if issubclass(type(value), np.ndarray) or type(value) is memoryview:
-                _require_unmasked_array_owners(value, field_name=field_name)
+                require_unmasked_array_owners(value, field_name=field_name)
         timestamps = _timestamp_ns_array(self.timestamps, field_name="timestamps")
         if timestamps.ndim != 1 or not np.issubdtype(timestamps.dtype, np.datetime64):
             raise ValueError("timestamps must be a one-dimensional datetime64 array")

@@ -803,3 +803,94 @@ def test_scoped_futures_reuse_native_accounts_and_pinned_event_owner():
                 "stable_baselines3",
             )
         )
+
+
+def test_owned_multi_collateral_uses_single_futures_wallet_and_margin_owner():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    assert "trade_rl.simulation.product_accounts.collateral" in collect_imports(
+        directory / "futures.py"
+    )
+    assert "trade_rl.simulation.product_accounts.reservation" in collect_imports(
+        directory / "collateral_conversion.py"
+    )
+    for path in (directory / "collateral.py", directory / "collateral_conversion.py"):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.data",
+                "trade_rl.evaluation",
+                "trade_rl.strategies",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+
+
+def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    assert {
+        "trade_rl.simulation.product_accounts.collateral",
+        "trade_rl.simulation.product_accounts.futures",
+        "trade_rl.simulation.product_accounts.reservation",
+        "trade_rl.simulation.product_accounts.liquidation",
+    } <= collect_imports(directory / "collateral_event.py")
+    assert "trade_rl.simulation.product_accounts.collateral_event" in collect_imports(
+        directory / "collateral_tape.py"
+    )
+    cursor = PACKAGE / "simulation" / "stateful" / "multi_collateral_session.py"
+    assert {
+        "trade_rl.simulation.product_accounts.collateral_conversion",
+        "trade_rl.simulation.product_accounts.collateral_event",
+        "trade_rl.simulation.product_accounts.collateral_tape",
+    } <= collect_imports(cursor)
+    loader = PACKAGE / "evaluation" / "multi_collateral_dataset.py"
+    assert {
+        "trade_rl.data.artifacts.publication",
+        "trade_rl.simulation.stateful.multi_collateral_session",
+    } <= collect_imports(loader)
+    for path in (
+        directory / "collateral_event.py",
+        directory / "collateral_tape.py",
+        cursor,
+        loader,
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+
+
+def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    imports = collect_imports(directory / "credit_borrowing.py")
+    assert not any(
+        within_module(module, prefix)
+        for module in imports
+        for prefix in (
+            "trade_rl.simulation.product_accounts.credit",
+            "trade_rl.simulation.product_accounts.credit_margin",
+            "trade_rl.simulation.product_accounts.credit_reservation",
+            "trade_rl.simulation.product_accounts.credit_event",
+            "trade_rl.data",
+            "trade_rl.evaluation",
+            "trade_rl.strategies",
+            "trade_rl.integrations",
+        )
+    )
+    for name in ("credit_margin.py", "credit_event.py", "credit_reservation.py"):
+        assert (
+            "trade_rl.simulation.product_accounts.credit_borrowing"
+            in collect_imports(directory / name)
+        )

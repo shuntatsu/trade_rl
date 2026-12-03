@@ -1,16 +1,20 @@
 """Immutable observed-tape cursor for explicit scoped futures orders/transfers.
 
-The session owns no position sizing, strategy, or second accounting engine.
+The opt-in weight path delegates risk projection to PreTradeRisk.
+No strategy or second accounting engine is introduced.
 A caller chooses only from the current observed state; the next market event
 is selected by the pinned tape. Terminal reduction is explicit; no debt waiver.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
+import numpy as np
+
 from trade_rl.artifacts.hashing import content_digest
+from trade_rl.risk.pretrade import PreTradeRisk, PreTradeRiskConfig
 from trade_rl.simulation.orders.model import OrderIntent, OrderType, TimeInForce
 from trade_rl.simulation.product_accounts._values import (
     ZERO,
@@ -19,7 +23,11 @@ from trade_rl.simulation.product_accounts._values import (
     record,
     require_payload,
 )
-from trade_rl.simulation.product_accounts.event import HyperliquidMarketEvent, _digest
+from trade_rl.simulation.product_accounts.event import (
+    HyperliquidFillLimits,
+    HyperliquidMarketEvent,
+    _digest,
+)
 from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
 from trade_rl.simulation.product_accounts.isolated import (
     CollateralTransfer,
@@ -31,7 +39,42 @@ from trade_rl.simulation.product_accounts.isolated_event import (
     PartitionedHyperliquidEventResult,
     advance_partitioned_hyperliquid_event,
 )
+from trade_rl.simulation.product_accounts.reservation import (
+    FuturesAdmissionError,
+    _is_reduction,
+)
 from trade_rl.simulation.quantities import exact_quantity, project_quantity
+
+PartitionWeightTargets = tuple[float | None, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HyperliquidPartitionWeightConfig:
+    """Parent exposure policy, not permission to transfer scoped collateral."""
+
+    risk_config: PreTradeRiskConfig
+    price_buffer_rate: Fraction
+    fee_rate_ceiling: Fraction
+
+    def __post_init__(self) -> None:
+        if type(self.risk_config) is not PreTradeRiskConfig:
+            raise ValueError("partition requires native risk config")
+        amount(self.price_buffer_rate, "partition price buffer", nonnegative=True)
+        amount(self.fee_rate_ceiling, "partition fee ceiling", nonnegative=True)
+        if self.price_buffer_rate > 1 or self.fee_rate_ceiling > 1:
+            raise ValueError("partition price buffer or fee ceiling exceeds one")
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "hyperliquid_local_partition_weight_config_v1",
+            "risk_config": asdict(self.risk_config),
+            "price_buffer_rate": str(self.price_buffer_rate),
+            "fee_rate_ceiling": str(self.fee_rate_ceiling),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,7 +207,7 @@ class HyperliquidCollateralSession:
         return replace(self, portfolio=result.after), result
 
     def advance(
-        self,
+        self, *, fill_limits: HyperliquidFillLimits | None = None
     ) -> tuple[HyperliquidCollateralSession, PartitionedHyperliquidEventResult]:
         if self.at_end:
             raise ValueError("cannot advance beyond end of collateral tape")
@@ -173,8 +216,178 @@ class HyperliquidCollateralSession:
             self.portfolio,
             self._tape.events[offset],
             expected_event_digest=self._tape.event_digests[offset],
+            fill_limits=fill_limits,
         )
         return replace(self, portfolio=result.after), result
+
+    def step_weights(
+        self,
+        targets: PartitionWeightTargets,
+        *,
+        config: HyperliquidPartitionWeightConfig,
+        drawdown: Fraction,
+    ) -> HyperliquidPartitionWeightStep:
+        """Project global signed exposures; reserve against each scope's cash."""
+        if type(config) is not HyperliquidPartitionWeightConfig:
+            raise ValueError("partition weight step requires native config")
+        amount(drawdown, "partition decision drawdown", nonnegative=True)
+        if drawdown > 1:
+            raise ValueError("partition decision drawdown exceeds one")
+        if self.at_end:
+            raise ValueError("cannot take weight step at end of collateral tape")
+        if any(scope.order_book.active_orders for scope in self.portfolio.scopes):
+            raise ValueError("partition weight step cannot start with pending orders")
+        names = self.portfolio.policy.symbols
+        if (
+            type(targets) is not tuple
+            or len(targets) != len(names)
+            or any(
+                v is not None
+                and (type(v) is not float or not np.isfinite(v) or abs(v) > 10)
+                for v in targets
+            )
+        ):
+            raise ValueError("invalid numeric partition target vector")
+        scopes = tuple(self.portfolio.scope_for_symbol(name) for name in names)
+        indices = tuple(
+            s.account._index(name) for name, s in zip(names, scopes, strict=True)
+        )
+        positions = tuple(
+            s.account.positions[i] for s, i in zip(scopes, indices, strict=True)
+        )
+        equity = self.portfolio.equity_quote
+        current = tuple(
+            amount(p.mark_notional / equity, "partition current weight")
+            if equity > ZERO
+            else ZERO
+            for p in positions
+        )
+        existing = np.asarray([float(v) for v in current], dtype=np.float64)
+        requested = np.asarray(
+            [existing[i] if v is None else v for i, v in enumerate(targets)],
+            dtype=np.float64,
+        )
+        emergency = np.asarray(
+            [equity <= ZERO or s.account.equity_quote <= ZERO for s in scopes],
+            dtype=np.bool_,
+        )
+        risk = config.risk_config
+        constrained = PreTradeRisk(risk).constrain(
+            requested,
+            current=existing,
+            drawdown=float(drawdown),
+            emergency_flatten_mask=emergency,
+        )
+        weights = tuple(float(v) for v in constrained.weights)
+        holds = tuple(
+            i
+            for i, v in enumerate(targets)
+            if v is None and weights[i] == existing[i] and not emergency[i]
+        )
+        scale = exact_quantity(constrained.risk_scale)
+        limits = HyperliquidFillLimits(
+            exact_quantity(float(risk.max_gross)) * scale,
+            exact_quantity(float(risk.max_abs_weight)) * scale,
+        )
+        quantities: list[Fraction | None] = []
+        for i, (p, rule, weight) in enumerate(
+            zip(positions, self.portfolio.policy.rules.assets, weights, strict=True)
+        ):
+            if i in holds:
+                quantities.append(None)
+                continue
+            raw = (
+                exact_quantity(weight)
+                * max(ZERO, equity)
+                / (p.contract.multiplier * p.mark_price)
+            )
+            quantities.append(
+                amount(
+                    (1 if raw >= ZERO else -1)
+                    * (abs(raw) // rule.lot_size)
+                    * rule.lot_size,
+                    "partition target contracts",
+                )
+            )
+        target_id = content_digest(
+            {
+                "schema": "hyperliquid_local_partition_weight_target_v1",
+                "config_digest": config.digest,
+                "before_portfolio_digest": self.portfolio.digest,
+                "current_event_digest": self.current_event.digest,
+                "drawdown": str(drawdown),
+                "weights": list(weights),
+                "holds": list(holds),
+            }
+        )
+        reserved = self
+        submitted: list[str] = []
+        refused: list[tuple[int, str]] = []
+        for i, (name, scope, local_i, p, target) in enumerate(
+            zip(names, scopes, indices, positions, quantities, strict=True)
+        ):
+            if target is None:
+                continue
+            delta = amount(target - p.quantity, "partition target delta")
+            if not delta:
+                continue
+            if scope.account.equity_quote <= ZERO:
+                refused.append((i, "nonpositive_scope_equity"))
+                continue
+            projected = project_quantity(delta)
+            if exact_quantity(projected) != delta:
+                raise ValueError("partition target quantity cannot round-trip exactly")
+            intent = OrderIntent.create(
+                dataset_id=scope.dataset_id,
+                target_identity=target_id,
+                execution_policy_digest=scope.policy_digest,
+                symbol_index=local_i,
+                requested_quantity=projected,
+                order_type=OrderType.MARKET,
+                time_in_force=TimeInForce.IOC,
+                limit_price=None,
+                stop_price=None,
+                submit_index=scope.mark_index,
+                eligible_index=scope.mark_index + 1,
+                expiry_index=scope.mark_index + 1,
+                submission_reference_price=float(p.mark_price),
+                decision_equity=float(scope.account.equity_quote),
+                reduce_only=_is_reduction(p.quantity, delta),
+            )
+            try:
+                reserved = reserved.reserve(
+                    name,
+                    intent,
+                    price_ceiling=max(
+                        p.mark_price * (1 + config.price_buffer_rate),
+                        exact_quantity(float(p.mark_price)),
+                    ),
+                    fee_rate_ceiling=config.fee_rate_ceiling,
+                )
+            except FuturesAdmissionError as error:
+                refused.append((i, error.code))
+            else:
+                submitted.append(intent.order_id)
+        after, event = reserved.advance(fill_limits=limits)
+        if any(scope.order_book.active_orders for scope in after.portfolio.scopes):
+            raise ValueError("partition weight step retained active orders")
+        result = HyperliquidPartitionWeightStep(
+            self.digest,
+            config.digest,
+            targets,
+            drawdown,
+            current,
+            weights,
+            tuple(quantities),
+            holds,
+            constrained.reasons,
+            tuple(submitted),
+            tuple(refused),
+            event,
+            after,
+        )
+        _ = result.digest
+        return result
 
     def settle_terminal(
         self, *, price_buffer_rate: Fraction, fee_rate_ceiling: Fraction
@@ -412,6 +625,100 @@ def verify_collateral_terminal_settlement(
     result = before.settle_terminal(
         price_buffer_rate=fraction(p["price_buffer_rate"], "terminal price buffer"),
         fee_rate_ceiling=fraction(p["fee_rate_ceiling"], "terminal fee ceiling"),
+    )
+    require_payload(result.payload(), value, expected_digest)
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class HyperliquidPartitionWeightStep:
+    before_digest: str
+    config_digest: str
+    requested_weights: PartitionWeightTargets
+    drawdown: Fraction
+    current_weights: tuple[Fraction, ...]
+    approved_weights: tuple[float, ...]
+    target_quantities: tuple[Fraction | None, ...]
+    effective_holds: tuple[int, ...]
+    risk_reasons: tuple[str, ...]
+    submitted_order_ids: tuple[str, ...]
+    refused_orders: tuple[tuple[int, str], ...]
+    event: PartitionedHyperliquidEventResult
+    after: HyperliquidCollateralSession
+
+    @property
+    def reward(self) -> Fraction:
+        return self.event.reward
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "hyperliquid_local_partition_weight_step_v1",
+            "before_digest": self.before_digest,
+            "config_digest": self.config_digest,
+            "requested_weights": list(self.requested_weights),
+            "drawdown": str(self.drawdown),
+            "current_weights": [str(v) for v in self.current_weights],
+            "approved_weights": list(self.approved_weights),
+            "target_quantities": [
+                None if v is None else str(v) for v in self.target_quantities
+            ],
+            "effective_holds": list(self.effective_holds),
+            "risk_reasons": list(self.risk_reasons),
+            "submitted_order_ids": list(self.submitted_order_ids),
+            "refused_orders": [list(v) for v in self.refused_orders],
+            "event": self.event.payload(),
+            "after_digest": self.after.digest,
+            "reward": str(self.reward),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
+def verify_partition_weight_step(
+    before: HyperliquidCollateralSession,
+    value: object,
+    *,
+    config: HyperliquidPartitionWeightConfig,
+    expected_digest: str,
+) -> HyperliquidPartitionWeightStep:
+    p = record(
+        value,
+        {
+            "schema",
+            "before_digest",
+            "config_digest",
+            "requested_weights",
+            "drawdown",
+            "current_weights",
+            "approved_weights",
+            "target_quantities",
+            "effective_holds",
+            "risk_reasons",
+            "submitted_order_ids",
+            "refused_orders",
+            "event",
+            "after_digest",
+            "reward",
+        },
+        field="partition weight step",
+    )
+    if (
+        type(before) is not HyperliquidCollateralSession
+        or type(config) is not HyperliquidPartitionWeightConfig
+    ):
+        raise ValueError(
+            "partition weight verification requires native session and config"
+        )
+    if p["before_digest"] != before.digest or p["config_digest"] != config.digest:
+        raise ValueError("partition weight step context differs")
+    if type(p["requested_weights"]) is not list:
+        raise ValueError("partition weight targets must be native list")
+    result = before.step_weights(
+        tuple(p["requested_weights"]),
+        config=config,
+        drawdown=fraction(p["drawdown"], "partition decision drawdown"),
     )
     require_payload(result.payload(), value, expected_digest)
     return result

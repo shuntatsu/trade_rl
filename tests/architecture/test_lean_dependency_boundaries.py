@@ -787,6 +787,7 @@ def test_scoped_futures_reuse_native_accounts_and_pinned_event_owner():
         "trade_rl.simulation.product_accounts.isolated",
         "trade_rl.simulation.product_accounts.isolated_event",
         "trade_rl.simulation.product_accounts.event_tape",
+        "trade_rl.risk.pretrade",
     } <= collect_imports(session)
     for path in (directory / "isolated.py", directory / "isolated_event.py", session):
         assert not any(

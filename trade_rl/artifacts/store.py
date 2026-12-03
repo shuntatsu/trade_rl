@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -13,6 +12,7 @@ from trade_rl.artifacts.atomic_pointer import (
     AtomicReplaceDurabilityError,
     atomic_replace_bytes,
 )
+from trade_rl.artifacts.atomic_write import atomic_rename_directory
 from trade_rl.artifacts.canonical import canonical_json_bytes
 
 _RUN_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -39,12 +39,8 @@ def _atomic_write(path: Path, payload: bytes) -> None:
 
 
 def _replace_directory(source: Path, destination: Path) -> None:
-    try:
-        os.replace(source, destination)
-    except PermissionError:
-        if os.name != "nt":
-            raise
-        shutil.move(str(source), str(destination))
+    # Run, failed-run and rollback destinations are all write-once names.
+    atomic_rename_directory(source, destination)
 
 
 class ArtifactStore:

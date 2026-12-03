@@ -314,26 +314,27 @@ def write_supervisor_heartbeat(
     return True
 
 
-def _positive_supervisor_seconds(value: object, *, field: str) -> float:
-    """Accept native finite positive timing values, without coercing strings or bool."""
+def _supervisor_seconds(
+    value: object, *, field: str, allow_zero: bool = False
+) -> float:
+    """Accept native finite timing values, without coercing strings or bool."""
+    bound = "non-negative" if allow_zero else "positive"
     if type(value) is not int and type(value) is not float:
-        raise ValueError(f"{field} must be a finite positive number")
+        raise ValueError(f"{field} must be a finite {bound} number")
     try:
         seconds = float(value)
     except OverflowError as error:
-        raise ValueError(f"{field} must be a finite positive number") from error
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{field} must be a finite positive number")
+        raise ValueError(f"{field} must be a finite {bound} number") from error
+    if not math.isfinite(seconds) or seconds < 0 or (seconds == 0 and not allow_zero):
+        raise ValueError(f"{field} must be a finite {bound} number")
     return seconds
 
 
 def _supervisor_timing(
     startup_grace_seconds: object, poll_seconds: object
 ) -> tuple[float, float]:
-    grace = _positive_supervisor_seconds(
-        startup_grace_seconds, field="startup_grace_seconds"
-    )
-    poll = _positive_supervisor_seconds(poll_seconds, field="poll_seconds")
+    grace = _supervisor_seconds(startup_grace_seconds, field="startup_grace_seconds")
+    poll = _supervisor_seconds(poll_seconds, field="poll_seconds")
     if grace > MAXIMUM_STARTUP_GRACE_SECONDS:
         raise ValueError("startup grace exceeds the bounded maximum")
     if not math.isfinite(3 * poll):
@@ -734,11 +735,12 @@ class WatchdogPolicy:
             "restart_margin_seconds",
             "terminate_grace_seconds",
         ):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not value > 0:
-                raise ValueError(f"{name} must be positive")
-        if self.restart_delay_seconds < 0 or self.max_restarts < 0:
-            raise ValueError("restart settings must not be negative")
+            _supervisor_seconds(getattr(self, name), field=name)
+        _supervisor_seconds(
+            self.restart_delay_seconds, field="restart_delay_seconds", allow_zero=True
+        )
+        if type(self.max_restarts) is not int or self.max_restarts < 0:
+            raise ValueError("max_restarts must be a non-negative integer")
 
 
 def supervise_collector(

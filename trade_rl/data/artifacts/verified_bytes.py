@@ -60,7 +60,7 @@ def load_dataset_from_verified_bytes(
     if actual_digest != artifact_digest:
         raise ValueError("dataset manifest digest mismatch")
     artifact_schema = manifest.get("schema_version")
-    if artifact_schema not in {
+    if type(artifact_schema) is not str or artifact_schema not in {
         DATASET_ARTIFACT_SCHEMA,
         DATASET_ARTIFACT_SCHEMA_V4,
         DATASET_ARTIFACT_SCHEMA_V5,

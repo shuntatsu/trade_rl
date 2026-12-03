@@ -208,3 +208,30 @@ def test_supervisor_accepts_native_integer_timing_and_grace_boundary(tmp_path):
     assert heartbeat.startup_grace_seconds == 900.0
     assert heartbeat.poll_seconds == 5.0
     assert watchdog.WatchdogPolicy(startup_grace_seconds=900, poll_seconds=5)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "stale_seconds",
+        "restart_margin_seconds",
+        "terminate_grace_seconds",
+        "restart_delay_seconds",
+    ],
+)
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), True, "5", 10**400])
+def test_policy_rejects_nonfinite_or_nonnative_other_intervals(field, value):
+    with pytest.raises(ValueError, match="finite|positive|negative"):
+        watchdog.WatchdogPolicy(**{field: value})
+
+
+@pytest.mark.parametrize("value", [True, 0.5, float("inf"), float("nan"), "5"])
+def test_policy_requires_native_nonnegative_restart_count(value):
+    with pytest.raises(ValueError, match="integer|negative"):
+        watchdog.WatchdogPolicy(max_restarts=value)
+
+
+def test_policy_accepts_zero_restart_delay_and_count():
+    policy = watchdog.WatchdogPolicy(restart_delay_seconds=0, max_restarts=0)
+    assert policy.restart_delay_seconds == 0
+    assert policy.max_restarts == 0

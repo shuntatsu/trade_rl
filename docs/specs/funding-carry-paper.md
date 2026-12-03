@@ -499,6 +499,9 @@ which is created exclusively so the first recorded cause is kept:
   PID, finite positive numeric startup grace and poll intervals, grace at most
   900 s, and a finite three-times-poll freshness window. Unusable status cannot
   defer a stale check; the supervisor policy uses the same timing validation.
+  Its stale, restart-margin and termination-grace intervals must also be finite
+  positive numbers, restart delay a finite non-negative number and maximum
+  restart count a non-negative integer.
   `check` exit codes: 0 healthy (including `not_started`,
   `running`, `relaunch_in_progress` and a terminal state); 3 a failure marker exists
   or was just written (`halted`, `failed_stale`, `failed_never_started`); 5 unhealthy

@@ -37,6 +37,7 @@ from trade_rl.simulation.product_accounts._values import (
     roster,
     rows,
 )
+from trade_rl.simulation.product_accounts.collateral import CollateralMarketObservation
 from trade_rl.simulation.product_accounts.futures import FuturesAccount, FuturesPosition
 from trade_rl.simulation.product_accounts.hyperliquid import (
     HOUR_NS,
@@ -116,11 +117,16 @@ class FuturesMarginSnapshot:
     reserved_initial_quote: Fraction
     reserved_fee_quote: Fraction
     strict_below_maintenance: bool = False
+    maintenance_equity_quote: Fraction | None = None
 
     def __post_init__(self) -> None:
         if type(self.strict_below_maintenance) is not bool:
             raise ValueError("maintenance boundary flag must be boolean")
         amount(self.equity_quote, "margin equity")
+        if self.maintenance_equity_quote is not None:
+            amount(self.maintenance_equity_quote, "maintenance equity")
+            if self.maintenance_equity_quote < self.equity_quote:
+                raise ValueError("maintenance equity below initial margin equity")
         for name in (
             "gross_notional_quote",
             "position_initial_quote",
@@ -161,11 +167,19 @@ class FuturesMarginSnapshot:
         )
 
     @property
+    def maintenance_equity(self) -> Fraction:
+        return (
+            self.equity_quote
+            if self.maintenance_equity_quote is None
+            else self.maintenance_equity_quote
+        )
+
+    @property
     def maintenance_breached(self) -> bool:
         return self.gross_notional_quote > 0 and (
-            self.equity_quote < self.maintenance_quote
+            self.maintenance_equity < self.maintenance_quote
             if self.strict_below_maintenance
-            else self.equity_quote <= self.maintenance_quote
+            else self.maintenance_equity <= self.maintenance_quote
         )
 
     @property
@@ -225,6 +239,18 @@ class FuturesMarginAccount:
         require_sha256(self.dataset_id, field="dataset ID")
         revision(self.mark_index)
         self._require_schedule()
+        if self.account.collateral is not None:
+            if self.hyperliquid_rules is not None:
+                raise ValueError(
+                    "standard Hyperliquid rejects generic multi-collateral mode"
+                )
+            if (
+                self.account.collateral.policy.dataset_id != self.dataset_id
+                or self.account.collateral.observation.index != self.mark_index
+            ):
+                raise ValueError(
+                    "collateral Dataset or mark index differs from margin state"
+                )
         if self.account.collateral_scope is not None and self.hyperliquid_rules is None:
             raise ValueError(
                 "scoped futures reservations require native Hyperliquid rules"
@@ -519,6 +545,11 @@ class FuturesMarginAccount:
                 reservation_semantics="progressive_marginal_opening_notional_plus_fee_no_unfilled_close_credit",
                 fill_mark_semantics="current_explicit_mark_time_and_actual_price",
             )
+        if self.account.collateral is not None:
+            payload["collateral_policy_digest"] = self.account.collateral.policy.digest
+            payload["collateral_margin_semantics"] = (
+                "local_owned_collateral_dual_margin_v1"
+            )
         return content_digest(payload)
 
     def _position_requirements(
@@ -605,13 +636,27 @@ class FuturesMarginAccount:
                 )
             fees += abs(signed_notional) * reservation.fee_rate_ceiling
         return FuturesMarginSnapshot(
-            self.account.equity_quote,
+            self.account.initial_margin_equity_quote,
             gross,
             initial,
             maintenance,
             reserved,
             fees,
             strict_below_maintenance=self.hyperliquid_rules is not None,
+            maintenance_equity_quote=None
+            if self.account.collateral is None
+            else self.account.maintenance_margin_equity_quote,
+        )
+
+    @property
+    def cash_settled(self) -> bool:
+        """Financial state only; no proof that a replay reached its endpoint."""
+        inventory = self.account.collateral
+        return (
+            self.account.wallet_quote >= ZERO
+            and not any(p.quantity for p in self.account.positions)
+            and not self.order_book.active_orders
+            and (inventory is None or not any(inventory.quantities))
         )
 
     def reserve(
@@ -697,6 +742,8 @@ class FuturesMarginAccount:
         *,
         processing_index: int,
         mark_time_ns: int | None = None,
+        collateral_observation: CollateralMarketObservation | None = None,
+        expected_collateral_digest: str | None = None,
     ) -> FuturesMarginAccount:
         if revision(processing_index) <= self.mark_index:
             raise ValueError("new mark index must advance")
@@ -720,7 +767,18 @@ class FuturesMarginAccount:
                 raise ValueError("missing hourly funding before mark advance")
             if mark_time_ns > (current // HOUR_NS + 1) * HOUR_NS:
                 raise ValueError("cannot skip an hourly funding boundary")
-        account = self.account.mark(marks)
+        if collateral_observation is not None and (
+            type(collateral_observation) is not CollateralMarketObservation
+            or collateral_observation.index != processing_index
+        ):
+            raise ValueError(
+                "collateral observation index differs from processing mark"
+            )
+        account = self.account.mark(
+            marks,
+            collateral_observation=collateral_observation,
+            expected_collateral_digest=expected_collateral_digest,
+        )
         book = self.order_book
         expired = set()
         for order in book.active_orders:

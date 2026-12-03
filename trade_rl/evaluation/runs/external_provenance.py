@@ -247,8 +247,11 @@ def _verify_wheel(source: ExternalPackageInput) -> None:
                         raise ValueError("wheel file outside reviewed roster")
                     if info.file_size != expected.size_bytes:
                         raise ValueError("wheel source size mismatch")
-                    with wheel.open(info) as handle:
-                        raw = handle.read(expected.size_bytes + 1)
+                    try:
+                        with wheel.open(info) as handle:
+                            raw = handle.read(expected.size_bytes + 1)
+                    except NotImplementedError as exc:
+                        raise ValueError("unsupported wheel compression") from exc
                     if (
                         len(raw) != expected.size_bytes
                         or sha256(raw).hexdigest() != expected.sha256

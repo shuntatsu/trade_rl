@@ -145,3 +145,27 @@ def test_wrong_loader_path_is_not_accepted(source, monkeypatch):
     monkeypatch.setattr(module, "__loader__", loader)
     with pytest.raises(ValueError):
         verify(source)
+
+
+@pytest.mark.parametrize(
+    ("owner", "attribute"),
+    [
+        ("spec", "loader"),
+        ("spec", "name"),
+        ("spec", "origin"),
+        ("spec", "submodule_search_locations"),
+        ("loader", "name"),
+        ("loader", "path"),
+    ],
+)
+def test_incomplete_native_import_metadata_refused(
+    source, monkeypatch, owner, attribute
+):
+    before = verify(source)
+    module = sys.modules[source.pin.package + ".policy"]
+    target = module.__spec__ if owner == "spec" else module.__loader__
+    with monkeypatch.context() as patch:
+        patch.delattr(target, attribute)
+        with pytest.raises(ValueError, match="loaded module"):
+            verify(source)
+    assert verify(source, expected_observation_digest=before.digest) == before

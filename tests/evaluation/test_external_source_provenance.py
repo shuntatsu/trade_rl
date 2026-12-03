@@ -305,3 +305,32 @@ def test_wheel_must_have_single_complete_metadata_roster(inputs):
     )
     with pytest.raises(ValueError, match="metadata roster"):
         _verify(core, altered)
+
+
+def test_unsupported_wheel_source_compression_is_invalid_archive(inputs):
+    core, research = inputs
+    original = research.wheel.read_bytes()
+    raw = bytearray(original)
+    # Change the actual local and central ZIP method for the first pinned
+    # package member. Preserve its size, filename, CRC and all other members.
+    with zipfile.ZipFile(research.wheel) as wheel:
+        member = wheel.getinfo("research_test/__init__.py")
+        central = wheel.start_dir
+        assert wheel.infolist()[0] == member
+    assert raw[member.header_offset : member.header_offset + 4] == b"PK\x03\x04"
+    assert raw[central : central + 4] == b"PK\x01\x02"
+    raw[member.header_offset + 8 : member.header_offset + 10] = (99).to_bytes(
+        2, "little"
+    )
+    raw[central + 10 : central + 12] = (99).to_bytes(2, "little")
+    research.wheel.write_bytes(raw)
+    altered = replace(
+        research,
+        pin=replace(research.pin, wheel_sha256=_hash(raw), wheel_size_bytes=len(raw)),
+    )
+    with pytest.raises(ValueError, match="unsupported wheel compression") as caught:
+        _verify(core, altered)
+    assert isinstance(caught.value.__cause__, NotImplementedError)
+    assert research.wheel.read_bytes() == raw
+    research.wheel.write_bytes(original)
+    assert _verify(core, research).research == research.pin

@@ -1319,3 +1319,33 @@ def test_external_clearing_reuses_native_owners_without_automatic_learning_route
             )
             for module in collect_imports(path)
         )
+
+
+def test_clearing_registry_persists_only_native_replayed_batch_transitions():
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    registry = PACKAGE / "evaluation" / "clearing_registry.py"
+    assert {
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.credit_clearing",
+    } <= collect_imports(batch)
+    assert "sqlite3" not in collect_imports(batch)
+    assert {
+        "sqlite3",
+        "trade_rl.simulation.stateful.clearing_batch",
+        "trade_rl.artifacts.canonical",
+    } <= collect_imports(registry)
+    assert not any(
+        within_module(module, prefix)
+        for module in collect_imports(registry)
+        for prefix in (
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.integrations",
+            "trade_rl.strategies",
+            "torch",
+            "stable_baselines3",
+        )
+    )
+    assert not _offenders(
+        PACKAGE / "strategies", ("trade_rl.simulation.stateful.clearing_batch",)
+    )

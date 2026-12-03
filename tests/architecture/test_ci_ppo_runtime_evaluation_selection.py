@@ -234,7 +234,8 @@ def test_ppo_runtime_requires_joint_allocation_actual_ppo_and_study():
         "test_real_joint_fit_refuses_unsettled_new_collateral_and_preserves_receipt",
         "test_joint_source_drift_and_resealed_allocation_journal",
         "test_real_joint_allocation_seed_study_and_reverification",
+        "test_joint_cpu_tensor_action_bridge_retains_strict_mask_boundary",
     ):
         assert f'"{case}"' in job
-    assert "assert len(joint) == 5" in job
+    assert "assert len(joint) == 6" in job
     assert '("skipped", "failure", "error")' in job

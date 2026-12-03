@@ -590,3 +590,25 @@ def test_real_joint_allocation_seed_study_and_reverification(tmp_path):
         )
         == result
     )
+
+
+def test_joint_cpu_tensor_action_bridge_retains_strict_mask_boundary():
+    torch = pytest.importorskip("torch")
+    env = _env()
+    native = torch.tensor([[3, 2, 0]], dtype=torch.int64, device="cpu").numpy()[0]
+    assert env.decode_action(native) == (3, 2, 0)
+    assert env.decode_action(native.copy()) == (3, 2, 0)
+    env.reset()
+    before = env.episode.digest
+    with pytest.raises(ValueError, match="masked"):
+        env.step(np.ma.array(native, mask=[False, True, False]))
+    with pytest.raises(ValueError, match="opaque"):
+        env.step(
+            np.lib.stride_tricks.as_strided(
+                np.array([0, 0, 0]), shape=(3,), strides=(0,)
+            )
+        )
+    assert env.episode.digest == before
+    obs, reward, done, truncated, info = env.step(native)
+    assert env.observation_space.contains(obs)
+    assert info["step_receipt"]["allocation"]["requested_weights"] == ["1/5", None]

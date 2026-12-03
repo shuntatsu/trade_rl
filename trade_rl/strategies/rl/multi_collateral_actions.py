@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from fractions import Fraction
+
+import numpy as np
 
 from trade_rl._array_snapshot import checked_array_input
 from trade_rl.simulation.product_accounts._values import ZERO, amount, symbol
@@ -74,15 +77,45 @@ def joint_action_counts(
     return grid.action_counts + (() if allocation is None else allocation.action_counts)
 
 
+def _joint_action_snapshot(action: object) -> object:
+    """Admit the known SB3 CPU Tensor->ndarray bridge, not opaque array owners."""
+    if type(action) is np.ndarray and action.dtype.kind in "iu":
+        owner: object = action.base
+        # Only exact native ndarray links may lead to the known Tensor owner.
+        while type(owner) is np.ndarray:
+            owner = owner.base
+        torch = sys.modules.get("torch")
+        tensor_type = None if torch is None else getattr(torch, "Tensor", None)
+        if torch is not None and tensor_type is not None and type(owner) is tensor_type:
+            if (
+                getattr(owner, "device").type != "cpu"
+                or getattr(owner, "layout") != getattr(torch, "strided")
+                or getattr(owner, "dtype")
+                not in (
+                    getattr(torch, "int8"),
+                    getattr(torch, "uint8"),
+                    getattr(torch, "int16"),
+                    getattr(torch, "int32"),
+                    getattr(torch, "int64"),
+                )
+                or getattr(owner, "element_size")() != action.dtype.itemsize
+            ):
+                raise ValueError("joint allocation action requires CPU strided tensor")
+            # Tensor storage is a supported native integer source, not an
+            # arbitrary array-conversion protocol. Snapshot once before decode.
+            return action.copy()
+    return checked_array_input(
+        action, field_name="joint allocation action", allow_object_arrays=False
+    )
+
+
 def decode_joint_action(
     action: object,
     grid: ExposureActionGrid,
     allocation: CollateralAllocationActionGrid | None,
 ) -> tuple[int, ...]:
     if allocation is not None:
-        action = checked_array_input(
-            action, field_name="joint allocation action", allow_object_arrays=False
-        )
+        action = _joint_action_snapshot(action)
     return _decode_action_counts(action, joint_action_counts(grid, allocation))
 
 

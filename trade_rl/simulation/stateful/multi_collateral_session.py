@@ -145,6 +145,11 @@ class MultiCollateralSession:
         return self._tape.events[self.state.mark_index - self._tape.events[0].index]
 
     @property
+    def event_window(self) -> tuple[int, int]:
+        """Inclusive absolute observed index window."""
+        return self._tape.events[0].index, self._tape.events[-1].index
+
+    @property
     def at_end(self) -> bool:
         return self.state.mark_index == self._tape.events[-1].index
 

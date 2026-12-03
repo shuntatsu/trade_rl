@@ -872,3 +872,33 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
                 "stable_baselines3",
             )
         )
+
+
+def test_multi_collateral_episode_and_gym_reuse_native_cursor():
+    episode = PACKAGE / "simulation" / "stateful" / "multi_collateral_episode.py"
+    env = PACKAGE / "strategies" / "rl" / "multi_collateral_env.py"
+    assert "trade_rl.simulation.stateful.multi_collateral_session" in collect_imports(
+        episode
+    )
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_episode",
+        "trade_rl.strategies.portfolio_policy_codec",
+    } <= collect_imports(env)
+    for path in (episode, env):
+        assert not any(
+            within_module(name, prefix)
+            for name in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    assert not any(
+        within_module(name, prefix)
+        for name in collect_imports(episode)
+        for prefix in ("gymnasium", "trade_rl.strategies")
+    )

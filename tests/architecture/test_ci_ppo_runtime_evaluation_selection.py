@@ -93,3 +93,14 @@ def test_ppo_runtime_requires_actual_credit_experiment_and_failure():
     assert '"test_real_failed_child_prefix_is_retained_without_selection"' in job
     assert "assert len(credit_experiment) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_dynamic_credit_bundle():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/test_credit_dynamic_published.py" in job
+    assert '"test_credit_dynamic_published"' in job
+    assert '"test_real_dynamic_credit_published_ppo_bundle_and_replay"' in job
+    assert "assert len(dynamic_credit) == 1" in job
+    assert "dynamic_credit[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

@@ -135,3 +135,76 @@ def test_supervisor_does_not_hide_unexpected_reader_failure(tmp_path, monkeypatc
     _assert_supervisor_valid(tmp_path)
     path.unlink()
     assert watchdog.read_supervisor_heartbeat(tmp_path, DIGEST) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "token"),
+    [
+        ("pid", "1e400"),
+        ("pid", "-1e400"),
+        ("pid", "true"),
+        ("pid", "1.5"),
+        ("pid", "0"),
+        ("pid", "-1"),
+        ("pid", '"123"'),
+        ("poll_seconds", "1e400"),
+        ("poll_seconds", "1e308"),
+        ("poll_seconds", "NaN"),
+        ("poll_seconds", "true"),
+        ("poll_seconds", "0"),
+        ("poll_seconds", "-5"),
+        ("poll_seconds", '"5"'),
+        ("poll_seconds", "1" + "0" * 400),
+        ("startup_grace_seconds", "1e400"),
+        ("startup_grace_seconds", "NaN"),
+        ("startup_grace_seconds", "true"),
+        ("startup_grace_seconds", "0"),
+        ("startup_grace_seconds", "-1"),
+        ("startup_grace_seconds", '"300"'),
+        ("startup_grace_seconds", "901"),
+    ],
+)
+def test_supervisor_rejects_invalid_numeric_fields(tmp_path, field, token):
+    original = _supervisor_bytes(tmp_path)
+    path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    record = json.loads(original)
+    record[field] = "invalid_numeric_token"
+    invalid = json.dumps(record).replace('"invalid_numeric_token"', token).encode()
+    path.write_bytes(invalid)
+    assert watchdog.read_supervisor_heartbeat(tmp_path, DIGEST) is None
+    assert path.read_bytes() == invalid
+    path.write_bytes(original)
+    _assert_supervisor_valid(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("poll_seconds", float("inf")),
+        ("poll_seconds", 1e308),
+        ("poll_seconds", 10**400),
+        ("poll_seconds", float("nan")),
+        ("poll_seconds", True),
+        ("poll_seconds", "5"),
+        ("startup_grace_seconds", float("inf")),
+        ("startup_grace_seconds", float("nan")),
+        ("startup_grace_seconds", True),
+        ("startup_grace_seconds", "300"),
+    ],
+)
+def test_watchdog_policy_rejects_invalid_supervisor_timing(field, value):
+    with pytest.raises(ValueError, match="finite|positive|grace"):
+        watchdog.WatchdogPolicy(**{field: value})
+
+
+def test_supervisor_accepts_native_integer_timing_and_grace_boundary(tmp_path):
+    original = _supervisor_bytes(tmp_path)
+    path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    record = json.loads(original)
+    record.update(startup_grace_seconds=900, poll_seconds=5)
+    path.write_text(json.dumps(record))
+    heartbeat = watchdog.read_supervisor_heartbeat(tmp_path, DIGEST)
+    assert heartbeat is not None
+    assert heartbeat.startup_grace_seconds == 900.0
+    assert heartbeat.poll_seconds == 5.0
+    assert watchdog.WatchdogPolicy(startup_grace_seconds=900, poll_seconds=5)

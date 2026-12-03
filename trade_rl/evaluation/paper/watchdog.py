@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -313,6 +314,33 @@ def write_supervisor_heartbeat(
     return True
 
 
+def _positive_supervisor_seconds(value: object, *, field: str) -> float:
+    """Accept native finite positive timing values, without coercing strings or bool."""
+    if type(value) is not int and type(value) is not float:
+        raise ValueError(f"{field} must be a finite positive number")
+    try:
+        seconds = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{field} must be a finite positive number") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{field} must be a finite positive number")
+    return seconds
+
+
+def _supervisor_timing(
+    startup_grace_seconds: object, poll_seconds: object
+) -> tuple[float, float]:
+    grace = _positive_supervisor_seconds(
+        startup_grace_seconds, field="startup_grace_seconds"
+    )
+    poll = _positive_supervisor_seconds(poll_seconds, field="poll_seconds")
+    if grace > MAXIMUM_STARTUP_GRACE_SECONDS:
+        raise ValueError("startup grace exceeds the bounded maximum")
+    if not math.isfinite(3 * poll):
+        raise ValueError("poll_seconds must yield a finite freshness window")
+    return grace, poll
+
+
 def read_supervisor_heartbeat(
     root: Path, protocol_sha256: str
 ) -> SupervisorHeartbeat | None:
@@ -328,14 +356,20 @@ def read_supervisor_heartbeat(
             or record["state"] not in {"launching", "monitoring", "stopped"}
         ):
             return None
+        pid = record["pid"]
+        if type(pid) is not int or pid <= 0:
+            return None
+        grace, poll = _supervisor_timing(
+            record["startup_grace_seconds"], record["poll_seconds"]
+        )
         launched = record["child_launched_at"]
         return SupervisorHeartbeat(
             state=record["state"],
-            pid=int(record["pid"]),
+            pid=pid,
             written_at=timestamp(record["written_at"]),
             child_launched_at=None if launched is None else timestamp(launched),
-            startup_grace_seconds=float(record["startup_grace_seconds"]),
-            poll_seconds=float(record["poll_seconds"]),
+            startup_grace_seconds=grace,
+            poll_seconds=poll,
         )
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
@@ -694,10 +728,9 @@ class WatchdogPolicy:
     terminate_grace_seconds: float = 10.0
 
     def __post_init__(self) -> None:
+        _supervisor_timing(self.startup_grace_seconds, self.poll_seconds)
         for name in (
-            "poll_seconds",
             "stale_seconds",
-            "startup_grace_seconds",
             "restart_margin_seconds",
             "terminate_grace_seconds",
         ):
@@ -706,8 +739,6 @@ class WatchdogPolicy:
                 raise ValueError(f"{name} must be positive")
         if self.restart_delay_seconds < 0 or self.max_restarts < 0:
             raise ValueError("restart settings must not be negative")
-        if self.startup_grace_seconds > MAXIMUM_STARTUP_GRACE_SECONDS:
-            raise ValueError("startup grace exceeds the bounded maximum")
 
 
 def supervise_collector(

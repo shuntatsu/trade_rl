@@ -33,6 +33,9 @@ from trade_rl.simulation.product_accounts._values import (
     roster,
     rows,
 )
+from trade_rl.simulation.product_accounts.credit_borrowing import (
+    CreditBorrowingObservation,
+)
 from trade_rl.simulation.product_accounts.credit_margin import (
     CreditAdmissionError,
     CreditMarginAccount,
@@ -218,6 +221,11 @@ class CreditOrderAccount:
             raise ValueError("credit order account requires a native dataset ID")
         require_sha256(self.dataset_id, field="credit order dataset ID")
         revision(self.mark_index)
+        if (
+            self.credit.borrowing is not None
+            and self.credit.borrowing.index != self.mark_index
+        ):
+            raise ValueError("credit borrowing observation differs from current mark")
         roster(
             self.reservations,
             CreditReservation,
@@ -373,7 +381,9 @@ class CreditOrderAccount:
             required[debit_index] = amount(
                 required[debit_index] + debit, "reserved asset units"
             )
-            if not reservation.auto_borrow:
+            if not reservation.auto_borrow or not self.credit.borrowing_allowed(
+                balances[index].asset, q
+            ):
                 cash_only[debit_index] = amount(
                     cash_only[debit_index] + debit, "cash-only reserve"
                 )
@@ -412,6 +422,15 @@ class CreditOrderAccount:
                 for debt, cap in zip(debts, policy.limits, strict=True)
             )
             and liability <= policy.max_debt_to_equity * equity
+            and (
+                self.credit.borrowing is None
+                or all(
+                    extra <= cap
+                    for extra, cap in zip(
+                        prospective, self.credit.borrow_headroom_units, strict=True
+                    )
+                )
+            )
         )
         return CreditReservationSnapshot(
             tuple(required),
@@ -496,7 +515,11 @@ class CreditOrderAccount:
         )
 
     def mark(
-        self, marks: tuple[Fraction, ...], *, processing_index: int
+        self,
+        marks: tuple[Fraction, ...],
+        *,
+        processing_index: int,
+        borrowing: CreditBorrowingObservation | None = None,
     ) -> CreditOrderAccount:
         if revision(processing_index) <= self.mark_index:
             raise ValueError("credit mark index must advance")
@@ -519,7 +542,7 @@ class CreditOrderAccount:
                 expired.add(order.order_id)
         return replace(
             self,
-            credit=self.credit.mark(marks),
+            credit=self.credit.mark(marks, borrowing=borrowing),
             mark_index=processing_index,
             order_book=book,
             accrued_assets=(),
@@ -714,7 +737,9 @@ class CreditOrderAccount:
 
     def payload(self) -> dict[str, object]:
         return {
-            "schema": _SCHEMA,
+            "schema": _SCHEMA
+            if self.credit.borrowing is None
+            else "local_cash_credit_dynamic_order_account_v1",
             "dataset_id": self.dataset_id,
             "mark_index": self.mark_index,
             "policy_digest": self.policy_digest,
@@ -758,7 +783,8 @@ class CreditOrderAccount:
         )
         if (
             type(p["schema"]) is not str
-            or p["schema"] != _SCHEMA
+            or p["schema"]
+            not in (_SCHEMA, "local_cash_credit_dynamic_order_account_v1")
             or type(expected_policy_digest) is not str
         ):
             raise ValueError("unsupported credit order account schema or policy")

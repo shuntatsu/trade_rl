@@ -148,24 +148,92 @@ def test_wrong_loader_path_is_not_accepted(source, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("owner", "attribute"),
+    ("owner", "attribute", "message"),
     [
-        ("spec", "loader"),
-        ("spec", "name"),
-        ("spec", "origin"),
-        ("spec", "submodule_search_locations"),
-        ("loader", "name"),
-        ("loader", "path"),
+        ("spec", "loader", "loaded module has incomplete import spec metadata"),
+        ("spec", "name", "loaded module has incomplete import spec metadata"),
+        ("spec", "origin", "loaded module has incomplete import spec metadata"),
+        (
+            "spec",
+            "submodule_search_locations",
+            "loaded module has incomplete import spec metadata",
+        ),
+        ("loader", "name", "loaded module has incomplete source loader metadata"),
+        ("loader", "path", "loaded module has incomplete source loader metadata"),
     ],
 )
+@pytest.mark.parametrize("suffix", ["", ".policy"])
 def test_incomplete_native_import_metadata_refused(
-    source, monkeypatch, owner, attribute
+    source, monkeypatch, owner, attribute, message, suffix
 ):
     before = verify(source)
-    module = sys.modules[source.pin.package + ".policy"]
+    module = sys.modules[source.pin.package + suffix]
     target = module.__spec__ if owner == "spec" else module.__loader__
     with monkeypatch.context() as patch:
         patch.delattr(target, attribute)
-        with pytest.raises(ValueError, match="loaded module"):
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            verify(source)
+    assert verify(source, expected_observation_digest=before.digest) == before
+
+
+@pytest.mark.parametrize("value", [None, ""])
+@pytest.mark.parametrize("suffix", ["", ".policy"])
+@pytest.mark.parametrize(
+    ("owner", "attribute", "message"),
+    [
+        ("module", "__spec__", "loaded module is not a regular source import"),
+        (
+            "module",
+            "__loader__",
+            "loaded module origin differs from the pinned package",
+        ),
+        ("spec", "loader", "loaded module is not a regular source import"),
+        ("spec", "name", "loaded module origin differs from the pinned package"),
+        ("spec", "origin", "loaded module origin differs from the pinned package"),
+        ("loader", "name", "loaded module origin differs from the pinned package"),
+        ("loader", "path", "loaded module origin differs from the pinned package"),
+    ],
+)
+def test_invalid_native_import_metadata_values_refused(
+    source, monkeypatch, owner, attribute, message, suffix, value
+):
+    before = verify(source)
+    module = sys.modules[source.pin.package + suffix]
+    target = {
+        "module": module,
+        "spec": module.__spec__,
+        "loader": module.__loader__,
+    }[owner]
+    with monkeypatch.context() as patch:
+        patch.setattr(target, attribute, value)
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            verify(source)
+    assert verify(source, expected_observation_digest=before.digest) == before
+
+
+@pytest.mark.parametrize("value", [None, "", [], ["foreign"]])
+def test_invalid_package_search_locations_refused(source, monkeypatch, value):
+    before = verify(source)
+    package = sys.modules[source.pin.package]
+    with monkeypatch.context() as patch:
+        patch.setattr(package.__spec__, "submodule_search_locations", value)
+        with pytest.raises(
+            ValueError, match="^loaded package search path differs from its pin$"
+        ):
+            verify(source)
+    assert verify(source, expected_observation_digest=before.digest) == before
+
+
+@pytest.mark.parametrize("value", ["", [], ["foreign"]])
+def test_invalid_leaf_search_locations_refused(source, monkeypatch, value):
+    before = verify(source)
+    leaf = sys.modules[source.pin.package + ".policy"]
+    # None is required for a real non-package module, not a malformed value.
+    assert leaf.__spec__.submodule_search_locations is None
+    with monkeypatch.context() as patch:
+        patch.setattr(leaf.__spec__, "submodule_search_locations", value)
+        with pytest.raises(
+            ValueError, match="^loaded non-package module has package search paths$"
+        ):
             verify(source)
     assert verify(source, expected_observation_digest=before.digest) == before

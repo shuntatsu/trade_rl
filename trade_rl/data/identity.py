@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 import numpy as np
 
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+from trade_rl.data._array_owners import require_unmasked_array_owners
 
 MARKET_DATASET_IDENTITY_SCHEMA = "market_dataset_identity_v6"
 MARKET_DATASET_IDENTITY_SCHEMA_V7 = "market_dataset_identity_v7"
@@ -70,8 +71,10 @@ DATASET_ID_ARRAY_FIELDS_V7 = (
 def _update_digest_array(
     digest: "hashlib._Hash",
     name: str,
-    value: np.ndarray,
+    value: np.ndarray | memoryview,
 ) -> None:
+    if issubclass(type(value), np.ndarray) or type(value) is memoryview:
+        require_unmasked_array_owners(value, field_name="content identity array")
     array = np.ascontiguousarray(value)
     if array.dtype.hasobject:
         raise ValueError("content identity arrays must not contain object references")
@@ -104,9 +107,14 @@ def _update_digest_array(
 
 def content_and_arrays_digest(
     metadata: object,
-    arrays: Iterable[tuple[str, np.ndarray]],
+    arrays: Iterable[tuple[str, np.ndarray | memoryview]],
 ) -> str:
-    """Hash canonical metadata followed by named canonical array payloads."""
+    """Hash canonical metadata followed by named canonical array payloads.
+
+    Native ndarray and memoryview owner chains must not retain observable
+    missingness before conversion. Already discarded mask provenance cannot
+    be recovered; other existing coercions are not owner-chain admission.
+    """
 
     digest = hashlib.sha256(canonical_json_bytes(metadata))
     for name, array in arrays:

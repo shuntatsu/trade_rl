@@ -513,6 +513,8 @@ def _recheck(
         return "recheck-locked", "worktree was locked after planning"
     if entry.head != planned.head:
         return "recheck-head-changed", f"HEAD moved to {entry.head}"
+    if entry.branch != planned.branch:
+        return "recheck-branch-changed", "checkout branch or detached state changed"
     operation = _operation_in_progress(planned.path)
     if operation:
         return "recheck-operation-in-progress", f"git state present: {operation}"

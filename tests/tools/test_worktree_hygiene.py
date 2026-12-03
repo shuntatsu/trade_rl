@@ -395,6 +395,53 @@ def test_worktree_locked_or_moved_between_plan_and_apply_is_kept(env: Env) -> No
     assert locked.is_dir() and moved.is_dir()
 
 
+@pytest.mark.parametrize(
+    "before,after",
+    [("attached", "new-branch"), ("attached", "detached"), ("detached", "new-branch")],
+)
+def test_same_head_checkout_identity_change_is_kept(
+    env: Env, before: str, after: str
+) -> None:
+    wt = env.add("switch")
+    other = env.add("stable")
+    if before == "detached":
+        git(wt, "switch", "--detach")
+    env.age(wt)
+    env.age(other)
+    head = git(wt, "rev-parse", "HEAD")
+    original_branch = git(env.repo, "rev-parse", "refs/heads/feat/switch")
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert {d.worktree.path.name: d.action for d in decisions}["switch"] == wh.REMOVABLE
+
+    if after == "detached":
+        git(wt, "switch", "--detach")
+    else:
+        git(wt, "switch", "-c", "feat/active-new")
+    env.age(wt)
+    assert git(wt, "rev-parse", "HEAD") == head
+    assert not git(wt, "status", "--porcelain")
+    results = {
+        item.path.name: item
+        for item in wh.apply_removals(env.repo, decisions, delete_local_branches=True)
+    }
+
+    assert results["switch"].outcome == "kept"
+    assert results["switch"].reason == "recheck-branch-changed"
+    assert env.exists(wt)
+    assert git(wt, "rev-parse", "HEAD") == head
+    assert git(env.repo, "rev-parse", "refs/heads/feat/switch") == original_branch
+    assert git(wt, "branch", "--show-current") == (
+        "" if after == "detached" else "feat/active-new"
+    )
+    assert results["stable"].outcome == "removed"
+    assert not other.exists()
+
+
 def test_delete_local_branches_uses_safe_d(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:

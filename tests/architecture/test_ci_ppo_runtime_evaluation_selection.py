@@ -221,3 +221,20 @@ def test_ppo_runtime_requires_owned_collateral_risk_bundle():
     assert '"test_real_owned_collateral_risk_bundle_and_published_later_replay"' in job
     assert "assert len(owned_risk) == 1" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_joint_allocation_actual_ppo_and_study():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_multi_collateral_joint_allocation"' in job
+    for case in (
+        "test_real_joint_allocation_ppo_published_comparison[False]",
+        "test_real_joint_allocation_ppo_published_comparison[True]",
+        "test_real_joint_fit_refuses_unsettled_new_collateral_and_preserves_receipt",
+        "test_joint_source_drift_and_resealed_allocation_journal",
+        "test_real_joint_allocation_seed_study_and_reverification",
+    ):
+        assert f'"{case}"' in job
+    assert "assert len(joint) == 5" in job
+    assert '("skipped", "failure", "error")' in job

@@ -74,6 +74,8 @@ class CollateralAllocation:
     before_exposure: OwnedCollateralExposure
     after_exposure: OwnedCollateralExposure
     after: MultiCollateralSession
+    purchase_equity_floor: Fraction | None = None
+    clip_to_budget: bool = False
 
     @property
     def reward(self) -> Fraction:
@@ -84,7 +86,7 @@ class CollateralAllocation:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_owned_collateral_allocation_v1",
             "before_digest": self.before_digest,
             "config_digest": self.config_digest,
@@ -102,6 +104,15 @@ class CollateralAllocation:
             "after_digest": self.after.digest,
             "reward": str(self.reward),
         }
+        if self.purchase_equity_floor is not None or self.clip_to_budget:
+            payload.update(
+                schema="local_owned_collateral_allocation_v2",
+                purchase_equity_floor=None
+                if self.purchase_equity_floor is None
+                else str(self.purchase_equity_floor),
+                clip_to_budget=self.clip_to_budget,
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -113,12 +124,20 @@ def allocate_collateral(
     targets: CollateralTargets,
     *,
     config: CollateralAllocationConfig,
+    purchase_equity_floor: Fraction | None = None,
+    clip_to_budget: bool = False,
 ) -> CollateralAllocation:
     if (
         type(before) is not MultiCollateralSession
         or type(config) is not CollateralAllocationConfig
     ):
         raise ValueError("allocation requires native cursor and config")
+    if type(clip_to_budget) is not bool:
+        raise ValueError("allocation budget clipping must be boolean")
+    if purchase_equity_floor is not None:
+        amount(
+            purchase_equity_floor, "allocation purchase equity floor", nonnegative=True
+        )
     limits = before.policy.owned_collateral_risk
     if limits is None:
         raise ValueError("allocation requires pinned owned-collateral exposure policy")
@@ -172,7 +191,15 @@ def allocate_collateral(
         units.append(desired)
         counts.append(lots if delta >= ZERO else -lots)
     if sum(map(abs, counts)) > config.max_lots:
-        raise ValueError("collateral allocation lot search exceeds explicit bound")
+        if not clip_to_budget:
+            raise ValueError("collateral allocation lot search exceeds explicit bound")
+        remaining_budget = config.max_lots
+        for side in (-1, 1):
+            for i, count in enumerate(counts):
+                if count * side > 0:
+                    budget_lots = min(abs(count), remaining_budget)
+                    counts[i] = side * budget_lots
+                    remaining_budget -= budget_lots
     after = before
     conversions = []
     refusals = []
@@ -188,7 +215,13 @@ def allocate_collateral(
                 continue
             # Every attempt starts at the same immutable current account. A
             # failed candidate consumes neither cash nor observed capacity.
-            rejection = None
+            rejection: str | None = None
+            if (
+                purchase_equity_floor is not None
+                and after.state.account.equity_quote <= purchase_equity_floor
+            ):
+                refusals.append((name, "drawdown_stop"))
+                continue
             for n in range(count, 0, -1):
                 try:
                     candidate, result = after.convert(name, n * lot)
@@ -197,6 +230,13 @@ def allocate_collateral(
                         raise
                     rejection = error.code
                 else:
+                    if (
+                        purchase_equity_floor is not None
+                        and candidate.state.account.equity_quote
+                        <= purchase_equity_floor
+                    ):
+                        rejection = "drawdown_stop"
+                        continue
                     after = candidate
                     conversions.append(result)
                     break
@@ -223,6 +263,8 @@ def allocate_collateral(
         exposure,
         limits.exposure(after.state),
         after,
+        purchase_equity_floor,
+        clip_to_budget,
     )
     # Independently join the actual native receipts, fixed observed prices and
     # initial capital. No economic value is invented by target projection.
@@ -260,6 +302,8 @@ def verify_collateral_allocation(
     *,
     config: CollateralAllocationConfig,
     expected_digest: str,
+    purchase_equity_floor: Fraction | None = None,
+    clip_to_budget: bool = False,
 ) -> CollateralAllocation:
     _pin(expected_digest, "collateral allocation receipt")
     p = record(
@@ -279,7 +323,12 @@ def verify_collateral_allocation(
             "after_exposure",
             "after_digest",
             "reward",
-        },
+        }
+        | (
+            {"purchase_equity_floor", "clip_to_budget"}
+            if purchase_equity_floor is not None or clip_to_budget
+            else set()
+        ),
         field="collateral allocation",
     )
     if (
@@ -295,7 +344,12 @@ def verify_collateral_allocation(
                 "observation_digest",
             )
         )
-        or p["schema"] != "local_owned_collateral_allocation_v1"
+        or p["schema"]
+        != (
+            "local_owned_collateral_allocation_v2"
+            if purchase_equity_floor is not None or clip_to_budget
+            else "local_owned_collateral_allocation_v1"
+        )
         or p["before_digest"] != before.digest
         or p["config_digest"] != config.digest
         or p["policy_digest"] != before.policy.digest
@@ -312,6 +366,8 @@ def verify_collateral_allocation(
             for x in weights
         ),
         config=config,
+        purchase_equity_floor=purchase_equity_floor,
+        clip_to_budget=clip_to_budget,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

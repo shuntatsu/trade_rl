@@ -391,6 +391,11 @@ jobs:
           assert len(partition_experiment) == 3 and {case.attrib["name"] for case in partition_experiment} == partition_experiment_names, "partition Experiment actual PPO test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in partition_experiment), "partition Experiment actual PPO cases did not all pass"
           print("Partition seed Study and controlled Experiments: 4 passed, no skips")
+          joint_names = {"test_real_joint_allocation_ppo_published_comparison[False]", "test_real_joint_allocation_ppo_published_comparison[True]", "test_real_joint_fit_refuses_unsettled_new_collateral_and_preserves_receipt", "test_joint_source_drift_and_resealed_allocation_journal", "test_real_joint_allocation_seed_study_and_reverification"}
+          joint = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_joint_allocation" and case.attrib.get("name") in joint_names]
+          assert len(joint) == 5 and {case.attrib["name"] for case in joint} == joint_names, "joint allocation actual PPO evidence roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in joint), "joint allocation actual PPO tests did not all pass"
+          print("Joint collateral/futures PPO Bundle, comparison, failure and Study: 5 passed, no skips")
           multi_study = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_study" and case.attrib.get("name") == "test_real_multi_collateral_seed_study_preparation_run_and_reverification"]
           assert len(multi_study) == 1, "multi-collateral Study actual PPO test missing"
           assert not any(multi_study[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral Study actual PPO test did not pass"

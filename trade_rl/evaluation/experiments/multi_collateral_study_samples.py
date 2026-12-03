@@ -37,6 +37,11 @@ from trade_rl.simulation.stateful.multi_collateral_episode import (
 )
 from trade_rl.simulation.stateful.multi_collateral_session import MultiCollateralSession
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.multi_collateral_actions import (
+    CollateralAllocationActionGrid,
+    flat_derivatives_action,
+    joint_targets,
+)
 from trade_rl.strategies.rl.multi_collateral_replay import (
     _MAX_RECEIPT_BYTES,
     MultiCollateralPolicyReplay,
@@ -63,6 +68,7 @@ def multi_collateral_event_rewards(
     exposure_grid: ExposureActionGrid,
     expected_environment_digest: str,
     published_dataset_artifact_digest: str | None = None,
+    allocation_grid: CollateralAllocationActionGrid | None = None,
 ) -> tuple[Fraction, ...]:
     """Regenerate receipts from codes and reconcile marked equity by interval."""
     _pin(expected_environment_digest, "multi-collateral sample environment")
@@ -73,6 +79,14 @@ def multi_collateral_event_rewards(
         or type(config) is not MultiCollateralEpisodeConfig
         or type(exposure_grid) is not ExposureActionGrid
         or exposure_grid.symbols != policy.symbols
+        or (config.allocation is None) != (allocation_grid is None)
+        or (
+            allocation_grid is not None
+            and (
+                type(allocation_grid) is not CollateralAllocationActionGrid
+                or allocation_grid.assets != policy.collateral.symbols
+            )
+        )
     ):
         raise ValueError("multi-collateral sample context differs")
     _pin(replay.environment_digest, "multi-collateral replay environment")
@@ -149,14 +163,12 @@ def multi_collateral_event_rewards(
             or any(type(code) is not int for code in codes)
         ):
             raise ValueError("multi-collateral sample actor sequence differs")
-        decoded = exposure_grid.decode(codes)
-        targets = tuple(
-            None if code == 0 else row[code - 1]
-            for row, code in zip(exposure_grid.signed_targets, decoded, strict=True)
+        targets, collateral_targets = joint_targets(
+            codes, exposure_grid, allocation_grid
         )
         before_equity = equity
         subtotal_before = len(values)
-        step = episode.step(targets)
+        step = episode.step(targets, collateral_targets=collateral_targets)
         if (
             canonical_json_bytes(step.payload()) != raw
             or step.digest != digest
@@ -165,7 +177,21 @@ def multi_collateral_event_rewards(
             raise ValueError(
                 "multi-collateral sample receipt differs from native action replay"
             )
+        allocation_reward = ZERO
+        if step.allocation is not None:
+            if step.allocation.before_exposure.equity_quote != equity:
+                raise ValueError("joint sample allocation opening equity differs")
+            next_equity = step.allocation.after.state.account.equity_quote
+            allocation_reward = amount(
+                (next_equity - equity) / capital, "actor allocation interval reward"
+            )
+            if allocation_reward != step.allocation.reward:
+                raise ValueError("joint sample allocation reward differs")
+            equity = next_equity
         append_event(step.actor.event)
+        values[-1] = amount(
+            values[-1] + allocation_reward, "allocation-inclusive actor event reward"
+        )
         if step.terminal is not None:
             for row in step.terminal.steps:
                 for conversion in row.conversions:
@@ -265,6 +291,7 @@ def multi_collateral_seed_sample(
     exposure_grid: ExposureActionGrid,
     expected_environment_digest: str,
     published_dataset_artifact_digest: str | None = None,
+    allocation_grid: CollateralAllocationActionGrid | None = None,
 ) -> MultiCollateralSeedSample:
     contract_non_negative_int(seed, field="PPO seed")
     if seed > 2**32 - 1:
@@ -272,9 +299,13 @@ def multi_collateral_seed_sample(
     if (
         type(exposure_grid) is not ExposureActionGrid
         or type(baseline) is not MultiCollateralPolicyReplay
+        or (
+            allocation_grid is not None
+            and type(allocation_grid) is not CollateralAllocationActionGrid
+        )
     ):
         raise ValueError("multi-collateral sample requires native baseline and grid")
-    flat = tuple(row.index(0.0) + 1 for row in exposure_grid.signed_targets)
+    flat = flat_derivatives_action(exposure_grid, allocation_grid)
     # Explicit calls retain typed context and do not allow arbitrary raw data
     # from a receipt to select the account or risk policy.
     common = multi_collateral_event_rewards(
@@ -285,6 +316,7 @@ def multi_collateral_seed_sample(
         exposure_grid=exposure_grid,
         expected_environment_digest=expected_environment_digest,
         published_dataset_artifact_digest=published_dataset_artifact_digest,
+        allocation_grid=allocation_grid,
     )
     if baseline.manifest_digest is not None or any(
         codes != flat for codes in baseline.actions
@@ -298,6 +330,7 @@ def multi_collateral_seed_sample(
         exposure_grid=exposure_grid,
         expected_environment_digest=expected_environment_digest,
         published_dataset_artifact_digest=published_dataset_artifact_digest,
+        allocation_grid=allocation_grid,
     )
     return MultiCollateralSeedSample(
         seed,

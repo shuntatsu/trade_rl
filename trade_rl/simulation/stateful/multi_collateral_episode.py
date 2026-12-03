@@ -26,6 +26,13 @@ from trade_rl.simulation.product_accounts.collateral_event import (
 from trade_rl.simulation.product_accounts.collateral_tape import (
     MultiCollateralEventTape,
 )
+from trade_rl.simulation.quantities import exact_quantity
+from trade_rl.simulation.stateful.multi_collateral_allocation import (
+    CollateralAllocation,
+    CollateralAllocationConfig,
+    CollateralTargets,
+    allocate_collateral,
+)
 from trade_rl.simulation.stateful.multi_collateral_session import (
     MultiCollateralSession,
     MultiCollateralSettlement,
@@ -39,21 +46,34 @@ from trade_rl.simulation.stateful.multi_collateral_session import (
 class MultiCollateralEpisodeConfig:
     weights: MultiCollateralWeightConfig
     terminal_reserve_events: int
+    allocation: CollateralAllocationConfig | None = None
 
     def __post_init__(self) -> None:
         if (
             type(self.weights) is not MultiCollateralWeightConfig
             or type(self.terminal_reserve_events) is not int
             or self.terminal_reserve_events < 1
+            or (
+                self.allocation is not None
+                and type(self.allocation) is not CollateralAllocationConfig
+            )
         ):
             raise ValueError("invalid multi-collateral episode config")
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_episode_config_v1",
             "weights": self.weights.payload(),
             "terminal_reserve_events": self.terminal_reserve_events,
         }
+        if self.allocation is not None:
+            payload.update(
+                schema="local_multi_collateral_joint_episode_config_v1",
+                allocation=self.allocation.payload(),
+                allocation_clock="current_row_sell_buy_then_next_event_futures",
+                purchase_drawdown_gate="strict_floor_and_sticky_stop",
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -85,6 +105,25 @@ class MultiCollateralEpisode:
             or type(self.config) is not MultiCollateralEpisodeConfig
         ):
             raise ValueError("episode requires native cursor and config")
+        if self.config.allocation is not None:
+            inventory = self.session.state.account.collateral
+            if (
+                self.session.policy.owned_collateral_risk is None
+                or inventory is None
+                or len(self.config.allocation.lot_units) != len(inventory.quantities)
+            ):
+                raise ValueError(
+                    "joint allocation requires v4 policy and matching lot roster"
+                )
+            if not self.terminated and any(
+                (q / lot).denominator != 1
+                for q, lot in zip(
+                    inventory.quantities, self.config.allocation.lot_units, strict=True
+                )
+            ):
+                raise ValueError(
+                    "joint allocation inventory differs from declared lots"
+                )
         first, last = self.session.event_window
         stop = last - self.config.terminal_reserve_events
         if stop <= first:
@@ -177,25 +216,61 @@ class MultiCollateralEpisode:
             )
         )
 
-    def step(self, targets: WeightTargets) -> MultiCollateralEpisodeStep:
+    @property
+    def purchase_equity_floor(self) -> Fraction:
+        """Current exact floor for new collateral purchases, including sticky stop."""
+        if self.config.allocation is None:
+            raise ValueError("purchase floor requires joint allocation config")
+        stop = exact_quantity(float(self.config.weights.risk_config.drawdown_stop))
+        floor = self.peak_equity * (ONE - stop)
+        if self.max_drawdown >= stop:
+            floor = max(floor, self.session.state.account.equity_quote)
+        return amount(floor, "allocation purchase equity floor", nonnegative=True)
+
+    def step(
+        self,
+        targets: WeightTargets,
+        *,
+        collateral_targets: CollateralTargets | None = None,
+    ) -> MultiCollateralEpisodeStep:
         if self.terminated or self.remaining_actor_events <= 0:
             raise RuntimeError(
                 "multi-collateral episode is not accepting actor actions"
             )
         before_equity = self.session.state.account.equity_quote
         capital = self.session.state.account.initial_capital_quote
-        actor = self.session.step_weights(
-            targets, config=self.config.weights, drawdown=self.max_drawdown
+        session = self.session
+        peak, drawdown = self.peak_equity, self.max_drawdown
+        allocation = None
+        if (self.config.allocation is None) != (collateral_targets is None):
+            raise ValueError("joint allocation targets require matching episode config")
+        if self.config.allocation is not None and collateral_targets is not None:
+            allocation = allocate_collateral(
+                session,
+                collateral_targets,
+                config=self.config.allocation,
+                purchase_equity_floor=self.purchase_equity_floor,
+                clip_to_budget=True,
+            )
+            for conversion in allocation.conversions:
+                peak, drawdown = _observe_equity(
+                    conversion.after.account.equity_quote, peak, drawdown
+                )
+            session = allocation.after
+        allocation_insolvent = session.state.account.equity_quote <= ZERO
+        actor = session.step_weights(
+            targets, config=self.config.weights, drawdown=drawdown
         )
         session = actor.after
         peak, drawdown = _observe_equity(
-            session.state.account.equity_quote, self.peak_equity, self.max_drawdown
+            session.state.account.equity_quote, peak, drawdown
         )
         terminal = None
         stop = session.event_window[1] - self.config.terminal_reserve_events
         if (
             session.state.mark_index >= stop
             or session.state.account.equity_quote <= ZERO
+            or allocation_insolvent
         ):
             terminal = session.settle_terminal(
                 price_buffer_rate=self.config.weights.price_buffer_rate
@@ -219,15 +294,21 @@ class MultiCollateralEpisode:
             (session.state.account.equity_quote - before_equity) / capital,
             "episode fixed-capital reward",
         )
-        if reward != actor.reward + (ZERO if terminal is None else terminal.reward):
+        if reward != (
+            ZERO if allocation is None else allocation.reward
+        ) + actor.reward + (ZERO if terminal is None else terminal.reward):
             raise ValueError("episode rewards do not reconcile")
-        result = MultiCollateralEpisodeStep(self.digest, actor, terminal, after, reward)
+        result = MultiCollateralEpisodeStep(
+            self.digest, actor, terminal, after, reward, allocation
+        )
         _ = result.digest
         return result
 
     def payload(self) -> dict[str, object]:
         return {
-            "schema": "local_multi_collateral_episode_v1",
+            "schema": "local_multi_collateral_episode_v1"
+            if self.config.allocation is None
+            else "local_multi_collateral_joint_episode_v1",
             "config_digest": self.config.digest,
             "session": self.session.payload(),
             "session_digest": self.session.digest,
@@ -304,6 +385,7 @@ class MultiCollateralEpisodeStep:
     terminal: MultiCollateralSettlement | None
     after: MultiCollateralEpisode
     reward: Fraction
+    allocation: CollateralAllocation | None = None
 
     @property
     def terminated(self) -> bool:
@@ -318,7 +400,7 @@ class MultiCollateralEpisodeStep:
         return self.settlement_complete
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_episode_step_v1",
             "before_digest": self.before_digest,
             "actor": self.actor.payload(),
@@ -329,6 +411,12 @@ class MultiCollateralEpisodeStep:
             "settlement_complete": self.settlement_complete,
             "objective_endpoint_valid": self.objective_endpoint_valid,
         }
+        if self.allocation is not None:
+            payload.update(
+                schema="local_multi_collateral_joint_episode_step_v1",
+                allocation=self.allocation.payload(),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -350,7 +438,13 @@ def verify_multi_collateral_episode_step(
             "terminated",
             "settlement_complete",
             "objective_endpoint_valid",
-        },
+        }
+        | (
+            {"allocation"}
+            if type(before) is MultiCollateralEpisode
+            and before.config.allocation is not None
+            else set()
+        ),
         field="multi-collateral episode step",
     )
     if (
@@ -364,6 +458,18 @@ def verify_multi_collateral_episode_step(
     targets = actor.get("requested_weights")
     if type(targets) is not list:
         raise ValueError("episode actor targets must be a native list")
-    result = before.step(tuple(targets))
+    collateral_targets = None
+    if before.config.allocation is not None:
+        allocation = p["allocation"]
+        if (
+            type(allocation) is not dict
+            or type(allocation.get("requested_weights")) is not list
+        ):
+            raise ValueError("joint episode allocation receipt differs")
+        collateral_targets = tuple(
+            None if x is None else fraction(x, "collateral target")
+            for x in allocation["requested_weights"]
+        )
+    result = before.step(tuple(targets), collateral_targets=collateral_targets)
     require_payload(result.payload(), value, expected_digest)
     return result

@@ -16,6 +16,13 @@ from trade_rl.simulation.stateful.multi_collateral_episode import (
 )
 from trade_rl.simulation.stateful.multi_collateral_session import MultiCollateralSession
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.multi_collateral_actions import (
+    CollateralAllocationActionGrid,
+    decode_joint_action,
+    flat_derivatives_action,
+    joint_action_counts,
+    joint_targets,
+)
 from trade_rl.strategies.rl.multi_collateral_features import (
     MultiCollateralFeatureTransform,
     MultiCollateralFeatureView,
@@ -23,6 +30,20 @@ from trade_rl.strategies.rl.multi_collateral_features import (
 
 OBSERVATION_SCHEMA = "local_multi_collateral_gym_observation_v1"
 _FEATURE_OBSERVATION_SCHEMA = "local_multi_collateral_feature_gym_observation_v1"
+_JOINT_OBSERVATION_SCHEMA = "local_multi_collateral_joint_gym_observation_v1"
+_JOINT_FEATURE_OBSERVATION_SCHEMA = (
+    "local_multi_collateral_joint_feature_gym_observation_v1"
+)
+JOINT_RISK_FIELDS = (
+    "max_owned_weight",
+    "max_asset_weight",
+    "max_combined_gross",
+    "owned_gross_per_capital",
+    "combined_gross_per_capital",
+    "owned_risk_breached",
+    "purchase_equity_floor_per_capital",
+    "max_allocation_lots",
+)
 POSITION_FIELDS = (
     "quantity",
     "mark_price",
@@ -98,6 +119,7 @@ class MultiCollateralGymEnv(gym.Env):
         config: MultiCollateralEpisodeConfig,
         exposure_grid: ExposureActionGrid,
         feature_view: MultiCollateralFeatureView | None = None,
+        allocation_grid: CollateralAllocationActionGrid | None = None,
     ) -> None:
         super().__init__()
         MultiCollateralEpisode.open(opening, config=config)
@@ -125,11 +147,15 @@ class MultiCollateralGymEnv(gym.Env):
             )
         self._opening, self._config, self._grid = opening, config, exposure_grid
         self._feature_view = feature_view
+        self._allocation_grid = allocation_grid
+        self._require_allocation_grid()
         self._require_feature_view()
         self.observation_schema = self._resolved_observation_schema()
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
-            np.asarray(exposure_grid.action_counts, dtype=np.int64)
+            np.asarray(
+                joint_action_counts(exposure_grid, allocation_grid), dtype=np.int64
+            )
         )
         bound = np.finfo(np.float32).max
         self.observation_space = spaces.Box(
@@ -138,6 +164,24 @@ class MultiCollateralGymEnv(gym.Env):
         self._episode: MultiCollateralEpisode | None = None
         self._episode_digest: str | None = None
         self._done = True
+
+    def _require_allocation_grid(self) -> None:
+        grid = self._allocation_grid
+        if (grid is None) != (self._config.allocation is None):
+            raise ValueError(
+                "joint allocation grid and episode config must be declared together"
+            )
+        if grid is not None:
+            limits = self._opening.policy.owned_collateral_risk
+            if (
+                type(grid) is not CollateralAllocationActionGrid
+                or limits is None
+                or grid.assets != self._opening.policy.collateral.symbols
+                or any(row[-1] > limits.max_asset_weight for row in grid.targets)
+            ):
+                raise ValueError(
+                    "joint allocation grid differs from asset roster or risk limits"
+                )
 
     def _require_feature_view(self) -> None:
         view = self._feature_view
@@ -154,6 +198,12 @@ class MultiCollateralGymEnv(gym.Env):
             )
 
     def _resolved_observation_schema(self) -> str:
+        if self._allocation_grid is not None:
+            return (
+                _JOINT_OBSERVATION_SCHEMA
+                if self._feature_view is None
+                else _JOINT_FEATURE_OBSERVATION_SCHEMA
+            )
         return (
             OBSERVATION_SCHEMA
             if self._feature_view is None
@@ -175,6 +225,11 @@ class MultiCollateralGymEnv(gym.Env):
             len(POSITION_FIELDS) * len(self._opening.policy.symbols)
             + len(COLLATERAL_FIELDS) * len(self._opening.policy.collateral.assets)
             + len(ACCOUNT_FIELDS)
+            + (
+                0
+                if self._allocation_grid is None
+                else len(JOINT_RISK_FIELDS) + len(self._allocation_grid.assets)
+            )
             + (0 if self._feature_view is None else self._feature_view.width),
         )
 
@@ -194,6 +249,15 @@ class MultiCollateralGymEnv(gym.Env):
         if self._feature_view is not None:
             payload["schema"] = "local_multi_collateral_feature_gym_context_v1"
             payload["feature_view"] = self._feature_view.context_payload()
+        if self._allocation_grid is not None:
+            payload.update(
+                schema="local_multi_collateral_joint_feature_gym_context_v1"
+                if self._feature_view is not None
+                else "local_multi_collateral_joint_gym_context_v1",
+                allocation_grid=self._allocation_grid.payload(),
+                joint_risk_fields=list(JOINT_RISK_FIELDS),
+                joint_lot_fields="owned_asset_roster_lot_units",
+            )
         return payload
 
     def semantic_payload(self) -> dict[str, object]:
@@ -227,7 +291,23 @@ class MultiCollateralGymEnv(gym.Env):
         if self._feature_view is not None:
             context["schema"] = "local_multi_collateral_feature_gym_semantics_v1"
             context["feature_view"] = self._feature_view.semantic_payload()
+        if self._allocation_grid is not None:
+            context["schema"] = (
+                "local_multi_collateral_joint_feature_gym_semantics_v1"
+                if self._feature_view is not None
+                else "local_multi_collateral_joint_gym_semantics_v1"
+            )
         return context
+
+    @property
+    def dataset_id(self) -> str:
+        self._require_context()
+        return self._opening.state.dataset_id
+
+    @property
+    def published_dataset_artifact_digest(self) -> str | None:
+        self._require_context()
+        return self._opening.published_dataset_artifact_digest
 
     @property
     def time_window_ns(self) -> tuple[int, int]:
@@ -247,28 +327,31 @@ class MultiCollateralGymEnv(gym.Env):
 
     def decode_action(self, action: object) -> tuple[int, ...]:
         self._require_context()
-        return self._grid.decode(action)
+        return decode_joint_action(action, self._grid, self._allocation_grid)
 
     def _require_context(self) -> None:
-        self._require_feature_view()
         if (
             type(self._opening) is not MultiCollateralSession
             or type(self._config) is not MultiCollateralEpisodeConfig
             or type(self._grid) is not ExposureActionGrid
-            or self.observation_schema != self._resolved_observation_schema()
+        ):
+            raise ValueError("multi-collateral Gym context drift")
+        self._require_allocation_grid()
+        self._require_feature_view()
+        if (
+            self.observation_schema != self._resolved_observation_schema()
             or content_digest(self.context_payload()) != self._environment_digest
         ):
             raise ValueError("multi-collateral Gym context drift")
+        counts = joint_action_counts(self._grid, self._allocation_grid)
         action, observation = self.action_space, self.observation_space
         bound = np.finfo(np.float32).max
         if (
             type(action) is not spaces.MultiDiscrete
             or action.dtype != np.dtype(np.int64)
-            or action.shape != (len(self._grid.symbols),)
-            or not np.array_equal(action.nvec, self._grid.action_counts)
-            or not np.array_equal(
-                action.start, np.zeros(len(self._grid.symbols), dtype=np.int64)
-            )
+            or action.shape != (len(counts),)
+            or not np.array_equal(action.nvec, counts)
+            or not np.array_equal(action.start, np.zeros(len(counts), dtype=np.int64))
             or type(observation) is not spaces.Box
             or observation.dtype != np.dtype(np.float32)
             or observation.shape != self._observation_shape()
@@ -299,7 +382,7 @@ class MultiCollateralGymEnv(gym.Env):
     @property
     def flat_action(self) -> tuple[int, ...]:
         self._require_context()
-        return tuple(row.index(0.0) + 1 for row in self._grid.signed_targets)
+        return flat_derivatives_action(self._grid, self._allocation_grid)
 
     def fresh(self) -> MultiCollateralGymEnv:
         self._require_context()
@@ -308,6 +391,7 @@ class MultiCollateralGymEnv(gym.Env):
             config=self._config,
             exposure_grid=self._grid,
             feature_view=self._feature_view,
+            allocation_grid=self._allocation_grid,
         )
 
     def _observe(self) -> np.ndarray:
@@ -388,6 +472,24 @@ class MultiCollateralGymEnv(gym.Env):
                 int(episode.terminated),
             )
         )
+        if self._allocation_grid is not None:
+            limits = session.policy.owned_collateral_risk
+            allocation = self._config.allocation
+            assert limits is not None and allocation is not None
+            exposure = limits.exposure(state)
+            values.extend(
+                (
+                    limits.max_owned_weight,
+                    limits.max_asset_weight,
+                    limits.max_combined_gross,
+                    exposure.owned_gross_quote / capital,
+                    exposure.combined_gross_quote / capital,
+                    int(bool(exposure.breaches)),
+                    episode.purchase_equity_floor / capital,
+                    allocation.max_lots,
+                    *allocation.lot_units,
+                )
+            )
         try:
             with np.errstate(over="ignore", invalid="ignore", under="ignore"):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
@@ -434,12 +536,10 @@ class MultiCollateralGymEnv(gym.Env):
         if self._done or self._episode is None:
             raise RuntimeError("multi-collateral Gym requires reset")
         self._require_context()
-        codes = self._grid.decode(action)
-        targets = tuple(
-            None if code == 0 else row[code - 1]
-            for row, code in zip(self._grid.signed_targets, codes, strict=True)
+        targets, collateral_targets = joint_targets(
+            action, self._grid, self._allocation_grid
         )
-        result = self._episode.step(targets)
+        result = self._episode.step(targets, collateral_targets=collateral_targets)
         self._done = True
         self._episode = result.after
         self._episode_digest = result.after.digest

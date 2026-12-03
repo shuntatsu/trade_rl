@@ -195,12 +195,14 @@ def _preflight(plan: MultiCollateralStudyPlan, roots: tuple[Path, ...]) -> str:
         config=c.config,
         exposure_grid=c.exposure_grid,
         fit_features=c.use_fitted_features,
+        allocation_grid=c.allocation_grid,
     )
     evaluation = build_published_multi_collateral_env(
         c.evaluation,
         config=c.config,
         exposure_grid=c.exposure_grid,
         feature_transform=training.fitted_feature_transform,
+        allocation_grid=c.allocation_grid,
     )
     for item, root in zip(plan.seed_bundles, roots, strict=True):
         verify_multi_collateral_ppo_bundle_inputs(
@@ -355,6 +357,7 @@ def _collect(
             exposure_grid=c.exposure_grid,
             expected_environment_digest=expected_environment_digest,
             published_dataset_artifact_digest=c.evaluation.expected_dataset_artifact_digest,
+            allocation_grid=c.allocation_grid,
         )
         if result.comparison_delta != sample.comparison_delta:
             raise ValueError("multi-collateral seed paired result differs")

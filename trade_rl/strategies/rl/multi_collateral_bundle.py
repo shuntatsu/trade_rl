@@ -218,8 +218,14 @@ def fit_multi_collateral_ppo_bundle(
         if len(encoded) > MAX_METADATA:
             raise ValueError("multi_collateral PPO manifest exceeds bound")
         with (staging / "manifest.json").open("xb") as stream:
-            stream.write(encoded)
+            if stream.write(encoded) != len(encoded):
+                raise OSError("multi_collateral PPO manifest short write")
         digest = content_digest(manifest)
+        pinned_env(env, expected_environment_digest)
+        if canonical_json_bytes(provenance) != canonical_json_bytes(source_runtime()):
+            raise ValueError(
+                "multi_collateral PPO source/runtime drift before publication"
+            )
         atomic_rename_directory(staging, root)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -264,6 +270,18 @@ def _verify_inputs(
         raise ValueError(
             "multi_collateral PPO evaluation must be strictly later than training"
         )
+    if (
+        training_env.published_dataset_artifact_digest is not None
+        and evaluation_env.published_dataset_artifact_digest is not None
+        and (
+            training_env.dataset_id == evaluation_env.dataset_id
+            or training_env.published_dataset_artifact_digest
+            == evaluation_env.published_dataset_artifact_digest
+        )
+    ):
+        raise ValueError(
+            "published multi_collateral evaluation requires independent Dataset artifacts"
+        )
     expected = canonical_json_bytes(manifest["semantics"])
     if (
         canonical_json_bytes(manifest["training_environment"])
@@ -288,6 +306,12 @@ def _verify_inputs(
     ):
         raise ValueError("multi_collateral PPO source/runtime differs")
     _verify_training_evidence(root, manifest, training_env, config)
+    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
+        source_runtime()
+    ):
+        raise ValueError(
+            "multi_collateral PPO source/runtime drift during evidence verification"
+        )
     digest, size = member_contract(manifest["policy"], max_bytes=MAX_CHECKPOINT)
     return manifest, config, digest, size
 
@@ -303,7 +327,7 @@ def verify_multi_collateral_ppo_bundle_inputs(
 ) -> None:
     """Read-only admission, with no pickle deserialization."""
     root = Path(root)
-    _, _, digest, size = _verify_inputs(
+    manifest, _, digest, size = _verify_inputs(
         root,
         expected_digest=expected_digest,
         training_env=training_env,
@@ -318,7 +342,12 @@ def verify_multi_collateral_ppo_bundle_inputs(
         field="multi_collateral PPO policy",
         filename="policy.zip",
     ):
-        pass
+        if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
+            source_runtime()
+        ):
+            raise ValueError(
+                "multi_collateral PPO source/runtime drift during read-only admission"
+            )
 
 
 def _load_policy(path: Path) -> Any:
@@ -328,18 +357,31 @@ def _load_policy(path: Path) -> Any:
 
 
 class MultiCollateralFrozenPolicy:
-    def __init__(self, model: Any, env: MultiCollateralGymEnv, manifest_digest: str):
+    def __init__(
+        self,
+        model: Any,
+        env: MultiCollateralGymEnv,
+        manifest_digest: str,
+        *,
+        source_runtime_digest: str,
+    ):
+        _pin(manifest_digest, "multi_collateral PPO manifest")
+        _pin(source_runtime_digest, "multi_collateral PPO source/runtime")
+        self._source_runtime_digest = source_runtime_digest
         self._model = model
         self._env = env.fresh()
         self._environment_digest = env.environment_digest
         self._manifest_digest = manifest_digest
         self._training_state_digest = content_digest(training_state(model))
+        self._require_frozen()
 
     def _predict(self, observation: np.ndarray) -> object:
         return self._model.predict(observation, deterministic=True)[0]
 
     def _require_frozen(self) -> None:
         pinned_env(self._env, self._environment_digest)
+        if content_digest(source_runtime()) != self._source_runtime_digest:
+            raise ValueError("multi_collateral PPO frozen source/runtime changed")
         if content_digest(training_state(self._model)) != self._training_state_digest:
             raise ValueError(
                 "multi_collateral PPO frozen model or optimizer state changed"
@@ -396,4 +438,15 @@ def load_multi_collateral_ppo_bundle(
         raise ValueError(
             "multi_collateral PPO checkpoint final optimizer/policy state differs"
         )
-    return MultiCollateralFrozenPolicy(model, evaluation_env, expected_digest)
+    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
+        source_runtime()
+    ):
+        raise ValueError(
+            "multi_collateral PPO source/runtime drift during checkpoint load"
+        )
+    return MultiCollateralFrozenPolicy(
+        model,
+        evaluation_env,
+        expected_digest,
+        source_runtime_digest=content_digest(manifest["source_runtime"]),
+    )

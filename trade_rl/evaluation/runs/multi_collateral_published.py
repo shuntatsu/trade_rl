@@ -35,6 +35,9 @@ from trade_rl.simulation.stateful.multi_collateral_episode import (
 )
 from trade_rl.simulation.stateful.multi_collateral_session import MultiCollateralSession
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.multi_collateral_actions import (
+    CollateralAllocationActionGrid,
+)
 from trade_rl.strategies.rl.multi_collateral_bundle import (
     MultiCollateralPPOBundleReceipt,
     fit_multi_collateral_ppo_bundle,
@@ -105,6 +108,7 @@ def build_published_multi_collateral_gym(
     exposure_grid: ExposureActionGrid,
     fit_features: bool = False,
     feature_transform: MultiCollateralFeatureTransform | None = None,
+    allocation_grid: CollateralAllocationActionGrid | None = None,
 ) -> MultiCollateralGymEnv:
     """Admit independently pinned published inputs before fitting or projecting."""
     if type(fit_features) is not bool or (
@@ -149,7 +153,11 @@ def build_published_multi_collateral_gym(
         published_dataset_artifact_digest=artifact.artifact_digest,
     )
     return MultiCollateralGymEnv(
-        opening, config=config, exposure_grid=exposure_grid, feature_view=view
+        opening,
+        config=config,
+        exposure_grid=exposure_grid,
+        feature_view=view,
+        allocation_grid=allocation_grid,
     )
 
 
@@ -160,6 +168,7 @@ def build_published_multi_collateral_env(
     exposure_grid: ExposureActionGrid,
     fit_features: bool = False,
     feature_transform: MultiCollateralFeatureTransform | None = None,
+    allocation_grid: CollateralAllocationActionGrid | None = None,
 ) -> MultiCollateralGymEnv:
     if type(inputs) is not PublishedMultiCollateralInputs:
         raise ValueError(
@@ -176,6 +185,7 @@ def build_published_multi_collateral_env(
         exposure_grid=exposure_grid,
         fit_features=fit_features,
         feature_transform=feature_transform,
+        allocation_grid=allocation_grid,
     )
 
 
@@ -207,6 +217,7 @@ def fit_published_multi_collateral_ppo(
     exposure_grid: ExposureActionGrid,
     training_config: SharedPortfolioPPOConfig,
     use_fitted_features: bool = False,
+    allocation_grid: CollateralAllocationActionGrid | None = None,
 ) -> MultiCollateralPPOBundleReceipt:
     if type(inputs) is not PublishedMultiCollateralInputs:
         raise ValueError("multi_collateral fit requires native published inputs")
@@ -216,6 +227,7 @@ def fit_published_multi_collateral_ppo(
         config=config,
         exposure_grid=exposure_grid,
         fit_features=use_fitted_features,
+        allocation_grid=allocation_grid,
     )
     return fit_multi_collateral_ppo_bundle(
         root,
@@ -237,6 +249,7 @@ class MultiCollateralComparisonPlan:
     expected_runtime_environment_digest: str
     training_config: SharedPortfolioPPOConfig
     use_fitted_features: bool = False
+    allocation_grid: CollateralAllocationActionGrid | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -250,6 +263,11 @@ class MultiCollateralComparisonPlan:
             raise ValueError(
                 "multi_collateral comparison requires native declared contracts"
             )
+        if (self.allocation_grid is None) != (self.config.allocation is None) or (
+            self.allocation_grid is not None
+            and type(self.allocation_grid) is not CollateralAllocationActionGrid
+        ):
+            raise ValueError("comparison joint allocation contract differs")
         if (
             self.training.tape.events[-1].timestamp_ns
             >= self.evaluation.tape.events[0].timestamp_ns
@@ -270,7 +288,7 @@ class MultiCollateralComparisonPlan:
             _pin(getattr(self, name), name)
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "published_multi_collateral_comparison_plan_v1",
             "training": self.training.payload(),
             "evaluation": self.evaluation.payload(),
@@ -285,6 +303,16 @@ class MultiCollateralComparisonPlan:
             "arms": ["flat_derivatives_owned_collateral", "multi_collateral_ppo"],
             "objective": "settled_full_window_exact_equity_increment_v1",
         }
+        if self.allocation_grid is not None:
+            payload.update(
+                schema="published_multi_collateral_joint_comparison_plan_v1",
+                allocation_grid=self.allocation_grid.payload(),
+                arms=[
+                    "flat_derivatives_hold_owned_collateral",
+                    "multi_collateral_joint_ppo",
+                ],
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -354,12 +382,14 @@ def run_published_multi_collateral_comparison(
         config=plan.config,
         exposure_grid=plan.exposure_grid,
         fit_features=plan.use_fitted_features,
+        allocation_grid=plan.allocation_grid,
     )
     evaluation = build_published_multi_collateral_env(
         plan.evaluation,
         config=plan.config,
         exposure_grid=plan.exposure_grid,
         feature_transform=training.fitted_feature_transform,
+        allocation_grid=plan.allocation_grid,
     )
     policy = load_multi_collateral_ppo_bundle(
         bundle_root,
@@ -378,6 +408,13 @@ def run_published_multi_collateral_comparison(
             raise ValueError("flat derivative baseline receipt differs")
         if step["actor"].get("submitted_order_ids") != []:
             raise ValueError("flat derivative baseline submitted an order")
+        if plan.allocation_grid is not None and (
+            type(step.get("allocation")) is not dict
+            or step["allocation"].get("conversions") != []
+            or step["allocation"].get("requested_weights")
+            != [None] * len(plan.allocation_grid.assets)
+        ):
+            raise ValueError("flat derivative baseline changed owned collateral")
     if (
         not baseline.full_window
         or not candidate.full_window

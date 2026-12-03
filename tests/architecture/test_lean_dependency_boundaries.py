@@ -1238,3 +1238,31 @@ def test_owned_collateral_risk_and_allocation_delegate_to_existing_native_owners
                 "stable_baselines3",
             )
         )
+
+
+def test_joint_allocation_reuses_native_episode_and_actor_journal():
+    episode = PACKAGE / "simulation" / "stateful" / "multi_collateral_episode.py"
+    actions = PACKAGE / "strategies" / "rl" / "multi_collateral_actions.py"
+    gym = PACKAGE / "strategies" / "rl" / "multi_collateral_env.py"
+    samples = (
+        PACKAGE / "evaluation" / "experiments" / "multi_collateral_study_samples.py"
+    )
+    assert (
+        "trade_rl.simulation.stateful.multi_collateral_allocation"
+        in collect_imports(episode)
+    )
+    assert "trade_rl.strategies.portfolio_policy_codec" in collect_imports(actions)
+    assert "trade_rl.strategies.rl.multi_collateral_actions" in collect_imports(gym)
+    assert "trade_rl.strategies.rl.multi_collateral_actions" in collect_imports(samples)
+    for path in (episode, actions, gym, samples):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )

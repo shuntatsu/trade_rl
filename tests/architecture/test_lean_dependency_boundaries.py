@@ -1205,3 +1205,36 @@ def test_partition_study_experiment_reuse_native_episode_and_existing_store():
                 "trade_rl.simulation.execution",
             )
         )
+
+
+def test_owned_collateral_risk_and_allocation_delegate_to_existing_native_owners():
+    product = PACKAGE / "simulation" / "product_accounts"
+    stateful = PACKAGE / "simulation" / "stateful"
+    exposure = product / "collateral_exposure.py"
+    allocation = stateful / "multi_collateral_allocation.py"
+    assert "trade_rl.simulation.product_accounts.reservation" in collect_imports(
+        exposure
+    )
+    assert (
+        "trade_rl.simulation.product_accounts.collateral_exposure"
+        in collect_imports(product / "collateral_event.py")
+    )
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_session",
+        "trade_rl.simulation.product_accounts.collateral_conversion",
+        "trade_rl.simulation.product_accounts.collateral_exposure",
+    } <= collect_imports(allocation)
+    for path in (exposure, allocation):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.data",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )

@@ -207,6 +207,8 @@ class MultiCollateralSession:
         result = convert_collateral(
             self.state, asset, quantity, processing_index=self.state.mark_index
         )
+        if quantity > ZERO and self.policy.owned_collateral_risk is not None:
+            self.policy.owned_collateral_risk.require(result.after)
         return replace(self, state=result.after), result
 
     def advance(

@@ -29,6 +29,10 @@ from trade_rl.simulation.product_accounts.collateral import (
     CollateralPolicy,
     _pin,
 )
+from trade_rl.simulation.product_accounts.collateral_exposure import (
+    OwnedCollateralExposure,
+    OwnedCollateralRiskLimits,
+)
 from trade_rl.simulation.product_accounts.event import HyperliquidFillLimits
 from trade_rl.simulation.product_accounts.futures import FuturesAccount, LinearContract
 from trade_rl.simulation.product_accounts.liquidation import (
@@ -55,8 +59,14 @@ class MultiCollateralEventPolicy:
     liquidation_rules: tuple[LiquidationRule, ...]
     affordable_ioc_lot_limit: int | None = None
     liquidation_capacity_fallback: bool = False
+    owned_collateral_risk: OwnedCollateralRiskLimits | None = None
 
     def __post_init__(self) -> None:
+        if (
+            self.owned_collateral_risk is not None
+            and type(self.owned_collateral_risk) is not OwnedCollateralRiskLimits
+        ):
+            raise ValueError("owned collateral risk must be native limits")
         if type(self.liquidation_capacity_fallback) is not bool:
             raise ValueError("liquidation capacity fallback must be boolean")
         if self.affordable_ioc_lot_limit is not None and (
@@ -113,6 +123,11 @@ class MultiCollateralEventPolicy:
             payload.update(
                 schema="local_multi_collateral_event_policy_v3",
                 liquidation_capacity_fallback=True,
+            )
+        if self.owned_collateral_risk is not None:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v4",
+                owned_collateral_risk=self.owned_collateral_risk.payload(),
             )
         return payload
 
@@ -405,6 +420,7 @@ class MultiCollateralEventResult:
     liquidation: LiquidationResult | None
     net_equity_delta_quote: Fraction
     fill_limits: HyperliquidFillLimits | None = None
+    owned_collateral_exposure: OwnedCollateralExposure | None = None
 
     @property
     def reward(self) -> Fraction:
@@ -433,6 +449,11 @@ class MultiCollateralEventResult:
             payload.update(
                 schema="local_multi_collateral_risk_event_receipt_v1",
                 fill_limits=self.fill_limits.payload(),
+            )
+        if self.owned_collateral_exposure is not None:
+            payload.update(
+                schema="local_multi_collateral_owned_risk_event_receipt_v1",
+                owned_collateral_exposure=self.owned_collateral_exposure.payload(),
             )
         return payload
 
@@ -522,8 +543,11 @@ def advance_multi_collateral_event(
                         lot_size=project_quantity(rule.lot_size),
                         lot_count=count,
                     )
-                    if fill_limits is not None and not order.intent.reduce_only:
-                        fill_limits.require(candidate)
+                    if not order.intent.reduce_only:
+                        if fill_limits is not None:
+                            fill_limits.require(candidate)
+                        if policy.owned_collateral_risk is not None:
+                            policy.owned_collateral_risk.require(candidate)
                 except FuturesAdmissionError as error:
                     # Only an IOC with a released remainder can safely search
                     # smaller quantities after an actual initial-margin refusal.
@@ -613,6 +637,9 @@ def advance_multi_collateral_event(
             "multi-collateral equity increment",
         ),
         fill_limits,
+        None
+        if policy.owned_collateral_risk is None
+        else policy.owned_collateral_risk.exposure(state),
     )
     _ = result.reward
     return result

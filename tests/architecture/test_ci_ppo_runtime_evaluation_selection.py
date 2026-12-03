@@ -211,3 +211,13 @@ def test_ppo_runtime_requires_partition_study_experiments():
     assert "assert len(partition_study) == 1" in job
     assert "assert len(partition_experiment) == 3" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_owned_collateral_risk_bundle():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_owned_collateral_risk_runtime"' in job
+    assert '"test_real_owned_collateral_risk_bundle_and_published_later_replay"' in job
+    assert "assert len(owned_risk) == 1" in job
+    assert '("skipped", "failure", "error")' in job

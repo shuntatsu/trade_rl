@@ -372,6 +372,10 @@ jobs:
           assert len(multi_collateral_bundles) == 2 and len({case.attrib["name"] for case in multi_collateral_bundles}) == 2, "multi-collateral PPO bundle test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_collateral_bundles), "multi-collateral PPO bundle tests did not all pass"
           print("Multi-collateral raw/published PPO bundles: 2 passed, no skips")
+          owned_risk = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_owned_collateral_risk_runtime" and case.attrib.get("name") == "test_real_owned_collateral_risk_bundle_and_published_later_replay"]
+          assert len(owned_risk) == 1, "owned-collateral risk actual PPO test missing"
+          assert not any(owned_risk[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "owned-collateral risk actual PPO test did not pass"
+          print("Owned-collateral risk published PPO Bundle: passed, no skips")
           multi_features = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_features" and case.attrib.get("name") == "test_real_published_fitted_bundle_and_frozen_later_replay"]
           assert len(multi_features) == 1, "multi-collateral fitted PPO bundle test missing"
           assert not any(multi_features[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral fitted PPO bundle test did not pass"

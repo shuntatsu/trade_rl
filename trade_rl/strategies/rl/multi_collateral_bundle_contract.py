@@ -48,6 +48,7 @@ _SOURCE_MODULES = (
     "trade_rl.simulation.product_accounts.collateral",
     "trade_rl.simulation.product_accounts.collateral_conversion",
     "trade_rl.simulation.product_accounts.collateral_event",
+    "trade_rl.simulation.product_accounts.collateral_exposure",
     "trade_rl.simulation.product_accounts.collateral_tape",
     "trade_rl.simulation.stateful.multi_collateral_session",
     "trade_rl.simulation.stateful.multi_collateral_episode",

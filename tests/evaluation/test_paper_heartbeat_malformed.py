@@ -258,7 +258,7 @@ def test_policy_accepts_os_wait_boundary_without_coercion(field, value):
     assert type(getattr(policy, field)) is type(value)
 
 
-@pytest.mark.parametrize("value", [math.nextafter(900.0, math.inf), 5e307])
+@pytest.mark.parametrize("value", [math.nextafter(900.0, math.inf), 901, 5e307])
 def test_supervisor_reader_refuses_out_of_domain_finite_poll(tmp_path, value):
     original = _supervisor_bytes(tmp_path)
     path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
@@ -274,11 +274,12 @@ def test_supervisor_reader_refuses_out_of_domain_finite_poll(tmp_path, value):
     _assert_supervisor_valid(tmp_path)
 
 
-def test_supervisor_reader_accepts_poll_wait_boundary(tmp_path):
+@pytest.mark.parametrize("value", [900, 900.0])
+def test_supervisor_reader_accepts_poll_wait_boundary(tmp_path, value):
     original = _supervisor_bytes(tmp_path)
     path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
     record = json.loads(original)
-    record["poll_seconds"] = 900
+    record["poll_seconds"] = value
     path.write_text(json.dumps(record))
     heartbeat = watchdog.read_supervisor_heartbeat(tmp_path, DIGEST)
     assert heartbeat is not None

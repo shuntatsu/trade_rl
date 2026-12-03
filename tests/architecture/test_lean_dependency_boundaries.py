@@ -1002,3 +1002,34 @@ def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
             "trade_rl.simulation.product_accounts.credit_borrowing"
             in collect_imports(directory / name)
         )
+
+
+def test_multi_collateral_study_reuses_store_comparison_episode_and_bootstrap():
+    directory = PACKAGE / "evaluation" / "experiments"
+    study = directory / "multi_collateral_study.py"
+    samples = directory / "multi_collateral_study_samples.py"
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.experiments.multi_collateral_study_samples",
+        "trade_rl.evaluation.runs.multi_collateral_published",
+        "trade_rl.strategies.rl.multi_collateral_bundle",
+    } <= collect_imports(study)
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_episode",
+        "trade_rl.simulation.stateful.multi_collateral_session",
+        "trade_rl.evaluation.comparison.bootstrap",
+    } <= collect_imports(samples)
+    for path in (study, samples):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.evaluation.final_test",
+            )
+        )

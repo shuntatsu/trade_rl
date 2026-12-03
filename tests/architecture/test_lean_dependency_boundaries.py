@@ -1092,3 +1092,52 @@ def test_partition_episode_and_gym_reuse_native_scope_accounting():
         for name in collect_imports(episode)
         for prefix in ("gymnasium", "trade_rl.strategies")
     )
+
+
+def test_partition_bundle_reuses_native_gym_and_optimizer_evidence():
+    directory = PACKAGE / "strategies" / "rl"
+    assert {
+        "trade_rl.strategies.rl.hyperliquid_partition_env",
+        "trade_rl.strategies.rl.hyperliquid_partition_replay",
+        "trade_rl.strategies.rl.hyperliquid_partition_training_journal",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+        "trade_rl.artifacts.atomic_write",
+        "trade_rl.artifacts.verified_file",
+    } <= collect_imports(directory / "hyperliquid_partition_bundle.py")
+    for filename in (
+        "hyperliquid_partition_bundle.py",
+        "hyperliquid_partition_bundle_contract.py",
+        "hyperliquid_partition_training_journal.py",
+        "hyperliquid_partition_replay.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / filename)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies.rl.multi_collateral_bundle",
+                "trade_rl.strategies.rl.credit_bundle",
+                "trade_rl.strategies.rl.hyperliquid_bundle",
+            )
+        )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; import trade_rl.strategies.rl.hyperliquid_partition_bundle; "
+            "assert 'torch' not in sys.modules; "
+            "assert not any(n.startswith('stable_baselines3') for n in sys.modules)",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

@@ -161,6 +161,28 @@ class HyperliquidPartitionGymEnv(gym.Env):
             "exposure_grid": self._grid.payload(),
         }
 
+    def semantic_payload(self) -> dict[str, object]:
+        """Window-independent partition identity with exact pinned rule validity."""
+        self._require_context()
+        context = self.context_payload()
+        context["schema"] = "hyperliquid_local_partition_gym_semantics_v1"
+        del context["opening_session_digest"]
+        del context["policy_digest"]
+        context["published_mode"] = (
+            context.pop("published_dataset_artifact_digest") is not None
+        )
+        policy = self._opening.portfolio.policy.payload()
+        del policy["dataset_id"]
+        # Keep the exact rules digest (including validity), initial capital,
+        # allocation roster, selected leverage, execution and transfer rules.
+        context["partition_policy"] = policy
+        return context
+
+    @property
+    def time_window_ns(self) -> tuple[int, int]:
+        self._require_context()
+        return self._opening.time_window_ns
+
     @property
     def event_window(self) -> tuple[int, int]:
         self._require_context()

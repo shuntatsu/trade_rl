@@ -163,3 +163,14 @@ def test_ppo_runtime_requires_actual_partition_ppo():
     assert "assert len(partition_gym) == 1" in job
     assert "partition_gym[0].find(tag)" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_partition_raw_and_published_bundles():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_hyperliquid_partition_bundle"' in job
+    assert '"test_real_partition_bundle_fit_verified_later_replay"' in job
+    assert '"test_real_published_partition_bundle_with_independent_dataset_pins"' in job
+    assert "assert len(partition_bundles) == 2" in job
+    assert '("skipped", "failure", "error")' in job

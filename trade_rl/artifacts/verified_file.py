@@ -300,6 +300,17 @@ def read_regular_file_snapshot(
     return encoded
 
 
+def _native_expected_size(value: int, *, field: str) -> int:
+    # Preserve the stored integer value of genuine int subclasses without
+    # invoking their conversion, comparison or arithmetic overrides.
+    if type(value) is bool or not issubclass(type(value), int):
+        raise ValueError(f"{field} expected size must be non-negative")
+    size = int.__int__(value)
+    if size < 0:
+        raise ValueError(f"{field} expected size must be non-negative")
+    return size
+
+
 def read_verified_bytes(
     path: Path,
     *,
@@ -310,12 +321,7 @@ def read_verified_bytes(
     """Read one exact regular-file byte sequence and verify size and SHA-256."""
 
     require_sha256(expected_digest, field=f"{field}.expected_digest")
-    if (
-        isinstance(expected_size_bytes, bool)
-        or not isinstance(expected_size_bytes, int)
-        or expected_size_bytes < 0
-    ):
-        raise ValueError(f"{field} expected size must be non-negative")
+    expected_size_bytes = _native_expected_size(expected_size_bytes, field=field)
     digest = hashlib.sha256()
     chunks: list[bytes] = []
     size = 0
@@ -350,12 +356,8 @@ def verified_private_copy(
     """Copy verified bytes privately and yield only the immutable copy path."""
 
     require_sha256(expected_digest, field=f"{field}.expected_digest")
-    if expected_size_bytes is not None and (
-        isinstance(expected_size_bytes, bool)
-        or not isinstance(expected_size_bytes, int)
-        or expected_size_bytes < 0
-    ):
-        raise ValueError(f"{field} expected size must be non-negative")
+    if expected_size_bytes is not None:
+        expected_size_bytes = _native_expected_size(expected_size_bytes, field=field)
     safe_name = Path(filename).name
     if not safe_name or safe_name != filename:
         raise ValueError(f"{field} private filename must be a basename")

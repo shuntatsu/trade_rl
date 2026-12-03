@@ -513,3 +513,233 @@ def test_lock_contention_prevents_dispatch(tmp_path, monkeypatch, capsys):
     assert report["status"] == "HOLD"
     assert report["automatic_retry"] is False
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def trusted_runtime(monkeypatch):
+    """Exercise real policy dispatch with only process/OS observations substituted."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(isolated=1, no_site=1))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    resolved = {
+        Path(sys.executable): Path("/usr/bin/trusted-python"),
+        Path(provision.SYSUSERS): Path("/usr/bin/trusted-sysusers"),
+        Path(provision.GETENT): Path("/usr/bin/trusted-getent"),
+        Path(provision.SHELL): Path("/usr/bin/trusted-nologin"),
+    }
+    script = Path(provision.__file__).absolute()
+    calls = []
+    monkeypatch.setattr(
+        Path, "resolve", lambda path, *, strict: resolved[path] if strict else path
+    )
+
+    def protected(path, *, file=False):
+        calls.append((path, file))
+        return []
+
+    monkeypatch.setattr(provision, "_protected", protected)
+    return script, resolved, calls
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only runtime")
+@pytest.mark.parametrize("missing", ["isolated", "no_site", "dont_write_bytecode"])
+def test_operator_runtime_requires_each_interpreter_flag(
+    monkeypatch, trusted_runtime, missing
+):
+    _, _, calls = trusted_runtime
+    if missing == "dont_write_bytecode":
+        monkeypatch.setattr(sys, missing, False)
+    else:
+        monkeypatch.setattr(sys.flags, missing, 0)
+    with pytest.raises(provision.Hold, match="trusted administrator copy"):
+        provision._operator_runtime()
+    assert calls == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only runtime")
+def test_operator_runtime_checks_script_and_all_fixed_binaries(trusted_runtime):
+    script, resolved, calls = trusted_runtime
+    provision._operator_runtime()
+    assert calls == [(script, True), *((p, True) for p in resolved.values())]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only runtime")
+@pytest.mark.parametrize(
+    "rejected", ["script", "python", "sysusers", "getent", "nologin"]
+)
+def test_operator_runtime_propagates_each_path_failure(
+    monkeypatch, trusted_runtime, rejected
+):
+    script, resolved, calls = trusted_runtime
+    paths = [script, *resolved.values()]
+    blocked = dict(
+        zip(("script", "python", "sysusers", "getent", "nologin"), paths, strict=True)
+    )[rejected]
+
+    def protected(path, *, file=False):
+        calls.append((path, file))
+        if path == blocked:
+            raise provision.Hold("untrusted executable or script")
+        return []
+
+    monkeypatch.setattr(provision, "_protected", protected)
+    with pytest.raises(provision.Hold, match="untrusted executable or script"):
+        provision._operator_runtime()
+    assert calls == [(p, True) for p in paths[: paths.index(blocked) + 1]]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only file policy")
+@pytest.mark.parametrize(
+    "bad", ["directory", "symlink", "fifo", "owner", "mode", "acl"]
+)
+def test_protected_regular_file_policy(monkeypatch, bad):
+    path = Path("/synthetic/operator.py")
+    chain = (path, *path.parents)
+    values = {
+        item: SimpleNamespace(
+            st_mode=(stat.S_IFREG | 0o644) if item == path else (stat.S_IFDIR | 0o755),
+            st_uid=0,
+            st_gid=0,
+            st_dev=1,
+            st_ino=i + 1,
+        )
+        for i, item in enumerate(chain)
+    }
+    attrs = {}
+    monkeypatch.setattr(Path, "lstat", lambda item: values[item])
+    monkeypatch.setattr(os, "listxattr", lambda item: attrs.get(item, []))
+    assert len(provision._protected(path, file=True)) == len(chain)
+    if bad == "directory":
+        values[path].st_mode = stat.S_IFDIR | 0o755
+    elif bad == "symlink":
+        values[path].st_mode = stat.S_IFLNK | 0o777
+    elif bad == "fifo":
+        values[path].st_mode = stat.S_IFIFO | 0o644
+    elif bad == "owner":
+        values[path].st_uid = 1000
+    elif bad == "mode":
+        values[path].st_mode |= 0o020
+    else:
+        attrs[path] = ["system.posix_acl_access"]
+    with pytest.raises(provision.Hold):
+        provision._protected(path, file=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only application")
+@pytest.mark.parametrize("parent_drift", [False, True])
+def test_apply_full_orchestration_and_parent_identity(
+    tmp_path, monkeypatch, capsys, parent_drift
+):
+    # Real directory open/flock/fstat. No account database or host writes.
+    plan = fake_plan(monkeypatch)
+    monkeypatch.setattr(provision, "PARENT", tmp_path)
+    monkeypatch.setattr(provision, "_operator_runtime", lambda: None)
+    monkeypatch.setattr(provision, "observe_plan", lambda: plan)
+    calls = []
+    actual_parent = tmp_path.lstat()
+    if parent_drift:
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == tmp_path:
+                return SimpleNamespace(
+                    st_dev=actual_parent.st_dev, st_ino=actual_parent.st_ino + 1
+                )
+            return original_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+
+    def run(args, **kwargs):
+        calls.append(("sysusers", args, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    def accounts():
+        calls.append(("accounts",))
+        return 60001, 60002, 61003
+
+    def layout(fd, uid, gid):
+        observed = os.fstat(fd)
+        assert (observed.st_dev, observed.st_ino) == (
+            actual_parent.st_dev,
+            actual_parent.st_ino,
+        )
+        calls.append(("layout", uid, gid))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(provision, "verify_accounts", accounts)
+    monkeypatch.setattr(provision, "create_layout", layout)
+    monkeypatch.setattr(
+        provision, "verify_layout", lambda uid, gid: calls.append(("verify", uid, gid))
+    )
+    rc = provision.main(["apply", "--confirm", provision.digest(plan)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["deployment_certified"] is False
+    if parent_drift:
+        assert rc == 1
+        assert report["status"] == "HOLD"
+        assert report["reason"] == "parent identity changed"
+        assert calls == []
+    else:
+        assert rc == 0
+        assert report == {
+            "status": "PROVISIONED_NOT_CERTIFIED",
+            "publisher_uid": 60001,
+            "worker_uid": 60002,
+            "reader_gid": 61003,
+            "deployment_certified": False,
+        }
+        assert calls == [
+            (
+                "sysusers",
+                [provision.SYSUSERS, "--inline", *provision.ACCOUNT_LINES],
+                {
+                    "env": provision.ENV,
+                    "check": True,
+                    "capture_output": True,
+                    "timeout": 30,
+                },
+            ),
+            ("accounts",),
+            ("layout", 60001, 61003),
+            ("verify", 60001, 61003),
+        ]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only filesystem operations")
+@pytest.mark.parametrize("fail_child", [1, 2])
+def test_partial_root_is_not_exposed_before_children_succeed(
+    tmp_path, monkeypatch, fail_child
+):
+    calls = []
+    uid = os.geteuid()
+    root = tmp_path / provision.PREFIX
+
+    def finish(fd, **kwargs):
+        # Validate containment at the actual child finalization boundary.
+        observed = root.lstat()
+        assert observed.st_uid == uid
+        assert stat.S_IMODE(observed.st_mode) & 0o077 == 0
+        calls.append(kwargs)
+        if len(calls) == fail_child:
+            raise OSError("injected child finalization failure")
+        # This fake models completed child access; setgid/chown require
+        # privileges tested separately from root containment.
+        os.fchmod(fd, kwargs["mode"] & 0o777)
+
+    monkeypatch.setattr(provision, "_finish_dir", finish)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError, match="child finalization failure"):
+            provision.create_layout(fd, 60001, 61003)
+        observed = root.lstat()
+        assert observed.st_uid == uid
+        assert stat.S_IMODE(observed.st_mode) & 0o077 == 0
+        assert len(calls) == fail_child
+        assert (root / "code").is_dir()
+        assert (root / "probes").exists() == (fail_child == 2)
+        with pytest.raises(FileExistsError):
+            provision.create_layout(fd, 60001, 61003)
+        assert len(calls) == fail_child
+    finally:
+        os.close(fd)

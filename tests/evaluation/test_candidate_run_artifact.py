@@ -1161,3 +1161,56 @@ def test_candidate_reader_rejects_oversized_replay_evidence(
     finally:
         artifact.summary_path.write_bytes(original)
     assert reader(artifact.root).artifact_digest == before
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        candidate_artifact.load_candidate_run_artifact,
+        candidate_artifact.inspect_candidate_run_artifact,
+    ],
+)
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "lean_candidate_result_v7",
+        "lean_candidate_result_v9",
+        "lean_candidate_result_v10",
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [],
+        ["shared_cash_replay_ledger_v1"],
+        {},
+        {"schema": "shared_cash_replay_ledger_v1"},
+    ],
+)
+def test_shared_cash_candidate_rejects_nontext_ledger_schema(
+    shared_cash_candidate_artifact, reader, schema, invalid
+):
+    artifact = shared_cash_candidate_artifact
+    summary = json.loads(artifact.summary_path.read_bytes())
+    summary["schema_version"] = schema
+    if schema != "lean_candidate_result_v10":
+        summary["candidate_config"].pop("forecast_switch_cost")
+    if schema == "lean_candidate_result_v7":
+        summary["candidate_config"].pop("supervised_forecast_horizon_hours")
+    artifact.summary_path.write_bytes(json.dumps(summary).encode())
+    original = artifact.summary_path.read_bytes()
+    returns = artifact.returns_path.read_bytes()
+    provenance = artifact.provenance_path.read_bytes()
+    before = reader(artifact.root).artifact_digest
+    summary["shared_cash_ppo"]["ledger_evidence"]["schema_version"] = invalid
+    artifact.summary_path.write_bytes(json.dumps(summary).encode())
+    malformed = artifact.summary_path.read_bytes()
+    with pytest.raises(
+        ValueError, match="candidate shared-cash ledger schema is unsupported"
+    ):
+        reader(artifact.root)
+    assert artifact.summary_path.read_bytes() == malformed
+    assert artifact.returns_path.read_bytes() == returns
+    assert artifact.provenance_path.read_bytes() == provenance
+    artifact.summary_path.write_bytes(original)
+    assert reader(artifact.root).artifact_digest == before

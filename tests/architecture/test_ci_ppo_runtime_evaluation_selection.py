@@ -255,6 +255,11 @@ def test_full_software_ci_requires_dedicated_clearing_postgres():
     assert "test_independent_batch_not_blocked_by_frontier_lock" in job
     assert "test_process_exit_before_commit_recovers_both_accounts" in job
     assert "test_process_exit_after_commit_exact_retry_is_idempotent" in job
+    assert "test_clock_registry_native_history_restart_and_tamper" in job
+    assert "test_clock_and_payment_share_one_postgres_frontier" in job
+    assert (
+        "test_clock_postgres_process_exit_before_commit_rolls_back_all_members" in job
+    )
     assert '("skipped", "failure", "error")' in job
     assert "assert required <= names" in job
     assert (

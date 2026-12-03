@@ -18,10 +18,13 @@ from trade_rl.simulation.product_accounts._values import record
 from trade_rl.simulation.product_accounts.collateral import _pin
 from trade_rl.simulation.stateful.clearing_batch import (
     ClearingBatchPlan,
+    ClearingClockRequest,
     ClearingCommit,
+    ClearingOperation,
     ClearingRequest,
     ClearingSnapshot,
     apply_clearing_request,
+    decode_clearing_operation,
 )
 
 if TYPE_CHECKING:
@@ -359,7 +362,7 @@ class ClearingRegistry:
                         },
                         field="clearing commit",
                     )
-                    request = ClearingRequest.from_payload(p["request"])
+                    request = decode_clearing_operation(p["request"])
                     result = apply_clearing_request(self._plan, snapshot, request)
                     if (
                         key != request.operation_id
@@ -398,12 +401,12 @@ class ClearingRegistry:
             return state
 
     def commit(
-        self, request: ClearingRequest, *, expected_request_digest: str
+        self, request: ClearingOperation, *, expected_request_digest: str
     ) -> ClearingCommit:
         """Atomically compare-and-append, or return the exact prior commit."""
         _pin(expected_request_digest, "clearing request")
         if (
-            type(request) is not ClearingRequest
+            type(request) not in (ClearingRequest, ClearingClockRequest)
             or request.digest != expected_request_digest
         ):
             raise ValueError("clearing request digest differs")

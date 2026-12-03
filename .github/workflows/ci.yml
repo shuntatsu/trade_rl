@@ -575,6 +575,9 @@ jobs:
               "test_database_global_capital_claims_and_atomic_creation",
               "test_independent_batch_not_blocked_by_frontier_lock",
               "test_atomic_frontier_and_journal_abort_after_insert",
+              "test_clock_registry_native_history_restart_and_tamper",
+              "test_clock_and_payment_share_one_postgres_frontier",
+              "test_clock_postgres_process_exit_before_commit_rolls_back_all_members",
           }
           assert required <= names, "mandatory PostgreSQL clearing cases missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases)

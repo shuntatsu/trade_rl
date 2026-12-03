@@ -1,4 +1,4 @@
-"""Fixed-clock native clearing roster; no persistence or new monetary ledger."""
+"""Native clearing roster and optional observed clock; no new monetary ledger."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from trade_rl.simulation.product_accounts._values import (
     amount,
     fraction,
     record,
+    revision,
     roster,
     symbol,
 )
@@ -22,8 +23,19 @@ from trade_rl.simulation.product_accounts.credit_clearing import (
     pay_credit_default,
 )
 from trade_rl.simulation.product_accounts.credit_reservation import CreditOrderAccount
+from trade_rl.simulation.product_accounts.event import (
+    HyperliquidEventResult,
+    HyperliquidMarketEvent,
+    HyperliquidMarketRow,
+    _advance_marked_hyperliquid_event,
+    _mark_hyperliquid_event,
+)
 from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
-from trade_rl.simulation.product_accounts.hyperliquid import HOUR_NS
+from trade_rl.simulation.product_accounts.hyperliquid import (
+    HOUR_NS,
+    HyperliquidAssetRule,
+    HyperliquidFundingEvent,
+)
 from trade_rl.simulation.product_accounts.liquidation import (
     HyperliquidBookLiquidationResult,
     verify_hyperliquid_book_liquidation_receipt,
@@ -129,6 +141,7 @@ class ClearingBatchPlan:
     backstops: tuple[BackstopEvidence, ...] = ()
     tapes: tuple[HyperliquidEventTape, ...] = ()
     max_operations: int = 128
+    clock_enabled: bool = False
 
     def __post_init__(self) -> None:
         symbol(self.batch_id)
@@ -141,6 +154,8 @@ class ClearingBatchPlan:
         digests = {m.state.digest for m in self.members}
         if len(digests) != len(ids):
             raise ValueError("clearing genesis refuses snapshot alias")
+        if type(self.clock_enabled) is not bool:
+            raise ValueError("clearing clock flag must be native bool")
         if type(self.max_operations) is not int or not 1 <= self.max_operations <= 1024:
             raise ValueError("invalid clearing operation bound")
         roster(self.backstops, BackstopEvidence, field="backstop evidence", empty=True)
@@ -205,7 +220,9 @@ class ClearingBatchPlan:
             raise ValueError("credit batch rejects futures evidence")
         if any(e.book.after.digest not in digests for e in self.backstops):
             raise ValueError("backstop evidence does not bind registered state")
-        if any(
+        if self.clock_enabled:
+            _validate_clock_plan(self)
+        elif any(
             t.events[0].dataset_id != first.dataset_id
             or not t.events[0].index < first.mark_index <= t.events[-1].index
             for t in self.tapes
@@ -214,7 +231,7 @@ class ClearingBatchPlan:
         _ = self.initial_snapshot().total_equity_quote
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_clearing_batch_plan_v1",
             "batch_id": self.batch_id,
             "product": "futures"
@@ -225,13 +242,22 @@ class ClearingBatchPlan:
             "tape_digests": [t.digest for t in self.tapes],
             "max_operations": self.max_operations,
         }
+        if self.clock_enabled:
+            payload.update(
+                schema="local_clearing_clock_plan_v1",
+                clock_enabled=True,
+                clock_order="next_mark_all_then_account_id_order_funding_book_shared_capacity",
+            )
+        return payload
 
     @property
     def digest(self) -> str:
         return content_digest(self.payload())
 
     def initial_snapshot(self) -> ClearingSnapshot:
-        return ClearingSnapshot(self.digest, self.digest, 0, self.members)
+        return ClearingSnapshot(
+            self.digest, self.digest, 0, self.members, self.backstops
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,11 +352,105 @@ class ClearingRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ClearingClockRequest:
+    """Advance the entire registered roster by exactly one pinned market row."""
+
+    operation_id: str
+    expected_head_digest: str
+    next_index: int
+
+    def __post_init__(self) -> None:
+        symbol(self.operation_id)
+        _pin(self.expected_head_digest, "clearing parent")
+        revision(self.next_index)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_clock_request_v1",
+            "operation_id": self.operation_id,
+            "expected_head_digest": self.expected_head_digest,
+            "next_index": self.next_index,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object) -> ClearingClockRequest:
+        p = record(
+            value,
+            {"schema", "operation_id", "expected_head_digest", "next_index"},
+            field="clearing clock request",
+        )
+        if (
+            type(p["schema"]) is not str
+            or p["schema"] != "local_clearing_clock_request_v1"
+        ):
+            raise ValueError("clearing clock request schema differs")
+        return cls(
+            p["operation_id"], p["expected_head_digest"], revision(p["next_index"])
+        )
+
+
+ClearingOperation = ClearingRequest | ClearingClockRequest
+
+
+def decode_clearing_operation(value: object) -> ClearingOperation:
+    if (
+        type(value) is dict
+        and type(value.get("schema")) is str
+        and value["schema"] == "local_clearing_clock_request_v1"
+    ):
+        return ClearingClockRequest.from_payload(value)
+    return ClearingRequest.from_payload(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ClearingClockReceipt:
+    next_index: int
+    timestamp_ns: int
+    member_events: tuple[tuple[str, str, HyperliquidEventResult], ...]
+    remaining_capacity: tuple[tuple[str, Fraction], ...]
+    mark_delta_quote: Fraction
+    funding_delta_quote: Fraction
+    execution_delta_quote: Fraction
+    backstops: tuple[BackstopEvidence, ...]
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_clock_receipt_v1",
+            "next_index": self.next_index,
+            "timestamp_ns": self.timestamp_ns,
+            "members": [
+                {
+                    "account_id": key,
+                    "observed_event_digest": observed,
+                    "event_receipt": receipt.payload(),
+                }
+                for key, observed, receipt in self.member_events
+            ],
+            "remaining_capacity": [
+                [name, str(q)] for name, q in self.remaining_capacity
+            ],
+            "mark_delta_quote": str(self.mark_delta_quote),
+            "funding_delta_quote": str(self.funding_delta_quote),
+            "execution_delta_quote": str(self.execution_delta_quote),
+            "backstops": [e.payload() for e in self.backstops],
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
+@dataclass(frozen=True, slots=True)
 class ClearingSnapshot:
     plan_digest: str
     head_digest: str
     sequence: int
     members: tuple[ClearingMember, ...]
+    current_backstops: tuple[BackstopEvidence, ...] = ()
 
     def entry(self, account_id: str) -> ClearingMember:
         symbol(account_id)
@@ -349,11 +469,12 @@ class ClearingSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class ClearingCommit:
-    request: ClearingRequest
+    request: ClearingOperation
     plan_digest: str
     sequence: int
-    receipt: NativeReceipt
+    receipt: NativeReceipt | ClearingClockReceipt
     members: tuple[ClearingMember, ...]
+    current_backstops: tuple[BackstopEvidence, ...] = ()
 
     def payload(self) -> dict[str, object]:
         return {
@@ -373,12 +494,16 @@ class ClearingCommit:
     @property
     def after(self) -> ClearingSnapshot:
         return ClearingSnapshot(
-            self.plan_digest, self.digest, self.sequence, self.members
+            self.plan_digest,
+            self.digest,
+            self.sequence,
+            self.members,
+            self.current_backstops,
         )
 
 
 def apply_clearing_request(
-    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingRequest
+    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingOperation
 ) -> ClearingCommit:
     """Apply only to the supplied latest snapshot; persistence supplies the CAS."""
     if (
@@ -388,6 +513,10 @@ def apply_clearing_request(
         raise ValueError("clearing request parent is stale")
     if before.sequence >= plan.max_operations:
         raise ValueError("clearing operation bound exhausted")
+    if isinstance(request, ClearingClockRequest):
+        return _advance_clock(plan, before, request)
+    if type(request) is not ClearingRequest:
+        raise ValueError("clearing requires a native operation")
     user_entry, fund_entry = (
         before.entry(request.user_id),
         before.entry(request.fund_id),
@@ -423,7 +552,11 @@ def apply_clearing_request(
             )
         elif request.kind == "scope_backstop":
             evidence = next(
-                (e for e in plan.backstops if e.book.digest == request.evidence_digest),
+                (
+                    e
+                    for e in before.current_backstops
+                    if e.book.digest == request.evidence_digest
+                ),
                 None,
             )
             if evidence is None:
@@ -463,7 +596,280 @@ def apply_clearing_request(
         replace(m, state=updated[m.account_id]) if m.account_id in updated else m
         for m in before.members
     )
-    result = ClearingCommit(request, plan.digest, before.sequence + 1, receipt, members)
+    result = ClearingCommit(
+        request,
+        plan.digest,
+        before.sequence + 1,
+        receipt,
+        members,
+        tuple(
+            e
+            for e in before.current_backstops
+            if any(m.state == e.book.after for m in members)
+        ),
+    )
     if result.after.total_equity_quote != before.total_equity_quote:
         raise ValueError("clearing batch equity does not conserve")
     return result
+
+
+def _tape_for(plan: ClearingBatchPlan, state: NativeAccount) -> HyperliquidEventTape:
+    if (
+        type(state) is not FuturesMarginAccount
+        or state.hyperliquid_rules is None
+        or state.account.collateral is not None
+    ):
+        raise ValueError("clearing clock supports native Hyperliquid USDC scopes only")
+    matches = tuple(
+        t
+        for t in plan.tapes
+        if t.events[0].rules_digest == state.hyperliquid_rules.digest
+    )
+    if len(matches) != 1:
+        raise ValueError(
+            "clearing clock requires one pinned tape per native rule roster"
+        )
+    return matches[0]
+
+
+def _at(tape: HyperliquidEventTape, index: int) -> HyperliquidMarketEvent:
+    offset = index - tape.events[0].index
+    if not 0 <= offset < len(tape.events):
+        raise ValueError("clearing clock reached end of pinned tape")
+    return tape.events[offset]
+
+
+def _common_observations(
+    events: tuple[HyperliquidMarketEvent, ...],
+) -> dict[str, HyperliquidMarketRow]:
+    """Reject conflicting overlapping observations; never add their capacity."""
+    rows: dict[str, HyperliquidMarketRow] = {}
+    funding: dict[str, HyperliquidFundingEvent] = {}
+    first = events[0]
+    for event in events:
+        if (event.index, event.timestamp_ns, event.dataset_id) != (
+            first.index,
+            first.timestamp_ns,
+            first.dataset_id,
+        ):
+            raise ValueError("clearing clock tape alignment differs")
+        for row in event.rows:
+            if rows.setdefault(row.symbol, row) != row:
+                raise ValueError("clearing clock shared market observation differs")
+        for item in event.funding:
+            if funding.setdefault(item.symbol, item) != item:
+                raise ValueError("clearing clock shared funding observation differs")
+    return rows
+
+
+def _require_current_observation(
+    state: FuturesMarginAccount, event: HyperliquidMarketEvent
+) -> None:
+    rules = state.hyperliquid_rules
+    if (
+        rules is None
+        or event.dataset_id != state.dataset_id
+        or event.rules_digest != rules.digest
+        or event.index != state.mark_index
+        or event.timestamp_ns != state.mark_time_ns
+        or tuple((r.symbol, r.mark_price) for r in event.rows)
+        != tuple((p.contract.symbol, p.mark_price) for p in state.account.positions)
+        or tuple(f.digest for f in event.funding) != state.funding_event_digests
+    ):
+        raise ValueError("clearing clock opening/current observation differs")
+    rules._require_time(event.timestamp_ns)
+
+
+def _validate_clock_plan(plan: ClearingBatchPlan) -> None:
+    if not plan.tapes or plan.backstops:
+        raise ValueError(
+            "clearing clock requires tapes and no imported backstop evidence"
+        )
+    opening = plan.members[0].state.mark_index
+    start = plan.tapes[0].events[0].index
+    end = plan.tapes[0].events[-1].index
+    if (
+        start not in (opening, opening - 1)
+        or not opening < end <= opening + plan.max_operations
+        or sum(len(t.events) * len(t.events[0].rows) for t in plan.tapes) > 100_000
+    ):
+        raise ValueError("clearing clock opening or tape work bound differs")
+    used: set[str] = set()
+    common_rules: tuple[str, str, int, int] | None = None
+    assets: dict[str, HyperliquidAssetRule] = {}
+    work = 0
+    for member in plan.members:
+        state = member.state
+        tape = _tape_for(plan, state)
+        assert (
+            isinstance(state, FuturesMarginAccount)
+            and state.hyperliquid_rules is not None
+        )
+        rules = state.hyperliquid_rules
+        identity = (
+            rules.network,
+            rules.source_sha256,
+            rules.observed_at_ns,
+            rules.valid_until_ns,
+        )
+        if common_rules is None:
+            common_rules = identity
+        if identity != common_rules or any(
+            assets.setdefault(a.name, a) != a for a in rules.assets
+        ):
+            raise ValueError("clearing clock shared venue rules differ")
+        work += len(rules.assets) * (end - opening + 1)
+        if work > 100_000:
+            raise ValueError("clearing clock member-event work bound exceeded")
+        _require_current_observation(state, _at(tape, opening))
+        rules._require_time(tape.events[-1].timestamp_ns)
+        if tuple(r.symbol for r in tape.events[0].rows) != tuple(
+            p.contract.symbol for p in state.account.positions
+        ):
+            raise ValueError("clearing clock tape roster differs")
+        used.add(tape.digest)
+    if used != {t.digest for t in plan.tapes} or any(
+        (t.events[0].index, t.events[-1].index) != (start, end) for t in plan.tapes
+    ):
+        raise ValueError("clearing clock has unused or misaligned tape")
+    for index in range(start, end + 1):
+        _common_observations(tuple(_at(t, index) for t in plan.tapes))
+
+
+def _advance_clock(
+    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingClockRequest
+) -> ClearingCommit:
+    if not plan.clock_enabled:
+        raise ValueError("clearing clock is disabled")
+    current = before.members[0].state.mark_index
+    if request.next_index != current + 1:
+        raise ValueError("clearing clock requires next observed index")
+    events = []
+    states = []
+    # Mark every member first, and use one shared observed capacity roster.
+    for member in before.members:
+        state = member.state
+        tape = _tape_for(plan, state)
+        assert isinstance(state, FuturesMarginAccount)
+        _require_current_observation(state, _at(tape, current))
+        if state.order_book.active_orders or state.reservations:
+            raise ValueError("clearing clock refuses ordinary pending orders")
+        event = _at(tape, request.next_index)
+        states.append(state)
+        events.append(event)
+    shared = _common_observations(tuple(events))
+    capacity = {name: row.executable_quantity for name, row in shared.items()}
+    # All native marks/funding are settled at the same observed row. The
+    # deterministic account-ID order allocates only the remaining capacity.
+    marked = tuple(
+        _mark_hyperliquid_event(s, e, expected_event_digest=e.digest)
+        for s, e in zip(states, events, strict=True)
+    )
+    updated = []
+    receipts = []
+    backstops = []
+    mark_delta = funding_delta = execution_delta = ZERO
+    for member, state, event, mark_state in zip(
+        before.members, states, events, marked, strict=True
+    ):
+        observed = replace(
+            event,
+            rows=tuple(
+                replace(r, executable_quantity=capacity[r.symbol]) for r in event.rows
+            ),
+        )
+        # Replay the exact pre-liquidation funded state for subsequent
+        # backstop evidence. This is immutable; only the native result commits.
+        funded = (
+            mark_state.fund_hyperliquid_hour(event.funding)
+            if event.funding
+            else mark_state
+        )
+        result = _advance_marked_hyperliquid_event(state, observed, mark_state)
+        if result.fills or result.expired_order_ids:
+            raise ValueError("clearing clock unexpectedly executed ordinary orders")
+        mark_change = sum(
+            (
+                p.quantity * p.contract.multiplier * (r.mark_price - p.mark_price)
+                for p, r in zip(state.account.positions, event.rows, strict=True)
+            ),
+            ZERO,
+        )
+        funding_change = (
+            -sum(
+                (
+                    p.quantity * p.contract.multiplier * f.oracle_price * f.hourly_rate
+                    for p, f in zip(state.account.positions, event.funding, strict=True)
+                ),
+                ZERO,
+            )
+            if event.funding
+            else ZERO
+        )
+        execution_change = ZERO
+        book = result.liquidation
+        if book is not None:
+            position = funded.account.positions[funded.account._index(book.symbol)]
+            execution_change = (
+                book.filled_quantity
+                * position.contract.multiplier
+                * (position.mark_price - book.execution_price)
+                - book.ordinary_fee_quote
+                - book.clearance_fee_quote
+            )
+            if book.before_digest != funded.digest:
+                raise ValueError("clearing clock liquidation preimage differs")
+            if book.status == "still_breached" and book.backstop_threshold_crossed:
+                backstops.append(BackstopEvidence(funded, book))
+        if (
+            mark_state.account.equity_quote - state.account.equity_quote != mark_change
+            or funded.account.equity_quote - mark_state.account.equity_quote
+            != funding_change
+            or result.after.account.equity_quote - funded.account.equity_quote
+            != execution_change
+            or result.net_equity_delta_quote
+            != mark_change + funding_change + execution_change
+            or result.after.account.net_external_clearing_quote
+            != state.account.net_external_clearing_quote
+            or result.after.account.external_clearing_operations
+            != state.account.external_clearing_operations
+        ):
+            raise ValueError(
+                "clearing clock native financial components do not reconcile"
+            )
+        for row, remaining in zip(
+            observed.rows, result.remaining_capacity, strict=True
+        ):
+            consumed = (
+                abs(book.filled_quantity)
+                if book is not None and book.symbol == row.symbol
+                else ZERO
+            )
+            if remaining != capacity[row.symbol] - consumed or remaining < ZERO:
+                raise ValueError("clearing clock shared capacity differs")
+            capacity[row.symbol] = remaining
+        updated.append(replace(member, state=result.after))
+        receipts.append((member.account_id, event.digest, result))
+        mark_delta += mark_change
+        funding_delta += funding_change
+        execution_delta += execution_change
+    evidence = tuple(backstops)
+    receipt = ClearingClockReceipt(
+        request.next_index,
+        events[0].timestamp_ns,
+        tuple(receipts),
+        tuple(sorted(capacity.items())),
+        amount(mark_delta, "clock mark delta"),
+        amount(funding_delta, "clock funding delta"),
+        amount(execution_delta, "clock execution delta"),
+        evidence,
+    )
+    commit = ClearingCommit(
+        request, plan.digest, before.sequence + 1, receipt, tuple(updated), evidence
+    )
+    if (
+        commit.after.total_equity_quote - before.total_equity_quote
+        != mark_delta + funding_delta + execution_delta
+    ):
+        raise ValueError("clearing clock total equity does not reconcile")
+    return commit

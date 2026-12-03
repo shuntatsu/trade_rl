@@ -1327,6 +1327,8 @@ def test_clearing_registry_persists_only_native_replayed_batch_transitions():
     assert {
         "trade_rl.simulation.product_accounts.liquidation_clearing",
         "trade_rl.simulation.product_accounts.credit_clearing",
+        "trade_rl.simulation.product_accounts.event",
+        "trade_rl.simulation.product_accounts.event_tape",
     } <= collect_imports(batch)
     assert not {"sqlite3", "psycopg"} & collect_imports(batch)
     assert "sqlite3" not in collect_imports(registry)

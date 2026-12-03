@@ -737,3 +737,170 @@ def test_atomic_frontier_and_journal_abort_after_insert(url, monkeypatch):
         ).fetchone() == (0,)
     committed = store.commit(request, expected_request_digest=request.digest)
     assert committed.after.member("FUND").account.wallet_quote == 200
+
+
+def test_clock_registry_native_history_restart_and_tamper(url):
+    from tests.simulation.test_clearing_clock import _plan as clock_plan
+    from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+    from trade_rl.artifacts.hashing import content_digest
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingClockRequest,
+        ClearingRequest,
+        apply_clearing_request,
+    )
+
+    plan = clock_plan()
+    store = _registry(url, plan)
+    state = plan.initial_snapshot()
+    committed = []
+
+    def submit(request):
+        nonlocal state
+        expected = apply_clearing_request(plan, state, request)
+        actual = store.commit(request, expected_request_digest=request.digest)
+        assert actual == expected
+        committed.append(actual)
+        state = actual.after
+        return actual
+
+    first = submit(ClearingClockRequest("HOUR", state.head_digest, 1))
+    submit(
+        ClearingRequest(
+            "PAY", state.head_digest, "A", "FUND", "flat_debt_payment", limit=F(80)
+        )
+    )
+    book = state.current_backstops[0].book
+    submit(
+        ClearingRequest(
+            "BACKSTOP",
+            state.head_digest,
+            "B",
+            "FUND",
+            "scope_backstop",
+            evidence_digest=book.digest,
+        )
+    )
+    last = submit(ClearingClockRequest("NEXT", state.head_digest, 2))
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=last.digest) == state
+    assert state.member("FUND").account.wallet_quote == F(7191, 10)
+    assert state.member("FUND").account.equity_quote == F(7691, 10)
+    assert (
+        reopened.commit(first.request, expected_request_digest=first.request.digest)
+        == first
+    )
+    with pytest.raises(ValueError, match="idempotency"):
+        wrong = replace(first.request, next_index=2)
+        reopened.commit(wrong, expected_request_digest=wrong.digest)
+    with pytest.raises(ValueError, match="stale"):
+        old = ClearingClockRequest("OLD", first.digest, 2)
+        reopened.commit(old, expected_request_digest=old.digest)
+    # Re-seal the last row and database frontier consistently; only native
+    # financial replay can expose the fabricated mark increment.
+    with _connect(url) as connection, connection.transaction():
+        raw = connection.execute(
+            "SELECT payload FROM clearing_registry_v1.journal WHERE batch_id=%s AND sequence=%s",
+            (plan.batch_id, last.sequence),
+        ).fetchone()[0]
+        value = strict_json_loads(raw.decode())
+        value["receipt"]["mark_delta_quote"] = "100"
+        value["receipt_digest"] = content_digest(value["receipt"])
+        changed = canonical_json_bytes(value)
+        digest = content_digest(value)
+        connection.execute(
+            "UPDATE clearing_registry_v1.journal SET payload=%s,digest=%s WHERE batch_id=%s AND sequence=%s",
+            (changed, digest, plan.batch_id, last.sequence),
+        )
+        connection.execute(
+            "UPDATE clearing_registry_v1.batches SET head=%s,total=total+%s WHERE id=%s",
+            (digest, len(changed) - len(raw), plan.batch_id),
+        )
+    with pytest.raises(ValueError, match="replay"):
+        reopened.read()
+    with pytest.raises(ValueError, match="replay"):
+        reopened.commit(first.request, expected_request_digest=first.request.digest)
+
+
+def test_clock_and_payment_share_one_postgres_frontier(url):
+    from tests.simulation.test_clearing_clock import _plan as clock_plan
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingClockRequest,
+        ClearingRequest,
+        apply_clearing_request,
+    )
+
+    plan = clock_plan()
+    store = _registry(url, plan)
+    initial = ClearingClockRequest("HOUR", plan.digest, 1)
+    first = store.commit(initial, expected_request_digest=initial.digest)
+    requests = (
+        ClearingClockRequest("CLOCK", first.digest, 2),
+        ClearingRequest(
+            "PAY", first.digest, "A", "FUND", "flat_debt_payment", limit=F(80)
+        ),
+    )
+    expected = {
+        r.operation_id: apply_clearing_request(plan, first.after, r) for r in requests
+    }
+    ctx = mp.get_context("spawn")
+    ready, results, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    processes = [
+        ctx.Process(target=_worker, args=(url, plan, r, ready, go, results))
+        for r in requests
+    ]
+    try:
+        for process in processes:
+            process.start()
+        assert {ready.get(timeout=15), ready.get(timeout=15)} == {"CLOCK", "PAY"}
+        go.set()
+        outcomes = [results.get(timeout=25), results.get(timeout=25)]
+        for process in processes:
+            process.join(10)
+            assert process.exitcode == 0
+        assert sorted(k for k, v in outcomes) == ["committed", "refused"]
+        assert "stale" in next(v for k, v in outcomes if k == "refused")
+        head = next(v for k, v in outcomes if k == "committed")
+        winner = next(r for r in expected.values() if r.digest == head)
+        assert store.read(expected_head_digest=head) == winner.after
+        assert winner.after.sequence == 2
+        loser = next(
+            r for r in requests if r.operation_id != winner.request.operation_id
+        )
+        fresh = replace(loser, expected_head_digest=head)
+        final = store.commit(fresh, expected_request_digest=fresh.digest)
+        assert final.after.member("A").account.wallet_quote == -F(108, 5)
+        assert final.after.member("FUND").account.wallet_quote == 920
+        assert all(m.state.mark_index == 2 for m in final.after.members)
+        assert store.read(expected_head_digest=final.digest) == final.after
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
+def test_clock_postgres_process_exit_before_commit_rolls_back_all_members(url):
+    from tests.simulation.test_clearing_clock import _plan as clock_plan
+    from trade_rl.simulation.stateful.clearing_batch import ClearingClockRequest
+
+    plan = clock_plan()
+    store = _registry(url, plan)
+    request = ClearingClockRequest("CRASH", plan.digest, 1)
+    process = mp.get_context("spawn").Process(
+        target=_crash_worker, args=(url, plan, request)
+    )
+    process.start()
+    try:
+        process.join(20)
+        assert process.exitcode == 73
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+    assert store.read(expected_head_digest=plan.digest) == plan.initial_snapshot()
+    result = store.commit(request, expected_request_digest=request.digest)
+    assert result.after.member("A").account.funding_pnl_quote == -F(9, 10)
+    assert result.after.member("B").account.funding_pnl_quote == -F(9, 10)
+    assert result.after.member("A").account.wallet_quote == -F(508, 5)
+    assert store.read(expected_head_digest=result.digest) == result.after

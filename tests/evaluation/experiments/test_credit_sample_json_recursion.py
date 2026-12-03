@@ -64,3 +64,52 @@ assert sum(credit_event_rewards(first, **context)) == first.total_reward
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_credit_sample_rejects_boundary_depth_without_raw_recursion():
+    script = """
+import sys
+from dataclasses import replace
+from hashlib import sha256
+from tests.evaluation.experiments.test_credit_study import _replays
+from trade_rl.evaluation.experiments.credit_study_samples import credit_event_rewards
+
+first, _, context = _replays()
+sys.setrecursionlimit(500)
+# Sweep across the canonical serializer's actual recursion boundary. The raw
+# receipt is already canonical and its digest matches, but its schema is invalid.
+# First and later actor receipts must both reject it via ValueError.
+for index in (0, len(first.step_receipts) - 1):
+    for depth in range(230, 261):
+        raw = b'{"x":' * depth + b'0' + b'}' * depth
+        receipts = list(first.step_receipts)
+        digests = list(first.step_digests)
+        receipts[index] = raw
+        digests[index] = sha256(raw).hexdigest()
+        malformed = replace(first, step_receipts=tuple(receipts), step_digests=tuple(digests))
+        try:
+            credit_event_rewards(malformed, **context)
+        except ValueError as error:
+            assert ('differs from sample context' in str(error)
+                    or isinstance(error.__cause__, RecursionError)), str(error)
+        else:
+            raise AssertionError('accepted invalid receipt schema')
+assert sum(credit_event_rewards(first, **context)) == first.total_reward
+for index in (0, len(first.step_receipts) - 1):
+    digests = list(first.step_digests)
+    digests[index] = 'f' * 64
+    try:
+        credit_event_rewards(replace(first, step_digests=tuple(digests)), **context)
+    except ValueError as error:
+        assert 'differs from sample context' in str(error)
+    else:
+        raise AssertionError('accepted incorrect receipt digest')
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

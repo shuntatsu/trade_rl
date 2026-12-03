@@ -614,3 +614,16 @@ def test_audit_ref_is_preserved_even_with_exact_merged_source() -> None:
         merged_pr_sources=(MergedPullRequestSource(branch.name, B),),
     )
     assert next(item for item in decisions if item.branch == branch).action == "keep"
+
+
+def test_merged_fenced_agent_lease_ref_is_preserved_without_task_end_proof() -> None:
+    from tools.agent_repo.coordination.leases import lease_branch_name
+
+    api = FakeApi()
+    lease_ref = lease_branch_name("T1057-HEAD-ADVANCE-20261203", 1, "shuntatsu")
+    api.current.append(BranchInfo(lease_ref, B, False))
+    api.merged.append(MergedPullRequestSource(lease_ref, B))
+    # A merged PR is not evidence of Task completion or lease reconciliation.
+    assert _apply(api) == ("feature/done",)
+    assert api.deleted == ["feature/done"]
+    assert {entry.name for entry in api.current} == {"main", lease_ref}

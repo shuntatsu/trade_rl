@@ -113,12 +113,25 @@ def test_unfinished_workflow_statuses_all_protect_branch_refs(
         assert method == "GET"
         assert suffix == "actions/runs"
         assert query is not None
+        if "status" not in query:
+            assert query == {"per_page": "100", "page": "1"}
+            return {
+                "total_count": len(seen_statuses),
+                "workflow_runs": [
+                    {"id": i, "status": st, "head_branch": f"task/{st}"}
+                    for i, st in enumerate(seen_statuses, 1)
+                ],
+            }
         status = query["status"]
         seen_statuses.append(status)
         return {
             "total_count": 1,
             "workflow_runs": [
-                {"id": 1, "head_branch": f"task/{status}", "status": status}
+                {
+                    "id": len(seen_statuses),
+                    "head_branch": f"task/{status}",
+                    "status": status,
+                }
             ],
         }
 
@@ -192,6 +205,15 @@ def test_unfinished_workflow_search_limit_fails_closed(
         assert method == "GET"
         assert suffix == "actions/runs"
         assert query is not None
+        if "status" not in query:
+            assert query == {"per_page": "100", "page": "1"}
+            return {
+                "total_count": count,
+                "workflow_runs": [
+                    {"id": i, "status": "requested", "head_branch": f"task/{i}"}
+                    for i in range(1, min(100, count) + 1)
+                ],
+            }
         if query["status"] != "requested":
             return {"total_count": 0, "workflow_runs": []}
         page = int(query["page"])
@@ -319,6 +341,14 @@ def test_transient_workflow_count_mismatch_restarts_the_complete_roster(
     ) -> dict[str, object]:
         nonlocal requested_count
         assert method == "GET" and suffix == "actions/runs" and query is not None
+        if "status" not in query:
+            assert requested_count == 2
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 2, "status": "requested", "head_branch": "feature/fresh"}
+                ],
+            }
         status = query["status"]
         seen.append(status)
         if status == "requested":
@@ -375,6 +405,14 @@ def test_bounded_backoff_recovers_after_three_transient_incomplete_rosters(
     ) -> dict[str, object]:
         nonlocal attempts
         assert method == "GET" and suffix == "actions/runs" and query is not None
+        if "status" not in query:
+            assert attempts == 4
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 1, "status": "requested", "head_branch": "feature/stable"}
+                ],
+            }
         status = query["status"]
         if status == "requested":
             attempts += 1
@@ -414,6 +452,16 @@ def test_six_transient_incomplete_workflow_rosters_recover_with_fresh_complete_r
         nonlocal attempted
         assert method == "GET" and suffix == "actions/runs" and query is not None
         assert query["page"] == "1"
+        if "status" not in query:
+            assert attempted == 7
+            return {
+                "total_count": 5,
+                "workflow_runs": [
+                    {"id": 100 + i, "status": st, "head_branch": "task/current"}
+                    for i, (a, st) in enumerate(statuses_seen, 1)
+                    if a == 7
+                ],
+            }
         status = query["status"]
         if status == "requested":
             attempted += 1
@@ -429,7 +477,11 @@ def test_six_transient_incomplete_workflow_rosters_recover_with_fresh_complete_r
         return {
             "total_count": 1,
             "workflow_runs": [
-                {"id": 100 + attempted, "status": status, "head_branch": "task/current"}
+                {
+                    "id": 100 + len(statuses_seen),
+                    "status": status,
+                    "head_branch": "task/current",
+                }
             ],
         }
 
@@ -558,6 +610,15 @@ def test_unfinished_workflow_exact_final_page_is_accepted(
         assert method == "GET"
         assert suffix == "actions/runs"
         assert query is not None
+        if "status" not in query:
+            assert query == {"per_page": "100", "page": "1"}
+            return {
+                "total_count": 101,
+                "workflow_runs": [
+                    {"id": i, "status": "requested", "head_branch": f"task/{i}"}
+                    for i in range(2, 102)
+                ],
+            }
         status = query["status"]
         if status != "requested":
             return {"total_count": 0, "workflow_runs": []}
@@ -597,6 +658,19 @@ def test_unfinished_workflow_multiple_status_pages_are_all_preserved(
         assert suffix == "actions/runs"
         assert query is not None
         assert query["per_page"] == "100"
+        if "status" not in query:
+            assert query == {"per_page": "100", "page": "1"}
+            return {
+                "total_count": len(statuses) * 101,
+                "workflow_runs": [
+                    {
+                        "id": 4000 + i,
+                        "status": "in_progress",
+                        "head_branch": f"in_progress/task/{i}",
+                    }
+                    for i in range(2, 102)
+                ],
+            }
         status = query["status"]
         page = int(query["page"])
         observed_requests.append((status, page))
@@ -769,6 +843,16 @@ def test_full_workflow_page_requires_empty_successor(
         method: str, suffix: str, *, query: dict[str, str] | None = None
     ) -> dict[str, object]:
         assert method == "GET" and suffix == "actions/runs" and query is not None
+        if "status" not in query:
+            assert not extra_run
+            assert query == {"per_page": "100", "page": "1"}
+            return {
+                "total_count": count,
+                "workflow_runs": [
+                    {"id": i, "status": "queued", "head_branch": f"task/{i}"}
+                    for i in range(1, min(100, count) + 1)
+                ],
+            }
         status = query["status"]
         if status != "queued":
             return {"total_count": 0, "workflow_runs": []}
@@ -796,3 +880,419 @@ def test_full_workflow_page_requires_empty_successor(
             f"task/{i}" for i in range(1, count + 1)
         )
         assert pages == expected_pages
+
+
+@pytest.mark.parametrize("same_branch", [True, False])
+def test_workflow_run_repeated_across_statuses_is_inconsistent(
+    monkeypatch: pytest.MonkeyPatch,
+    same_branch: bool,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        assert query is not None and query["page"] == "1"
+        status = query["status"]
+        calls.append(status)
+        if status in ("requested", "waiting"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 17,
+                        "status": status,
+                        "head_branch": (
+                            "feature/first"
+                            if same_branch or status == "requested"
+                            else "feature/second"
+                        ),
+                    }
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match=r"workflow run id 17.*requested.*waiting"):
+        api.active_workflow_branch_names()
+    assert calls == ["requested", "waiting"] * 8
+    assert len(sleeps) == 7
+
+
+def test_cross_status_drift_discards_entire_scan_before_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    attempts = 0
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        nonlocal attempts
+        assert method == "GET" and suffix == "actions/runs"
+        if "status" not in query:
+            assert attempts == 2
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 21, "status": "in_progress", "head_branch": "feature/fresh"}
+                ],
+            }
+        status = query["status"]
+        calls.append(status)
+        if status == "requested":
+            attempts += 1
+        if attempts == 1 and status in ("requested", "waiting"):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 17,
+                        "status": status,
+                        "head_branch": f"feature/discard-{status}",
+                    }
+                ],
+            }
+        if attempts == 2 and status == "in_progress":
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 21, "status": status, "head_branch": "feature/fresh"}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    assert api.active_workflow_branch_names() == frozenset({"feature/fresh"})
+    assert calls == [
+        "requested",
+        "waiting",
+        "requested",
+        "waiting",
+        "pending",
+        "queued",
+        "in_progress",
+    ]
+    assert sleeps == [0.2]
+
+
+def test_incomplete_workflow_page_reports_exact_safe_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo",
+        token="do-not-print-token",
+        api_url="https://api.github.test",
+    )
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        if query["status"] == "in_progress":
+            return {"total_count": 2, "workflow_runs": []}
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError) as error:
+        api.active_workflow_branch_names()
+    message = str(error.value)
+    for field in (
+        "status=in_progress",
+        "page=1",
+        "total_count=2",
+        "expected_rows=2",
+        "returned_rows=0",
+    ):
+        assert field in message
+    assert "do-not-print-token" not in message
+
+
+@pytest.mark.parametrize(
+    "variant", ["omitted", "wrong-status", "wrong-branch", "completed"]
+)
+def test_recent_page_disagreement_restarts_entire_workflow_roster(
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        assert query is not None and query["page"] == "1"
+        status = query.get("status")
+        calls.append(status or "recent")
+        if status is None:
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 71,
+                        "status": "completed"
+                        if variant == "completed"
+                        else "in_progress",
+                        "head_branch": "feature/other"
+                        if variant == "wrong-branch"
+                        else "feature/active",
+                    }
+                ],
+            }
+        if variant != "omitted" and status == (
+            "queued" if variant == "wrong-status" else "in_progress"
+        ):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 71,
+                        "status": status,
+                        "head_branch": "feature/active",
+                    }
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match=r"recent.*workflow run id 71"):
+        api.active_workflow_branch_names()
+    assert (
+        calls
+        == ["requested", "waiting", "pending", "queued", "in_progress", "recent"] * 8
+    )
+    assert len(sleeps) == 7
+
+
+def test_recent_page_omission_recovery_uses_fresh_filtered_roster(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    attempts = 0
+    calls: list[str] = []
+    sleeps: list[float] = []
+    current = {"id": 71, "status": "in_progress", "head_branch": "feature/active"}
+
+    def get(method, suffix, *, query=None):
+        nonlocal attempts
+        assert method == "GET" and suffix == "actions/runs"
+        status = query.get("status")
+        calls.append(status or "recent")
+        if status == "requested":
+            attempts += 1
+        if status is None or (attempts == 2 and status == "in_progress"):
+            return {"total_count": 1, "workflow_runs": [current.copy()]}
+        if attempts == 1 and status == "waiting":
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 72, "status": "waiting", "head_branch": "feature/discard"}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    assert api.active_workflow_branch_names() == frozenset({"feature/active"})
+    assert (
+        calls
+        == ["requested", "waiting", "pending", "queued", "in_progress", "recent"] * 2
+    )
+    assert sleeps == [0.2]
+
+
+def test_recent_page_is_bounded_corroboration_not_historical_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[dict[str, str]] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        calls.append(query.copy())
+        if "status" not in query:
+            return {
+                "total_count": 40000,
+                "workflow_runs": [
+                    {"id": n, "status": "completed", "head_branch": None}
+                    for n in range(101, 201)
+                ],
+            }
+        if query["status"] == "in_progress":
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {
+                        "id": 3,
+                        "status": "in_progress",
+                        "head_branch": "feature/older-active",
+                    }
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    assert api.active_workflow_branch_names() == frozenset({"feature/older-active"})
+    assert len(calls) == 6
+    assert calls[-1] == {"per_page": "100", "page": "1"}
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "short",
+        "duplicate",
+        "unknown",
+        "missing-id",
+        "missing-branch",
+        "negative-total",
+        "bool-total",
+        "complete-missing-active",
+    ],
+)
+def test_invalid_recent_workflow_page_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    current = {"id": 11, "status": "in_progress", "head_branch": "feature/active"}
+    calls = 0
+    sleeps: list[float] = []
+
+    def get(method, suffix, *, query=None):
+        nonlocal calls
+        assert method == "GET" and suffix == "actions/runs"
+        if "status" in query:
+            if query["status"] == "in_progress":
+                return {"total_count": 1, "workflow_runs": [current.copy()]}
+            return {"total_count": 0, "workflow_runs": []}
+        calls += 1
+        row = current.copy()
+        total = 1
+        rows = [row]
+        if variant == "short":
+            total = 2
+        elif variant == "duplicate":
+            rows = [row, row.copy()]
+            total = 2
+        elif variant == "unknown":
+            row["status"] = "future-unknown"
+        elif variant == "missing-id":
+            row.pop("id")
+        elif variant == "missing-branch":
+            row.pop("head_branch")
+        elif variant == "negative-total":
+            total = -1
+        elif variant == "bool-total":
+            total = True
+        else:
+            rows = [{"id": 12, "status": "completed", "head_branch": None}]
+        return {"total_count": total, "workflow_runs": rows}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr("tools.branch_hygiene.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="recent"):
+        api.active_workflow_branch_names()
+    retryable = variant in ("short", "complete-missing-active")
+    assert calls == (8 if retryable else 1)
+    assert len(sleeps) == (7 if retryable else 0)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "feature/../bad",
+        "feature/bad name",
+        "feature/x.lock",
+        "feature//bad",
+        "feature/\ud800",
+    ],
+)
+def test_invalid_active_ref_is_refused_before_recent_scan(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+    calls: list[str | None] = []
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        status = query.get("status")
+        calls.append(status)
+        if status in ("requested", None):
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 11, "status": "requested", "head_branch": name}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr(
+        "tools.branch_hygiene.time.sleep",
+        lambda _: pytest.fail("malformed ref retried"),
+    )
+    with pytest.raises(RuntimeError, match="head_branch"):
+        api.active_workflow_branch_names()
+    assert calls == ["requested"]
+
+
+def test_invalid_recent_active_ref_is_not_transient_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="token", api_url="https://api.github.test"
+    )
+
+    def get(method, suffix, *, query=None):
+        assert method == "GET" and suffix == "actions/runs"
+        if "status" not in query:
+            return {
+                "total_count": 1,
+                "workflow_runs": [
+                    {"id": 11, "status": "in_progress", "head_branch": "feature//bad"}
+                ],
+            }
+        return {"total_count": 0, "workflow_runs": []}
+
+    monkeypatch.setattr(api, "_request_json", get)
+    monkeypatch.setattr(
+        "tools.branch_hygiene.time.sleep",
+        lambda _: pytest.fail("malformed ref retried"),
+    )
+    with pytest.raises(RuntimeError, match="recent.*head_branch"):
+        api.active_workflow_branch_names()

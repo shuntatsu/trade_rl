@@ -14,11 +14,22 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
+from zlib import error as ZlibError
 
 from trade_rl._validation import require_git_sha, require_sha256
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.artifacts.verified_file import read_verified_bytes, verified_private_copy
 from trade_rl.evaluation.runs.provenance import runtime_environment_manifest
+
+# LZMA is optional in CPython; missing decoder support is operational.
+_WHEEL_DECOMPRESSION_ERRORS: tuple[type[Exception], ...]
+try:
+    from lzma import LZMAError
+except ImportError:
+    _WHEEL_DECOMPRESSION_ERRORS = (ZlibError, EOFError)
+else:
+    _WHEEL_DECOMPRESSION_ERRORS = (ZlibError, LZMAError, EOFError)
+
 
 EXTERNAL_SOURCE_PROVENANCE_SCHEMA: Final = "external_source_provenance_v1"
 _MAX_WHEEL_BYTES = 128 * 1024 * 1024
@@ -247,8 +258,27 @@ def _verify_wheel(source: ExternalPackageInput) -> None:
                         raise ValueError("wheel file outside reviewed roster")
                     if info.file_size != expected.size_bytes:
                         raise ValueError("wheel source size mismatch")
-                    with wheel.open(info) as handle:
-                        raw = handle.read(expected.size_bytes + 1)
+                    try:
+                        with wheel.open(info) as handle:
+                            raw = handle.read(expected.size_bytes + 1)
+                    except NotImplementedError as exc:
+                        raise ValueError("unsupported wheel compression") from exc
+                    except _WHEEL_DECOMPRESSION_ERRORS as exc:
+                        raise ValueError(
+                            "invalid wheel member compression stream"
+                        ) from exc
+                    except OSError as exc:
+                        # CPython bz2 reports corrupt bytes with this specific
+                        # errno-less OSError; preserve operational I/O errors.
+                        if (
+                            info.compress_type != zipfile.ZIP_BZIP2
+                            or type(exc) is not OSError
+                            or exc.args != ("Invalid data stream",)
+                        ):
+                            raise
+                        raise ValueError(
+                            "invalid wheel member compression stream"
+                        ) from exc
                     if (
                         len(raw) != expected.size_bytes
                         or sha256(raw).hexdigest() != expected.sha256

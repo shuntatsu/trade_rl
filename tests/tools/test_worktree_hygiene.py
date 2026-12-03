@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -148,6 +149,54 @@ def test_clean_merged_idle_worktree_is_removed(
     assert "feat/done" in git(env.repo, "branch", "--list", "feat/done")
     out = capsys.readouterr().out
     assert "- removed: 1" in out and "- failed: 0" in out
+
+
+@pytest.mark.parametrize("inside_scope", [False, True])
+@pytest.mark.parametrize("with_removable", [False, True])
+def test_apply_preserves_missing_detached_worktree_metadata(
+    env: Env, inside_scope: bool, with_removable: bool
+) -> None:
+    parent = env.scope if inside_scope else env.root / "outside"
+    missing = parent / "missing-detached"
+    git(env.repo, "worktree", "add", "-q", "--detach", str(missing), "main")
+    unique_head = env.commit(missing)
+    metadata = Path(git(missing, "rev-parse", "--absolute-git-dir"))
+    head_bytes = (metadata / "HEAD").read_bytes()
+    reflog_bytes = (metadata / "logs" / "HEAD").read_bytes()
+    assert unique_head != git(env.repo, "rev-parse", "origin/main")
+    assert not git(env.repo, "branch", "--contains", unique_head)
+    # Simulate a vanished checkout with a unique detached commit. Its Git
+    # registration/reflog is the remaining named evidence for recovery.
+    shutil.rmtree(missing)
+    git(env.repo, "config", "gc.worktreePruneExpire", "now")
+    preview = subprocess.run(
+        ["git", "worktree", "prune", "--dry-run", "--verbose"],
+        cwd=env.repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "missing-detached" in preview.stdout + preview.stderr
+    if with_removable:
+        done = env.add("done")
+        env.age(done)
+
+    assert env.run("--apply") == 0
+
+    assert metadata.is_dir()
+    assert (metadata / "HEAD").read_bytes() == head_bytes
+    assert (metadata / "logs" / "HEAD").read_bytes() == reflog_bytes
+    registrations = git(env.repo, "worktree", "list", "--porcelain", "-z")
+    paths = {
+        Path(field.removeprefix("worktree ")).resolve()
+        for field in registrations.split("\0")
+        if field.startswith("worktree ")
+    }
+    assert missing.resolve() in paths
+    assert git(env.repo, "cat-file", "-t", unique_head) == "commit"
+    if with_removable:
+        assert not done.exists()
+        assert not env.exists(done)
 
 
 def test_default_mode_is_read_only(
@@ -681,10 +730,26 @@ def test_error_after_removal_reports_actual_count_and_exits_one(
     wt = env.add("gone")
     env.age(wt)
 
-    def boom(repo_root: Path) -> str | None:
+    real_apply = wh.apply_removals
+
+    def boom(
+        repo_root: Path,
+        decisions: Sequence[wh.WorktreeDecision],
+        *,
+        delete_local_branches: bool = False,
+        allow_ignored_data: bool = False,
+        results: list[wh.ApplyResult] | None = None,
+    ) -> list[wh.ApplyResult]:
+        real_apply(
+            repo_root,
+            decisions,
+            delete_local_branches=delete_local_branches,
+            allow_ignored_data=allow_ignored_data,
+            results=results,
+        )
         raise OSError("disk went away")
 
-    monkeypatch.setattr(wh, "prune_worktrees", boom)
+    monkeypatch.setattr(wh, "apply_removals", boom)
     assert env.run("--apply") == 1
     captured = capsys.readouterr()
     assert not wt.exists()
@@ -894,12 +959,15 @@ def test_probe_restore_failure_stops_run_and_skips_prune(
         else:
             real_rename(src, dst)
 
-    def prune(repo_root: Path) -> str | None:
-        calls.append("prune")
-        return None
+    real_git = wh._git
+
+    def observe_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "prune"):
+            calls.append("prune")
+        return real_git(cwd, *args)
 
     monkeypatch.setattr(wh.os, "rename", rename)
-    monkeypatch.setattr(wh, "prune_worktrees", prune)
+    monkeypatch.setattr(wh, "_git", observe_git)
     assert env.run("--apply") == 1
     captured = capsys.readouterr()
     probe = first.with_name(f"{first.name}.hygiene-probe-{os.getpid()}")

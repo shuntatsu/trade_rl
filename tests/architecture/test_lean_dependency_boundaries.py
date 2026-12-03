@@ -1033,3 +1033,30 @@ def test_multi_collateral_study_reuses_store_comparison_episode_and_bootstrap():
                 "trade_rl.evaluation.final_test",
             )
         )
+
+
+def test_multi_collateral_controlled_experiment_delegates_to_study_and_store():
+    directory = PACKAGE / "evaluation" / "experiments"
+    assert {
+        "trade_rl.evaluation.experiments.multi_collateral_study",
+        "trade_rl.evaluation.experiments.multi_collateral_experiment_contract",
+        "trade_rl.evaluation.experiments.store",
+    } <= collect_imports(directory / "multi_collateral_experiment.py")
+    for name in (
+        "multi_collateral_experiment.py",
+        "multi_collateral_experiment_contract.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / name)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.final_test",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.integrations",
+                "trade_rl.evaluation.runs",
+            )
+        )

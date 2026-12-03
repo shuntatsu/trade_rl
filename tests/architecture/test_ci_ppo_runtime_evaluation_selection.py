@@ -131,3 +131,24 @@ def test_ppo_runtime_requires_actual_multi_collateral_seed_study():
     assert "assert len(multi_study) == 1" in job
     assert "multi_study[0].find(tag)" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_multi_collateral_experiment_and_failure():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/experiments/test_multi_collateral_experiment.py" in job
+    assert '"test_multi_collateral_experiment"' in job
+    assert (
+        '"test_real_multi_collateral_registered_experiment_and_freeze_replayed[budget]"'
+        in job
+    )
+    assert (
+        '"test_real_multi_collateral_registered_experiment_and_freeze_replayed[features]"'
+        in job
+    )
+    assert (
+        '"test_real_multi_collateral_failed_child_prefix_is_retained_without_selection"'
+        in job
+    )
+    assert "assert len(multi_experiment) == 3" in job
+    assert '("skipped", "failure", "error")' in job

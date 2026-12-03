@@ -65,9 +65,18 @@ def _observe(source: ExternalPackageInput) -> tuple[tuple[str, str], ...]:
         )
         attrs = vars(module)
         spec = attrs.get("__spec__")
-        if type(spec) is not ModuleSpec or type(spec.loader) is not SourceFileLoader:
+        if type(spec) is not ModuleSpec:
             raise ValueError("loaded module is not a regular source import")
+        if (
+            not {"loader", "name", "origin", "submodule_search_locations"}
+            <= vars(spec).keys()
+        ):
+            raise ValueError("loaded module has incomplete import spec metadata")
         loader = spec.loader
+        if type(loader) is not SourceFileLoader:
+            raise ValueError("loaded module is not a regular source import")
+        if not {"name", "path"} <= vars(loader).keys():
+            raise ValueError("loaded module has incomplete source loader metadata")
         if (
             spec.name != name
             or spec.origin != expected

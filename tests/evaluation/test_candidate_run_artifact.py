@@ -1015,6 +1015,20 @@ def test_candidate_reader_rejects_unrepresentable_numeric_config(
     assert reader(published.root).artifact_digest == before
 
 
+_SYMBOL_REPLAY_OVERFLOW_CASES = [
+    ("symbol_quantities", "candidate replay evidence is malformed"),
+    ("symbol_remainders", "candidate replay order remainder is malformed"),
+    *[
+        (f"symbol_audit.{name}", "candidate minimum-hold audit is malformed")
+        for name in (
+            "position_quantity_before",
+            "position_quantity_after",
+            "target_weight",
+        )
+    ],
+]
+
+
 @pytest.mark.parametrize(
     "reader",
     [
@@ -1023,42 +1037,84 @@ def test_candidate_reader_rejects_unrepresentable_numeric_config(
     ],
 )
 @pytest.mark.parametrize(
-    "field,message",
+    ("schema", "field", "message"),
     [
-        ("final_cash", "candidate shared-cash final account value is malformed"),
-        (
-            "final_portfolio_value",
-            "candidate shared-cash final account value is malformed",
-        ),
-        ("final_quantities", "candidate shared-cash terminal evidence is malformed"),
-        ("metrics", "candidate shared-cash metric is malformed"),
-        (
-            "active_order_remainders",
-            "candidate shared-cash order remainder is malformed",
-        ),
-        ("symbol_quantities", "candidate replay evidence is malformed"),
-        ("symbol_remainders", "candidate replay order remainder is malformed"),
-        ("symbol_audit", "candidate minimum-hold audit is malformed"),
+        *[
+            ("lean_candidate_result_v10", field, message)
+            for field, message in [
+                (
+                    "final_cash",
+                    "candidate shared-cash final account value is malformed",
+                ),
+                (
+                    "final_portfolio_value",
+                    "candidate shared-cash final account value is malformed",
+                ),
+                (
+                    "final_quantities",
+                    "candidate shared-cash terminal evidence is malformed",
+                ),
+                (
+                    "active_order_remainders",
+                    "candidate shared-cash order remainder is malformed",
+                ),
+                *[
+                    (f"metrics.{name}", "candidate shared-cash metric is malformed")
+                    for name in (
+                        "total_return",
+                        "sharpe",
+                        "sortino",
+                        "max_drawdown",
+                        "turnover_total",
+                        "total_cost",
+                        "funding_pnl",
+                        "borrow_cost",
+                    )
+                ],
+                *_SYMBOL_REPLAY_OVERFLOW_CASES,
+            ]
+        ],
+        *[
+            (schema, field, message)
+            for schema in ("lean_candidate_result_v5", "lean_candidate_result_v6")
+            for field, message in _SYMBOL_REPLAY_OVERFLOW_CASES
+        ],
     ],
 )
 @pytest.mark.parametrize(
     "oversized", [10**400, -(10**400)], ids=["positive", "negative"]
 )
-def test_candidate_reader_rejects_oversized_shared_cash_evidence(
-    shared_cash_candidate_artifact, reader, field, message, oversized
-):
-    artifact = shared_cash_candidate_artifact
+def test_candidate_reader_rejects_oversized_replay_evidence(
+    tmp_path, shared_cash_candidate_result, reader, schema, field, message, oversized
+) -> None:
+    result = shared_cash_candidate_result
+    if schema != "lean_candidate_result_v10":
+        result = replace(
+            result, comparison=replace(result.comparison, shared_cash_ppo=None)
+        )
+    artifact = candidate_artifact.publish_candidate_run(
+        tmp_path / "run", result, build_candidate_run_provenance()
+    )
+    summary = json.loads(artifact.summary_path.read_bytes())
+    if schema != "lean_candidate_result_v10":
+        assert "shared_cash_ppo" not in summary
+        summary["schema_version"] = schema
+        summary["candidate_config"].pop("forecast_switch_cost")
+        summary["candidate_config"].pop("supervised_forecast_horizon_hours")
+        if schema == "lean_candidate_result_v5":
+            summary["evaluation"].pop("expected_periods")
+        artifact.summary_path.write_bytes(json.dumps(summary).encode())
+
     original = artifact.summary_path.read_bytes()
-    before = reader(artifact.root).artifact_digest
-    summary = json.loads(original)
-    portfolio = summary["shared_cash_ppo"]
-    if field == "final_quantities":
-        portfolio[field][0] = oversized
-    elif field == "metrics":
-        portfolio[field]["total_return"] = oversized
-    elif field == "active_order_remainders":
-        portfolio[field] = [{"order_id": "synthetic", "remaining_quantity": oversized}]
-    elif field.startswith("symbol_"):
+    returns = artifact.returns_path.read_bytes()
+    provenance = artifact.provenance_path.read_bytes()
+    loaded = reader(artifact.root)
+    if isinstance(loaded, candidate_artifact.CandidateRunArtifactIdentity):
+        assert loaded.result_schema_version == schema
+    else:
+        assert loaded.summary["schema_version"] == schema
+    before = loaded.artifact_digest
+    if field.startswith("symbol_"):
         strategy = summary["by_symbol"][0]["strategies"][0]
         if field == "symbol_quantities":
             strategy["final_quantities"][0] = oversized
@@ -1067,27 +1123,41 @@ def test_candidate_reader_rejects_oversized_shared_cash_evidence(
                 {"order_id": "synthetic", "remaining_quantity": oversized}
             ]
         else:
-            strategy["minimum_hold_audit"] = [
-                {
-                    "index": 0,
-                    "requested_intent": 0,
-                    "effective_intent": 0,
-                    "position_age_bars": 0,
-                    "position_age_bars_after": 0,
-                    "position_quantity_before": 0.0,
-                    "position_quantity_after": 0.0,
-                    "target_weight": oversized,
-                    "minimum_hold_suppressed": True,
-                    "minimum_hold_unlocked": False,
-                    "risk_reasons": [],
-                }
-            ]
+            event = {
+                "index": 0,
+                "requested_intent": 0,
+                "effective_intent": 0,
+                "position_age_bars": 0,
+                "position_age_bars_after": 0,
+                "position_quantity_before": 0.0,
+                "position_quantity_after": 0.0,
+                "target_weight": 0.0,
+                "minimum_hold_suppressed": True,
+                "minimum_hold_unlocked": False,
+                "risk_reasons": [],
+            }
+            event[field.removeprefix("symbol_audit.")] = oversized
+            strategy["minimum_hold_audit"] = [event]
     else:
-        portfolio[field] = oversized
+        portfolio = summary["shared_cash_ppo"]
+        if field == "final_quantities":
+            portfolio[field][0] = oversized
+        elif field.startswith("metrics."):
+            portfolio["metrics"][field.removeprefix("metrics.")] = oversized
+        elif field == "active_order_remainders":
+            portfolio[field] = [
+                {"order_id": "synthetic", "remaining_quantity": oversized}
+            ]
+        else:
+            portfolio[field] = oversized
     malformed = json.dumps(summary).encode()
     artifact.summary_path.write_bytes(malformed)
-    with pytest.raises(ValueError, match=message):
-        reader(artifact.root)
-    assert artifact.summary_path.read_bytes() == malformed
-    artifact.summary_path.write_bytes(original)
+    try:
+        with pytest.raises(ValueError, match=message):
+            reader(artifact.root)
+        assert artifact.summary_path.read_bytes() == malformed
+        assert artifact.returns_path.read_bytes() == returns
+        assert artifact.provenance_path.read_bytes() == provenance
+    finally:
+        artifact.summary_path.write_bytes(original)
     assert reader(artifact.root).artifact_digest == before

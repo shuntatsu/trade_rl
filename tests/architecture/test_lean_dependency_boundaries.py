@@ -1266,3 +1266,56 @@ def test_joint_allocation_reuses_native_episode_and_actor_journal():
                 "stable_baselines3",
             )
         )
+
+
+def test_external_clearing_reuses_native_owners_without_automatic_learning_route():
+    product = PACKAGE / "simulation" / "product_accounts"
+    stateful = PACKAGE / "simulation" / "stateful"
+    futures = product / "liquidation_clearing.py"
+    credit = product / "credit_clearing.py"
+    partition = stateful / "hyperliquid_partition_clearing.py"
+    assert {
+        "trade_rl.simulation.product_accounts.futures",
+        "trade_rl.simulation.product_accounts.reservation",
+        "trade_rl.simulation.product_accounts.liquidation",
+        "trade_rl.simulation.product_accounts.event_tape",
+    } <= collect_imports(futures)
+    assert "trade_rl.simulation.product_accounts.credit_reservation" in collect_imports(
+        credit
+    )
+    assert {
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.stateful.hyperliquid_collateral_session",
+    } <= collect_imports(partition)
+    for path in (futures, credit, partition):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    for path in (
+        product / "event.py",
+        product / "isolated_event.py",
+        product / "collateral_event.py",
+        product / "credit_event.py",
+        stateful / "hyperliquid_partition_episode.py",
+        stateful / "multi_collateral_episode.py",
+    ):
+        assert not any(
+            module.endswith(
+                (
+                    "liquidation_clearing",
+                    "credit_clearing",
+                    "hyperliquid_partition_clearing",
+                )
+            )
+            for module in collect_imports(path)
+        )

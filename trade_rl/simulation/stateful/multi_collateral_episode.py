@@ -105,6 +105,10 @@ class MultiCollateralEpisode:
             or type(self.config) is not MultiCollateralEpisodeConfig
         ):
             raise ValueError("episode requires native cursor and config")
+        if self.session.state.account.external_clearing_operations:
+            raise ValueError(
+                "ordinary multi-collateral episode rejects external clearing history"
+            )
         if self.config.allocation is not None:
             inventory = self.session.state.account.collateral
             if (

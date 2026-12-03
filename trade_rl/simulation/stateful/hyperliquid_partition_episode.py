@@ -100,6 +100,13 @@ class HyperliquidPartitionEpisode:
             or type(self.config) is not HyperliquidPartitionEpisodeConfig
         ):
             raise ValueError("episode requires native cursor and config")
+        if any(
+            scope.account.external_clearing_operations
+            for scope in self.session.portfolio.scopes
+        ):
+            raise ValueError(
+                "ordinary partition episode rejects external clearing history"
+            )
         first, last = self.session.event_window
         stop = last - self.config.terminal_reserve_events
         if stop <= first:

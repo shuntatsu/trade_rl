@@ -340,16 +340,7 @@ def test_unsupported_wheel_source_compression_is_invalid_archive(inputs):
     assert _verify(core, research).research == research.pin
 
 
-@pytest.mark.parametrize(
-    ("method", "expected_cause"),
-    [
-        (zipfile.ZIP_DEFLATED, zlib.error),
-        (zipfile.ZIP_BZIP2, OSError),
-        (zipfile.ZIP_LZMA, lzma.LZMAError),
-    ],
-)
-def test_corrupt_pinned_compressed_source_refused(inputs, method, expected_cause):
-    core, research = inputs
+def _with_compression(research, method):
     with zipfile.ZipFile(research.wheel, "w", compression=method) as wheel:
         for row in research.pin.files:
             wheel.writestr(
@@ -366,6 +357,21 @@ def test_corrupt_pinned_compressed_source_refused(inputs, method, expected_cause
             research.pin, wheel_sha256=_hash(original), wheel_size_bytes=len(original)
         ),
     )
+    return valid
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_cause"),
+    [
+        (zipfile.ZIP_DEFLATED, zlib.error),
+        (zipfile.ZIP_BZIP2, OSError),
+        (zipfile.ZIP_LZMA, lzma.LZMAError),
+    ],
+)
+def test_corrupt_pinned_compressed_source_refused(inputs, method, expected_cause):
+    core, research = inputs
+    valid = _with_compression(research, method)
+    original = research.wheel.read_bytes()
     before = _verify(core, valid)
     with zipfile.ZipFile(research.wheel) as wheel:
         member = wheel.getinfo("research_test/__init__.py")
@@ -404,19 +410,38 @@ def test_corrupt_pinned_compressed_source_refused(inputs, method, expected_cause
     assert _verify(core, valid, expected=before.digest) == before
 
 
-def test_member_operational_io_error_not_reclassified(inputs, monkeypatch):
+@pytest.mark.parametrize(
+    "method",
+    [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA],
+)
+@pytest.mark.parametrize("kind", ["device", "permission", "errno-less"])
+def test_member_operational_io_error_not_reclassified(
+    inputs, monkeypatch, method, kind
+):
     core, research = inputs
+    research = _with_compression(research, method)
     before = _verify(core, research)
     original = research.wheel.read_bytes()
-    failure = OSError(errno.EIO, "synthetic device read failure")
+    failure = {
+        "device": OSError(errno.EIO, "synthetic device read failure"),
+        "permission": PermissionError(errno.EACCES, "synthetic permission failure"),
+        "errno-less": OSError("synthetic unrelated read failure"),
+    }[kind]
+    real_read = zipfile.ZipExtFile.read
+    observed = []
 
-    def fail_read(*args, **kwargs):
-        raise failure
+    def fail_read(handle, *args, **kwargs):
+        if handle.name == "research_test/__init__.py":
+            assert handle._compress_type == method
+            observed.append(handle.name)
+            raise failure
+        return real_read(handle, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(zipfile.ZipExtFile, "read", fail_read)
         with pytest.raises(OSError) as caught:
             _verify(core, research)
         assert caught.value is failure
+    assert observed == ["research_test/__init__.py"]
     assert research.wheel.read_bytes() == original
     assert _verify(core, research, expected=before.digest) == before

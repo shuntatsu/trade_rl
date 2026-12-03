@@ -21,6 +21,10 @@ from trade_rl.evaluation.runs.external_provenance import (
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     package = "external_import_test"
+    # A stale entry would bypass the actual import and its new source root.
+    assert not any(
+        name == package or name.startswith(package + ".") for name in sys.modules
+    )
     root = tmp_path / package
     root.mkdir()
     files = {"__init__.py": b"VALUE = 1\n", "policy.py": b"VALUE = 2\n"}
@@ -43,11 +47,13 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     import importlib
 
-    importlib.import_module(package + ".policy")
-    yield item
-    for name in tuple(sys.modules):
-        if name == package or name.startswith(package + "."):
-            sys.modules.pop(name, None)
+    try:
+        importlib.import_module(package + ".policy")
+        yield item
+    finally:
+        for name in tuple(sys.modules):
+            if name == package or name.startswith(package + "."):
+                sys.modules.pop(name, None)
 
 
 def verify(source, **kwargs):
@@ -87,32 +93,34 @@ def test_actual_imports_and_repeat_are_bound(source):
 def test_wrong_loaded_origin_or_bytes_refused(source, monkeypatch, kind):
     name = source.pin.package + ".policy"
     module = sys.modules[name]
-    if kind == "file":
-        monkeypatch.setattr(
-            module, "__file__", str(source.installed_package / "__init__.py")
-        )
-    elif kind == "spec":
-        monkeypatch.setattr(
-            module.__spec__, "origin", str(source.installed_package / "__init__.py")
-        )
-    elif kind == "loader":
-        monkeypatch.setattr(module.__spec__, "loader", object())
-    elif kind == "path":
-        monkeypatch.setattr(sys.modules[source.pin.package], "__path__", ["other"])
-    elif kind == "name":
-        monkeypatch.setattr(module, "__name__", "alias")
-    elif kind == "missing":
-        monkeypatch.delitem(sys.modules, name)
-    elif kind == "extra":
-        monkeypatch.setitem(
-            sys.modules, source.pin.package + ".extra", ModuleType("extra")
-        )
-    elif kind == "bytes":
-        (source.installed_package / "policy.py").write_bytes(b"VALUE = 9\n")
-    else:
-        monkeypatch.setitem(sys.modules, name, object())
-    with pytest.raises(ValueError):
-        verify(source)
+    # Restore sys.modules before source teardown removes its imports.
+    with monkeypatch.context() as patch:
+        if kind == "file":
+            patch.setattr(
+                module, "__file__", str(source.installed_package / "__init__.py")
+            )
+        elif kind == "spec":
+            patch.setattr(
+                module.__spec__, "origin", str(source.installed_package / "__init__.py")
+            )
+        elif kind == "loader":
+            patch.setattr(module.__spec__, "loader", object())
+        elif kind == "path":
+            patch.setattr(sys.modules[source.pin.package], "__path__", ["other"])
+        elif kind == "name":
+            patch.setattr(module, "__name__", "alias")
+        elif kind == "missing":
+            patch.delitem(sys.modules, name)
+        elif kind == "extra":
+            patch.setitem(
+                sys.modules, source.pin.package + ".extra", ModuleType("extra")
+            )
+        elif kind == "bytes":
+            (source.installed_package / "policy.py").write_bytes(b"VALUE = 9\n")
+        else:
+            patch.setitem(sys.modules, name, object())
+        with pytest.raises(ValueError):
+            verify(source)
 
 
 def test_required_roster_and_expected_digest_refused(source):
@@ -141,15 +149,22 @@ def test_wrong_loader_path_is_not_accepted(source, monkeypatch):
     loader = importlib.machinery.SourceFileLoader(
         module.__name__, str(source.installed_package / "__init__.py")
     )
-    monkeypatch.setattr(module.__spec__, "loader", loader)
-    monkeypatch.setattr(module, "__loader__", loader)
-    with pytest.raises(ValueError):
-        verify(source)
+    with monkeypatch.context() as patch:
+        patch.setattr(module.__spec__, "loader", loader)
+        patch.setattr(module, "__loader__", loader)
+        with pytest.raises(ValueError):
+            verify(source)
 
 
 @pytest.mark.parametrize(
     ("owner", "attribute", "message"),
     [
+        ("module", "__spec__", "loaded module is not a regular source import"),
+        (
+            "module",
+            "__loader__",
+            "loaded module origin differs from the pinned package",
+        ),
         ("spec", "loader", "loaded module has incomplete import spec metadata"),
         ("spec", "name", "loaded module has incomplete import spec metadata"),
         ("spec", "origin", "loaded module has incomplete import spec metadata"),
@@ -168,7 +183,11 @@ def test_incomplete_native_import_metadata_refused(
 ):
     before = verify(source)
     module = sys.modules[source.pin.package + suffix]
-    target = module.__spec__ if owner == "spec" else module.__loader__
+    target = {
+        "module": module,
+        "spec": module.__spec__,
+        "loader": module.__loader__,
+    }[owner]
     with monkeypatch.context() as patch:
         patch.delattr(target, attribute)
         with pytest.raises(ValueError, match=f"^{message}$"):
@@ -211,12 +230,18 @@ def test_invalid_native_import_metadata_values_refused(
     assert verify(source, expected_observation_digest=before.digest) == before
 
 
-@pytest.mark.parametrize("value", [None, "", [], ["foreign"]])
-def test_invalid_package_search_locations_refused(source, monkeypatch, value):
+@pytest.mark.parametrize("value", [None, "", [], ["foreign"], "mixed"])
+@pytest.mark.parametrize("attribute", ["submodule_search_locations", "__path__"])
+def test_invalid_package_search_locations_refused(
+    source, monkeypatch, value, attribute
+):
     before = verify(source)
     package = sys.modules[source.pin.package]
+    if value == "mixed":
+        value = [str(source.installed_package), "foreign"]
+    target = package.__spec__ if attribute == "submodule_search_locations" else package
     with monkeypatch.context() as patch:
-        patch.setattr(package.__spec__, "submodule_search_locations", value)
+        patch.setattr(target, attribute, value)
         with pytest.raises(
             ValueError, match="^loaded package search path differs from its pin$"
         ):
@@ -224,10 +249,12 @@ def test_invalid_package_search_locations_refused(source, monkeypatch, value):
     assert verify(source, expected_observation_digest=before.digest) == before
 
 
-@pytest.mark.parametrize("value", ["", [], ["foreign"]])
+@pytest.mark.parametrize("value", ["", [], ["foreign"], "pinned"])
 def test_invalid_leaf_search_locations_refused(source, monkeypatch, value):
     before = verify(source)
     leaf = sys.modules[source.pin.package + ".policy"]
+    if value == "pinned":
+        value = [str(source.installed_package)]
     # None is required for a real non-package module, not a malformed value.
     assert leaf.__spec__.submodule_search_locations is None
     with monkeypatch.context() as patch:

@@ -1,0 +1,107 @@
+"""Observe local Git workspace counts, never authorize or perform cleanup."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Sequence
+
+TARGET_PER_KIND = 10
+WORKTREES = ("worktree", "list", "--porcelain", "-z")
+BRANCHES = ("for-each-ref", "--format=%(refname)", "refs/heads")
+
+
+class BudgetError(RuntimeError):
+    """An incomplete or changing observation is not a passing budget check."""
+
+
+def count_worktrees(raw: bytes) -> int:
+    """Count every registration, including bare, detached, locked and missing."""
+    if not raw.endswith(b"\0\0"):
+        raise BudgetError("incomplete worktree roster")
+    paths: set[bytes] = set()
+    for block in raw[:-2].split(b"\0\0"):
+        fields = block.split(b"\0")
+        path = fields[0].removeprefix(b"worktree ")
+        if not fields[0].startswith(b"worktree ") or not path or path in paths:
+            raise BudgetError("invalid or duplicate worktree registration")
+        identity = fields[1:]
+        heads = [f for f in identity if f.startswith(b"HEAD ")]
+        if identity == [b"bare"]:
+            pass
+        elif len(heads) != 1 or not re.fullmatch(
+            rb"HEAD (?:[0-9a-f]{40}|[0-9a-f]{64})", heads[0]
+        ):
+            raise BudgetError("missing or invalid worktree HEAD")
+        paths.add(path)
+    return len(paths)
+
+
+def count_local_branches(raw: bytes) -> int:
+    """Count refs/heads only; no remote-tracking refs, tags, or stash."""
+    if not raw:
+        return 0
+    if not raw.endswith(b"\n"):
+        raise BudgetError("incomplete local branch roster")
+    refs = raw[:-1].split(b"\n")
+    prefix = b"refs/heads/"
+    if len(set(refs)) != len(refs) or any(
+        not ref.startswith(prefix) or len(ref) == len(prefix) or b"\0" in ref
+        for ref in refs
+    ):
+        raise BudgetError("invalid or duplicate local branch")
+    return len(refs)
+
+
+def observe(read: Callable[[Sequence[str]], bytes]) -> dict[str, int | bool]:
+    """Compare two sequential observations; this is not an atomic snapshot."""
+    worktrees = read(WORKTREES)
+    branches = read(BRANCHES)
+    count = count_worktrees(worktrees)
+    branch_count = count_local_branches(branches)
+    if read(WORKTREES) != worktrees or read(BRANCHES) != branches:
+        raise BudgetError("local roster changed during observation")
+    return {
+        "worktrees": count,
+        "local_branches": branch_count,
+        "target_per_kind": TARGET_PER_KIND,
+        "within_budget": count <= TARGET_PER_KIND and branch_count <= TARGET_PER_KIND,
+        "cleanup_authorized": False,
+    }
+
+
+def _read(args: Sequence[str], cwd: Path) -> bytes:
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BudgetError(f"could not observe local Git {args[0]}") from exc
+
+
+def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+    start = Path.cwd() if cwd is None else cwd
+    try:
+        report = observe(lambda args: _read(args, start))
+    except BudgetError as exc:
+        print(f"local_workspace_budget: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["within_budget"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,122 @@
+"""Budget observations only; isolated real Git and malformed input oracles."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tools.local_workspace_budget import (
+    BudgetError,
+    count_local_branches,
+    count_worktrees,
+    main,
+    observe,
+)
+
+
+def git(path: Path, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "-C", str(path), *args], stderr=subprocess.PIPE
+    )
+
+
+def test_real_git_counts_all_registrations_and_local_refs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    linked = tmp_path / "detached\npath"
+    missing = tmp_path / "missing"
+    git(repo, "worktree", "add", "--detach", str(linked))
+    git(repo, "worktree", "add", "--detach", str(missing))
+    git(repo, "worktree", "lock", "--reason", "test", str(linked))
+    shutil.rmtree(missing)
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["within_budget"] is True
+    for i in range(10):
+        git(repo, "branch", f"task-{i}")
+    before = git(repo, "worktree", "list", "--porcelain", "-z")
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads")
+    assert main([], cwd=repo) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data == {
+        "worktrees": 3,
+        "local_branches": 11,
+        "target_per_kind": 10,
+        "within_budget": False,
+        "cleanup_authorized": False,
+    }
+    assert git(repo, "worktree", "list", "--porcelain", "-z") == before
+    assert git(repo, "for-each-ref", "--format=%(refname)", "refs/heads") == refs
+
+
+def test_exact_boundary_and_independent_limits() -> None:
+    def get(worktrees: int, branches: int):
+        w = b"".join(
+            f"worktree /repo/{i}\0HEAD {'a' * 40}\0detached\0\0".encode()
+            for i in range(worktrees)
+        )
+        b = b"".join(f"refs/heads/task-{i}\n".encode() for i in range(branches))
+        return observe(lambda args: w if args[0] == "worktree" else b)
+
+    assert get(10, 10)["within_budget"] is True
+    assert get(11, 0)["within_budget"] is False
+    assert get(1, 11)["within_budget"] is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"worktree /a\0",
+        b"worktree /a\0HEAD " + b"a" * 41 + b"\0detached\0\0",
+        b"HEAD a\0\0",
+        b"worktree /a\0\0worktree /a\0\0",
+        b"worktree \0\0",
+    ],
+)
+def test_invalid_worktree_roster(raw: bytes) -> None:
+    with pytest.raises(BudgetError):
+        count_worktrees(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"refs/heads/a",
+        b"refs/tags/a\n",
+        b"refs/heads/a\nrefs/heads/a\n",
+        b"refs/heads/\n",
+    ],
+)
+def test_invalid_branch_roster(raw: bytes) -> None:
+    with pytest.raises(BudgetError):
+        count_local_branches(raw)
+
+
+def test_roster_drift_is_not_success() -> None:
+    w = b"worktree /repo\0HEAD " + b"a" * 40 + b"\0detached\0\0"
+    responses = iter([w, b"refs/heads/main\n", w, b"refs/heads/other\n"])
+    with pytest.raises(BudgetError, match="changed"):
+        observe(lambda _: next(responses))
+
+
+def test_non_repository_fails_without_success(tmp_path: Path, capsys) -> None:
+    assert main([], cwd=tmp_path) == 2
+    assert not capsys.readouterr().out

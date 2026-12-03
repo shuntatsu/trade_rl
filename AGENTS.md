@@ -18,6 +18,7 @@
 - 新規の個別研究は [trade_rl_research](https://github.com/shuntatsu/trade_rl_research) で行う。基盤の修正・汎用機能はこのrepoのIssue/PRに集約し、移行中の既存実行経路は承認済みcutoverまで維持する。
 - 変更規模に応じて目的・受入条件・検証を明確にする。小規模なdocs/test/意味保存refactorは短い記録でよく、独立した設計文書や新しい経済研究packetを要求しない。大きな変更ではObjective、Acceptance Criteria、Invariants、Failure Modes、Test Oracleを定める。詳細はdocs/AGENTS.md。
 - 実装は専用branch/worktreeで行う。原則1 write Taskにつきdurable remote branchを1本とし、RED・format・smoke用のremote branchを増やさない。
+- **作業環境の通常保有上限**：repoごとにremote branch 8本、local branch 10本、登録済みlocal worktree 10件（mainを含む）を目標とする。作成前・終了時に `python -m tools.local_workspace_budget` とremote refを確認し、超過中は既存作業線の終了・再利用・保全整理を優先する。上限は強制削除の認可ではない。詳細はdocs/AGENTS.mdの「作業線の終了と変更の証拠」。
 - Bugfixでは再現→RED→修正→GREENを基本とする。新function/classは可能ならproduction投入前に小さなfake/mockで主要な入出力・失敗を確認する。fakeだけで統合/E2Eを代替しない。
 - local-firstのtargeted tests・Ruff・format・mypy、影響に応じたintegrationを確認し、final diff/status/HEADを点検してpushする。詳細の実行コマンドはdocs/AGENTS.mdとCIを正本とする。
 - `.md`を変更したときは `python -m tools.markdown_links --check` で全追跡Markdownの相対リンクを検証し、authority・Guide fingerprint・研究根拠は各専用検査で別途確認する。リンクが通ることは仕様や研究の正当性を意味しない。

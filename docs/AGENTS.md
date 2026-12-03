@@ -312,6 +312,15 @@ Coverageはbranch coverage 80%を目標signalとするが、80%未満だけを�
 
 ## 作業線の終了と変更の証拠
 
+### 作業環境の保有予算と管理責任 (#1057)
+
+- **通常保有上限（repoごと）**：remote branch ≤ 8、local branch ≤ 10、登録済みlocal worktree ≤ 10。main・detached・locked・消失済み登録も数える。remoteは全heads、local branchはrefs/heads（remote-tracking/tag/stashを除く）。上限は運用目標で、保護・未統合・作業中・研究証拠の削除許可ではない。
+- **作成前と終了時**：担当者は `python -m tools.local_workspace_budget` でlocal全登録/refの個数を確認する（0: 予算内、1: 超過、2: 観測失敗・変動、JSONのcleanup_authorizedは常にfalse）。remoteは最新の `git ls-remote --heads origin` とGitHub PR/workflow/Taskを照合。超過中は新規作業線を原則増やさず、既存PRの統合・既存の安全な作業線の再利用・整理を優先する。必要な修正・独立検証に一時的な超過が不可避なら理由と終了条件を既存Issue/PRに記録し、別の永続台帳を作らない。チェックはnetwork-freeの個数観測で、全Taskの完全性・idle・atomic snapshotを保証しない。
+- **所有と終了**：1 write Taskにつき専用durable branch/worktreeを原則1つ。使い捨てRED・smoke・review用checkoutは担当者がpath/HEADと目的を把握し、検証結果・必要な履歴を保全した直後に自身のcleanな一時checkoutを退役する。終了時にPR/CI・Task/lease・所有者・進行中操作・未保存変更・ignoredデータ・reflog・固有履歴を照合し、必要なものは復旧可能な場所へ保全してから、適用可能な既存の安全経路で非force退役する。未確認や失敗はKEEP/HOLDとし、理由と再確認条件をIssueに残す。
+- **既存の大量滞留の解消**：全登録のpath/HEAD/branchを読取り専用で分類し、ownerが対象を個別確認して他writer/sessionを停止した上で、exact manifestに対する別途review済みの限定手順を用いる。現行 `tools.worktree_hygiene` の適用範囲は `.claude/worktrees/` のみであり、任意tmp/外部checkoutへ広げない。未統合local refの強制削除、全体prune、ignored dataの一括破棄は個数達成のために行わない。Git履歴の保全とcheckout保持は別とし、独立復元・exact refs・hash・strict fsckを確認した集約backupを優先する。原則3世代程度に集約するが、旧backupの唯一の証拠を失う場合やoff-host/非commit保全が未確認なら保持する。新backupの検証前に旧backupを削除しない。削除後は残存全ref/登録と復元根拠を再照合し、上限未達やHOLDを成功扱いしない。
+
+### Remote branch退役と証拠
+
 自身のmerged PRのexact final headに一致する不要なmain祖先branchのみ、`tools.branch_hygiene --retire-merged`のpreviewと、`--apply`の再照合・exact-SHA lease・削除後readbackで定期的に整理する。集約済みclosed PR sourceは独立した手動CLIの`--include-consolidated`で導入証明をpreviewし、ownerが保全不要と個別承認したexact branch/SHAの`--apply --include-consolidated --consolidated-ref BRANCH=SHA`指定でのみ退役できる。自動workflowはこの追加経路を呼ばない。open PR head/base・未完了workflow・保護ref・coordination/task/lease/agent・研究/封印/provenance・未統合historyは保存する。旧式の個別retention記録を毎回追加する必要はない。GitHub API/認証が不完全な場合は停止する。通常`--apply`と直接`apply_cleanup()`の一括汎用cleanupは禁止のまま。ブランチ整理はCoordinator authority/Task完全登録や研究・live認可を示さない。
 
 ソース移動やPython docstring変更でも、Runのimplementation manifestは相対パスとraw bytesにbindするため実装digestが変化する。同じStudyの比較途中へ移行を混ぜず、元のsource/runtimeを保持する。計算の意味保存と、期待されるprovenance変化は別々に検証する。

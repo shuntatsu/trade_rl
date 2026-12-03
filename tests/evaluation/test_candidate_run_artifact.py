@@ -953,3 +953,40 @@ def test_candidate_writer_checks_combined_metadata_before_publication(
     assert published.summary_path.read_bytes() == expected_summary
     assert published.provenance_path.read_bytes() == expected_provenance
     candidate_artifact.load_candidate_run_artifact(root)
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        candidate_artifact.load_candidate_run_artifact,
+        candidate_artifact.inspect_candidate_run_artifact,
+    ],
+)
+@pytest.mark.parametrize(
+    "field",
+    ["forecast_switch_cost", "max_gross", "max_turnover"],
+)
+def test_candidate_reader_rejects_unrepresentable_numeric_config(
+    shared_cash_candidate_artifact, reader, field
+) -> None:
+    published = shared_cash_candidate_artifact
+    path = published.summary_path
+    original = path.read_bytes()
+    before = reader(published.root).artifact_digest
+    summary = json.loads(original)
+    config = summary["candidate_config"]
+    oversized = 10**400
+    if field == "forecast_switch_cost":
+        config[field] = oversized
+        message = "candidate forecast switch cost is malformed"
+    else:
+        config["pretrade_risk_config"][field] = oversized
+        summary["evaluation"]["pretrade_risk_config"][field] = oversized
+        message = "candidate pre-trade risk config is malformed"
+    malformed = json.dumps(summary).encode()
+    path.write_bytes(malformed)
+    with pytest.raises(ValueError, match=message):
+        reader(published.root)
+    assert path.read_bytes() == malformed
+    path.write_bytes(original)
+    assert reader(published.root).artifact_digest == before

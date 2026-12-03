@@ -745,6 +745,13 @@ def _validate_shared_cash_result_schema(
         )
 
 
+def _finite_config_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _validate_ppo_training_evidence(
     summary: Mapping[str, object],
     *,
@@ -844,7 +851,7 @@ def _validate_ppo_training_evidence(
             if switch_cost is not None and (
                 isinstance(switch_cost, bool)
                 or not isinstance(switch_cost, (int, float))
-                or not math.isfinite(float(switch_cost))
+                or not _finite_config_number(switch_cost)
                 or float(switch_cost) < 0.0
             ):
                 raise ValueError("candidate forecast switch cost is malformed")
@@ -894,7 +901,7 @@ def _validate_ppo_training_evidence(
             if any(
                 isinstance(risk_config[name], bool)
                 or not isinstance(risk_config[name], (int, float))
-                or not math.isfinite(float(risk_config[name]))
+                or not _finite_config_number(risk_config[name])
                 for name in numeric_fields
             ):
                 raise ValueError("candidate pre-trade risk config is malformed")
@@ -902,7 +909,7 @@ def _validate_ppo_training_evidence(
             if max_turnover is not None and (
                 isinstance(max_turnover, bool)
                 or not isinstance(max_turnover, (int, float))
-                or not math.isfinite(float(max_turnover))
+                or not _finite_config_number(max_turnover)
             ):
                 raise ValueError("candidate pre-trade risk config is malformed")
             if not isinstance(risk_config["emergency_turnover_override"], bool):

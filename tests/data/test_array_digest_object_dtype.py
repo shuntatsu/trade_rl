@@ -42,3 +42,23 @@ def test_native_numeric_digest_preserves_framing():
             )
             == expected
         )
+
+
+@pytest.mark.parametrize("dtype", ["<u8", ">u8"])
+@pytest.mark.parametrize("value", [2**63, 2**64 - 1])
+def test_unsigned_overflow_cannot_alias_signed_identity(dtype, value):
+    array = np.array([value], dtype=dtype)
+    with pytest.raises(ValueError, match="signed 64-bit"):
+        content_and_arrays_digest({}, [("values", array)])
+
+
+@pytest.mark.parametrize("dtype", ["<u8", ">u8"])
+def test_representable_unsigned_values_keep_existing_identity(dtype):
+    array = np.array([0, 2**63 - 1], dtype=dtype)
+    signed = np.array([0, 2**63 - 1], dtype="<i8")
+    assert content_and_arrays_digest({}, [("values", array)]) == (
+        content_and_arrays_digest({}, [("values", signed)])
+    )
+    assert content_and_arrays_digest({}, [("values", array[:0])]) == (
+        content_and_arrays_digest({}, [("values", signed[:0])])
+    )

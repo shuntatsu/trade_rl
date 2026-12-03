@@ -82,6 +82,13 @@ def _update_digest_array(
     elif np.issubdtype(array.dtype, np.floating):
         array = array.astype("<f8")
     elif np.issubdtype(array.dtype, np.integer):
+        if (
+            array.dtype.kind == "u"
+            and array.dtype.itemsize >= 8
+            and array.size
+            and int(array.max()) > (1 << 63) - 1
+        ):
+            raise ValueError("content identity integer exceeds signed 64-bit range")
         array = array.astype("<i8")
     descriptor = json.dumps(
         {"name": name, "dtype": array.dtype.str, "shape": list(array.shape)},

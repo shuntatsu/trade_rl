@@ -870,3 +870,27 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
                 "stable_baselines3",
             )
         )
+
+
+def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
+    directory = PACKAGE / "simulation" / "product_accounts"
+    imports = collect_imports(directory / "credit_borrowing.py")
+    assert not any(
+        within_module(module, prefix)
+        for module in imports
+        for prefix in (
+            "trade_rl.simulation.product_accounts.credit",
+            "trade_rl.simulation.product_accounts.credit_margin",
+            "trade_rl.simulation.product_accounts.credit_reservation",
+            "trade_rl.simulation.product_accounts.credit_event",
+            "trade_rl.data",
+            "trade_rl.evaluation",
+            "trade_rl.strategies",
+            "trade_rl.integrations",
+        )
+    )
+    for name in ("credit_margin.py", "credit_event.py", "credit_reservation.py"):
+        assert (
+            "trade_rl.simulation.product_accounts.credit_borrowing"
+            in collect_imports(directory / name)
+        )

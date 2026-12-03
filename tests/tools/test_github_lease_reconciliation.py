@@ -95,7 +95,16 @@ def _evidence() -> dict[str, object]:
             },
         ],
         "unfinished_workflow_branches": [BRANCH],
-        "pull_requests": [{"number": 17, "head_ref": BRANCH, "head_sha": HEAD}],
+        "pull_requests": [
+            {
+                "number": 17,
+                "head_ref": BRANCH,
+                "head_sha": HEAD,
+                "base": "main",
+                "base_sha": BASE,
+                "relation_to_main": "not_checked",
+            }
+        ],
     }
     attempt = {
         "schema": "github_workflow_attempt_observation_v1",
@@ -1147,3 +1156,70 @@ def test_job_id_cannot_belong_to_distinct_runs(reverse: bool) -> None:
         "cleanup_authorized",
     ):
         assert report[flag] is False
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "head-ref-absent",
+        "head-sha-absent",
+        "foreign-head-zero",
+        "foreign-head-bad",
+        "base-absent",
+        "base-sha-absent",
+        "base-missing-ref",
+        "base-invalid-ref",
+        "base-foreign-type",
+        "base-zero",
+        "base-bad-sha",
+    ],
+)
+def test_reconciliation_requires_complete_producer_pr_ref_identity(
+    problem: str,
+) -> None:
+    e = _evidence()
+    pr = e["inventory"]["pull_requests"][0]
+    pr.update(base="main", base_sha=BASE)
+    if problem == "head-ref-absent":
+        pr.pop("head_ref")
+    elif problem == "head-sha-absent":
+        pr.update(head_ref=None)
+        pr.pop("head_sha")
+    elif problem == "foreign-head-zero":
+        pr.update(head_ref=None, head_sha="0" * 40)
+    elif problem == "foreign-head-bad":
+        pr.update(head_ref=None, head_sha=17)
+    elif problem == "base-absent":
+        pr.pop("base")
+    elif problem == "base-sha-absent":
+        pr.pop("base_sha")
+    elif problem == "base-missing-ref":
+        pr["base"] = "feature/absent"
+    elif problem == "base-invalid-ref":
+        pr["base"] = "feature/../invalid"
+    elif problem == "base-foreign-type":
+        pr["base"] = _StrSubclass("main")
+    elif problem == "base-zero":
+        pr["base_sha"] = "0" * 40
+    elif problem == "base-bad-sha":
+        pr["base_sha"] = True
+    with pytest.raises(ValueError, match="PR"):
+        _inspect(e)
+
+
+def test_pr_with_both_lease_refs_is_reported_once() -> None:
+    e = _evidence()
+    e["inventory"]["pull_requests"][0].update(base=BRANCH, base_sha=BASE)
+    result = _inspect(e)
+    assert result["observed_open_pr_numbers"] == [17]
+    assert result["decision"] == "HOLD"
+
+
+def test_unrelated_nonlocal_head_with_historical_base_remains_hold() -> None:
+    e = _evidence()
+    e["inventory"]["pull_requests"][0].update(
+        head_ref=None, head_sha="f" * 40, base="main", base_sha="7" * 40
+    )
+    result = _inspect(e)
+    assert result["observed_open_pr_numbers"] == []
+    assert result["decision"] == "HOLD"

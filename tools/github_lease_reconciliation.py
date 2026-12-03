@@ -357,13 +357,24 @@ def inspect_expired_lease_evidence(
         if number in pr_numbers:
             raise ValueError("open PR roster contains duplicate numbers")
         pr_numbers.add(number)
-        head_ref = pr.get("head_ref")
+        # The inventory producer always distinguishes an explicit nonlocal
+        # head from a missing field. Its base SHA is historical evidence,
+        # not the current base tip, so validate its identity without requiring
+        # equality to the current branch SHA.
+        if "head_ref" not in pr:
+            raise ValueError("open PR head ref is missing")
+        head_ref = pr["head_ref"]
+        head_sha = _sha(pr.get("head_sha"), "PR head_sha")
         if head_ref is not None:
             if type(head_ref) is not str or not head_ref.strip():
                 raise ValueError("open PR head ref is malformed")
-            if seen.get(head_ref) != _sha(pr.get("head_sha"), "PR head_sha"):
+            if seen.get(head_ref) != head_sha:
                 raise ValueError("open PR head is missing or its tip changed")
-        if head_ref == lease.lease_branch:
+        base_ref = pr.get("base")
+        if type(base_ref) is not str or base_ref not in seen:
+            raise ValueError("open PR base ref is missing or malformed")
+        _sha(pr.get("base_sha"), "PR base_sha")
+        if head_ref == lease.lease_branch or base_ref == lease.lease_branch:
             open_prs.append(number)
     open_pr_count = observed.get("open_pr_count")
     if (

@@ -89,3 +89,70 @@ def test_real_stale_sha_lease_cannot_delete_a_changed_remote_branch(
     assert _remote_tip(remote) == new_sha
     assert _git("rev-parse", "refs/heads/feat/second", cwd=remote) == old_sha
     assert _git("rev-parse", "refs/heads/main", cwd=remote) == old_sha
+
+
+def test_real_retirement_preserves_fenced_lease_ref(
+    isolated_git: tuple[Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.agent_repo.coordination.leases import lease_branch_name
+
+    checkout, remote, sha = isolated_git
+    lease_ref = lease_branch_name("T1057-HEAD-ADVANCE-20261203", 1, "shuntatsu")
+    _git("push", "origin", f"HEAD:refs/heads/{lease_ref}", cwd=checkout)
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(hygiene, "_RETIREMENT_ORIGIN_URLS", frozenset({str(remote)}))
+
+    class IsolatedApi(GitHubApi):
+        def branches(self) -> tuple[BranchInfo, ...]:
+            rows = _git(
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                cwd=remote,
+            )
+            return tuple(
+                BranchInfo(name.removeprefix("refs/heads/"), oid, False)
+                for name, oid in (line.split() for line in rows.splitlines())
+            )
+
+        def open_pull_request_refs(self) -> tuple[hygiene.OpenPullRequestRefs, ...]:
+            return ()
+
+        def active_workflow_branch_names(self) -> frozenset[str]:
+            return frozenset()
+
+        def merged_pr_source_refs(
+            self,
+            *,
+            include_nested: bool = False,
+        ) -> tuple[hygiene.MergedPullRequestSource, ...]:
+            assert include_nested is False
+            return (
+                hygiene.MergedPullRequestSource("feat/merged", sha),
+                hygiene.MergedPullRequestSource(lease_ref, sha),
+            )
+
+    api = IsolatedApi(
+        repository="shuntatsu/trade_rl",
+        token="fixture-token",
+        api_url="https://api.github.com",
+    )
+    before = api.branches()
+    assert {r.name for r in before} == {"main", "feat/merged", lease_ref}
+    decisions = hygiene.plan_merged_retirement(
+        before,
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=frozenset({sha}),
+        merged_pr_sources=api.merged_pr_source_refs(),
+    )
+    assert hygiene.apply_merged_retirement(
+        api,
+        decisions,
+        default_branch="main",
+        expected_main_sha=sha,
+        reachable_from_main=frozenset({sha}),
+    ) == ("feat/merged",)
+    assert {r.name: r.sha for r in api.branches()} == {"main": sha, lease_ref: sha}

@@ -52,8 +52,14 @@ class MultiCollateralEventPolicy:
     initial_quote: Fraction
     contracts: tuple[LinearContract, ...]
     liquidation_rules: tuple[LiquidationRule, ...]
+    affordable_ioc_lot_limit: int | None = None
 
     def __post_init__(self) -> None:
+        if self.affordable_ioc_lot_limit is not None and (
+            type(self.affordable_ioc_lot_limit) is not int
+            or not 1 <= self.affordable_ioc_lot_limit <= 1024
+        ):
+            raise ValueError("invalid affordable IOC lot search bound")
         if type(self.collateral) is not CollateralPolicy:
             raise ValueError(
                 "multi-collateral event policy requires native collateral policy"
@@ -85,7 +91,7 @@ class MultiCollateralEventPolicy:
         return self.collateral.dataset_id
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_event_policy_v1",
             "collateral_policy": self.collateral.payload(),
             "initial_quote": str(self.initial_quote),
@@ -94,6 +100,12 @@ class MultiCollateralEventPolicy:
             "clock": "mark_prior_orders_close_funding_one_forced_reduction",
             "conversion": "explicit_current_mark_only_no_auto_sale",
         }
+        if self.affordable_ioc_lot_limit is not None:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v2",
+                affordable_ioc_lot_limit=self.affordable_ioc_lot_limit,
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -457,40 +469,61 @@ def advance_multi_collateral_event(
         lots = min(abs(remaining), capacity[i]) // rule.lot_size
         if lots > _MAX_LOTS:
             raise ValueError("ordinary fill exceeds bounded lot count")
-        count = lots if remaining > ZERO else -lots
-        quantity = amount(count * rule.lot_size, "ordinary fill contracts")
+        sign = 1 if remaining > ZERO else -1
+        count = sign * lots
         price = row.buy_price if remaining > ZERO else row.sell_price
-        fee = amount(
-            abs(quantity)
-            * policy.contracts[i].multiplier
-            * price
-            * rule.execution_fee_rate,
-            "ordinary fee",
-            nonnegative=True,
-        )
+        quantity = fee = ZERO
         outcome: Literal["filled", "no_capacity"] | AdmissionCode = "no_capacity"
-        if quantity:
-            try:
-                state = state.fill(
-                    order.order_id,
-                    quantity=project_quantity(quantity),
-                    price=price,
-                    fee_quote=fee,
-                    processing_index=event.index,
-                    lot_size=project_quantity(rule.lot_size),
-                    lot_count=count,
+        if count:
+            while True:
+                quantity = amount(count * rule.lot_size, "ordinary fill contracts")
+                fee = amount(
+                    abs(quantity)
+                    * policy.contracts[i].multiplier
+                    * price
+                    * rule.execution_fee_rate,
+                    "ordinary fee",
+                    nonnegative=True,
                 )
-            except FuturesAdmissionError as error:
-                state = state.cancel(order.order_id, processing_index=event.index)
-                outcome = error.code
-                quantity = fee = ZERO
-            else:
-                outcome = "filled"
-                capacity[i] -= abs(quantity)
-                if order.intent.time_in_force is TimeInForce.IOC and abs(
-                    quantity
-                ) < abs(remaining):
-                    expired.append(order.order_id)
+                try:
+                    state = state.fill(
+                        order.order_id,
+                        quantity=project_quantity(quantity),
+                        price=price,
+                        fee_quote=fee,
+                        processing_index=event.index,
+                        lot_size=project_quantity(rule.lot_size),
+                        lot_count=count,
+                    )
+                except FuturesAdmissionError as error:
+                    # Only an IOC with a released remainder can safely search
+                    # smaller quantities after an actual initial-margin refusal.
+                    # All candidates use the same immutable pre-fill account.
+                    limit = policy.affordable_ioc_lot_limit
+                    if (
+                        limit is not None
+                        and order.intent.time_in_force is TimeInForce.IOC
+                        and not order.intent.reduce_only
+                        and error.code == "initial_margin"
+                        and abs(count) > 1
+                    ):
+                        if lots > limit:
+                            raise ValueError(
+                                "affordable IOC lot search exceeds explicit bound"
+                            ) from error
+                        count -= sign
+                        continue
+                    state = state.cancel(order.order_id, processing_index=event.index)
+                    outcome = error.code
+                    quantity = fee = ZERO
+                else:
+                    outcome = "filled"
+                    capacity[i] -= abs(quantity)
+                    if order.intent.time_in_force is TimeInForce.IOC and abs(
+                        quantity
+                    ) < abs(remaining):
+                        expired.append(order.order_id)
+                break
         elif order.intent.time_in_force is TimeInForce.IOC:
             state = state._replace_order(
                 order.expire(processing_index=event.index, reason="ioc_no_capacity")

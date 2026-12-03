@@ -40,14 +40,26 @@ def _rebind(policy, tape, dataset_id):
     return p, t
 
 
-def _inputs(**changes):
+def _inputs(*, affordable_ioc=False, **changes):
     from trade_rl.evaluation.multi_collateral_dataset import (
         multi_collateral_tape_provenance,
     )
 
-    p, t = _case()
+    if affordable_ioc:
+        from tests.simulation.test_multi_collateral_tape import _affordable_case
+
+        p, t = _affordable_case(limit=16)
+    else:
+        p, t = _case()
     marks = np.array([[float(e.rows[0].mark_price)] for e in t.events])
     due = np.array([[e.rows[0].funding_price_quote is not None] for e in t.events])
+    rates = np.array([[float(e.rows[0].funding_rate)] for e in t.events])
+    oracle = np.array(
+        [
+            [float(e.rows[0].funding_price_quote or e.rows[0].mark_price)]
+            for e in t.events
+        ]
+    )
     dataset = MarketDataset(
         dataset_id=p.dataset_id,
         symbols=p.symbols,
@@ -59,11 +71,11 @@ def _inputs(**changes):
         low=marks - 1,
         close=marks,
         volume=np.full((4, 1), 100.0),
-        funding_rate=np.where(due, 0.001, 0.0),
+        funding_rate=rates,
         funding_due=due,
         funding_event_count=due.astype(np.int32),
-        funding_price_rate=np.where(due, 0.1, 0.0),
-        index_price=np.where(due, 100.0, marks),
+        funding_price_rate=rates * oracle,
+        index_price=oracle,
         mark_price=marks,
         fee_rate=np.zeros((4, 1)),
         taker_fee_rate=np.zeros((4, 1)),
@@ -222,3 +234,43 @@ def test_published_terminal_settlement_preserves_artifact_pin_and_replays(tmp_pa
         verify_terminal_settlement(s, result.payload(), expected_digest=result.digest)
         == result
     )
+
+
+def test_published_affordable_ioc_binding_and_native_replay(tmp_path):
+    from trade_rl.simulation.orders.model import TimeInForce
+    from trade_rl.simulation.product_accounts.collateral_event import (
+        verify_multi_collateral_event,
+    )
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    a, p, t = _publish(tmp_path / "affordable", affordable_ioc=True)
+    s = _open(a, p, t)
+    assert s.published_dataset_artifact_digest == a.artifact_digest
+    s = s.reserve(
+        _intent(s.state, 16, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    )
+    after, r = s.advance()
+    assert r.fills[0].quantity == 14
+    assert after.state.account.positions[0].quantity == 14
+    assert (
+        verify_multi_collateral_event(
+            s.state,
+            p,
+            t.events[1],
+            r.payload(),
+            expected_policy_digest=p.digest,
+            expected_event_digest=t.event_digests[1],
+            expected_digest=r.digest,
+        )
+        == r
+    )
+    old = replace(p, affordable_ioc_lot_limit=None)
+    changed = MultiCollateralEventTape(
+        tuple(replace(e, policy_digest=old.digest) for e in t.events)
+    )
+    with pytest.raises(ValueError, match="provenance"):
+        _open(a, old, changed)

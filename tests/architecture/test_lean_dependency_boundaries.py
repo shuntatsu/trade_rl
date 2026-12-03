@@ -902,3 +902,50 @@ def test_multi_collateral_episode_and_gym_reuse_native_cursor():
         for name in collect_imports(episode)
         for prefix in ("gymnasium", "trade_rl.strategies")
     )
+
+
+def test_multi_collateral_bundle_reuses_native_gym_and_optimizer_evidence():
+    directory = PACKAGE / "strategies" / "rl"
+    assert {
+        "trade_rl.strategies.rl.multi_collateral_env",
+        "trade_rl.strategies.rl.multi_collateral_replay",
+        "trade_rl.strategies.rl.multi_collateral_training_journal",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+        "trade_rl.artifacts.verified_file",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(directory / "multi_collateral_bundle.py")
+    for filename in (
+        "multi_collateral_bundle.py",
+        "multi_collateral_bundle_contract.py",
+        "multi_collateral_training_journal.py",
+        "multi_collateral_replay.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / filename)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies.rl.credit_bundle",
+                "trade_rl.strategies.rl.hyperliquid_bundle",
+            )
+        )
+    command = (
+        "import sys; "
+        "import trade_rl.strategies.rl.multi_collateral_bundle; "
+        "assert 'torch' not in sys.modules; "
+        "assert not any(name.startswith('stable_baselines3') for name in sys.modules)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

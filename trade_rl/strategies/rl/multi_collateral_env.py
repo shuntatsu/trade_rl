@@ -151,6 +151,56 @@ class MultiCollateralGymEnv(gym.Env):
             "exposure_grid": self._grid.payload(),
         }
 
+    def semantic_payload(self) -> dict[str, object]:
+        """Window-independent economics and observation contract, not data authority."""
+        self._require_context()
+        context = self.context_payload()
+        del context["opening_session_digest"]
+        del context["policy_digest"]
+        context["schema"] = "local_multi_collateral_gym_semantics_v1"
+        context["published_mode"] = (
+            context.pop("published_dataset_artifact_digest") is not None
+        )
+        policy = self._opening.policy
+        payload = policy.payload()
+        collateral = policy.collateral.payload()
+        del collateral["dataset_id"]
+        payload["collateral_policy"] = collateral
+        rules = []
+        for rule in policy.liquidation_rules:
+            row = rule.payload()
+            for field in (
+                "dataset_id",
+                "known_at_index",
+                "effective_from_index",
+                "valid_until_index",
+            ):
+                del row[field]
+            rules.append(row)
+        payload["liquidation_rules"] = rules
+        context["event_policy"] = payload
+        return context
+
+    @property
+    def time_window_ns(self) -> tuple[int, int]:
+        self._require_context()
+        return self._opening.time_window_ns
+
+    @property
+    def event_window(self) -> tuple[int, int]:
+        self._require_context()
+        return self._opening.event_window
+
+    @property
+    def initial_quote(self) -> Fraction:
+        """Original gross marked capital, including owned nonquote inventory."""
+        self._require_context()
+        return self._opening.state.account.initial_capital_quote
+
+    def decode_action(self, action: object) -> tuple[int, ...]:
+        self._require_context()
+        return self._grid.decode(action)
+
     def _require_context(self) -> None:
         if (
             type(self._opening) is not MultiCollateralSession

@@ -40,7 +40,7 @@ def _rebind(policy, tape, dataset_id):
     return p, t
 
 
-def _inputs(*, affordable_ioc=False, **changes):
+def _inputs(*, affordable_ioc=False, time_shift_ns=0, **changes):
     from trade_rl.evaluation.multi_collateral_dataset import (
         multi_collateral_tape_provenance,
     )
@@ -51,6 +51,21 @@ def _inputs(*, affordable_ioc=False, **changes):
         p, t = _affordable_case(limit=16)
     else:
         p, t = _case()
+    if time_shift_ns:
+        from trade_rl.simulation.product_accounts.collateral_tape import (
+            MultiCollateralEventTape,
+        )
+
+        t = MultiCollateralEventTape(
+            tuple(
+                replace(
+                    e,
+                    timestamp_ns=e.timestamp_ns + time_shift_ns,
+                    available_at_ns=e.available_at_ns + time_shift_ns,
+                )
+                for e in t.events
+            )
+        )
     marks = np.array([[float(e.rows[0].mark_price)] for e in t.events])
     due = np.array([[e.rows[0].funding_price_quote is not None] for e in t.events])
     rates = np.array([[float(e.rows[0].funding_rate)] for e in t.events])

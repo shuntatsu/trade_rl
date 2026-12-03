@@ -150,6 +150,10 @@ class MultiCollateralSession:
         return self._tape.events[0].index, self._tape.events[-1].index
 
     @property
+    def time_window_ns(self) -> tuple[int, int]:
+        return self._tape.events[0].timestamp_ns, self._tape.events[-1].timestamp_ns
+
+    @property
     def at_end(self) -> bool:
         return self.state.mark_index == self._tape.events[-1].index
 

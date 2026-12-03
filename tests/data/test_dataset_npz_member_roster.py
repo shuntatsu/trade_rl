@@ -11,6 +11,9 @@ import numpy as np
 import pytest
 
 from tests.data.test_market_dataset_artifact import _dataset, _dataset_v7
+from tests.data.test_native_calendar_month_execution import _dataset as _month_dataset
+from tests.data.test_native_execution_dataset import native_values
+from tests.data.test_native_variable_session_spot_builder import _args as _session_args
 from trade_rl.artifacts.canonical import canonical_json_bytes
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.data import (
@@ -20,6 +23,32 @@ from trade_rl.data import (
     write_market_dataset_files,
 )
 from trade_rl.data.artifacts.verified_bytes import load_dataset_from_verified_bytes
+from trade_rl.data.build import native_spot
+
+
+def _synthetic_dataset(schema: str) -> MarketDataset:
+    if schema == "v3":
+        return _dataset()
+    if schema == "v4":
+        return _dataset_v7()
+    if schema == "v5":
+        return MarketDataset(**native_values()).with_content_identity()
+    if schema == "v6":
+        return _month_dataset()
+    assert schema == "v7"
+    return native_spot.build_native_variable_session_spot_dataset(**_session_args())
+
+
+def _assert_arrays_equal(
+    restored: MarketDataset, original: MarketDataset, manifest: bytes
+) -> None:
+    assert restored.dataset_id == original.dataset_id
+    assert restored.identity_verified
+    for name in json.loads(manifest)["arrays"]:
+        expected = getattr(original, name)
+        observed = getattr(restored, name)
+        assert observed.dtype == expected.dtype, name
+        np.testing.assert_array_equal(observed, expected, err_msg=name)
 
 
 def _members(payload: bytes) -> list[tuple[str, bytes]]:
@@ -68,7 +97,7 @@ def _load(
 
 
 @pytest.mark.parametrize("reader", ["file", "published", "bytes"])
-@pytest.mark.parametrize("schema", ["v3", "v4"])
+@pytest.mark.parametrize("schema", ["v3", "v4", "v5", "v6", "v7"])
 @pytest.mark.parametrize(
     ("case", "message"),
     [
@@ -80,13 +109,20 @@ def _load(
         ("bare-npy", "expected NPZ"),
         ("missing", "array names do not match manifest"),
         ("extra", "array names do not match manifest"),
+        ("empty", "array names do not match manifest"),
     ],
 )
 def test_dataset_reader_requires_exact_physical_array_roster(
-    tmp_path: Path, schema: str, reader: str, case: str, message: str
+    tmp_path: Path,
+    schema: str,
+    reader: str,
+    case: str,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    dataset = _dataset() if schema == "v3" else _dataset_v7()
+    dataset = _synthetic_dataset(schema)
     artifact = write_market_dataset_files(tmp_path, dataset)
+    assert artifact.schema_version == f"market_dataset_artifact_{schema}"
     original = artifact.manifest_path.read_bytes()
     arrays = artifact.arrays_path.read_bytes()
     members = _members(arrays)
@@ -122,13 +158,22 @@ def test_dataset_reader_requires_exact_physical_array_roster(
         changed = close
     elif case == "missing":
         changed = _pack([(name, raw) for name, raw in members if name != "close.npy"])
-    else:
-        assert case == "extra"
+    elif case == "extra":
         changed = _pack([*members, ("extra.npy", close)])
+    else:
+        assert case == "empty"
+        changed = _pack([])
     manifest, digest = _rebound_manifest(original, changed)
     assert digest != artifact.artifact_digest
-    with pytest.raises(ValueError, match=message):
-        _load(tmp_path, reader, manifest, changed)
+    with monkeypatch.context() as scoped:
+        if case == "bare-npy":
+
+            def fail_if_loaded(*args: object, **kwargs: object) -> None:
+                pytest.fail("bare NPY reached np.load before format rejection")
+
+            scoped.setattr(np, "load", fail_if_loaded)
+        with pytest.raises(ValueError, match=message):
+            _load(tmp_path, reader, manifest, changed)
     assert artifact.manifest_path.read_bytes() == (
         original if reader == "bytes" else manifest
     )
@@ -136,19 +181,19 @@ def test_dataset_reader_requires_exact_physical_array_roster(
         arrays if reader == "bytes" else changed
     )
     restored, observed = _load(tmp_path, reader, original, arrays)
-    assert restored.dataset_id == dataset.dataset_id
-    np.testing.assert_array_equal(restored.close, dataset.close)
+    _assert_arrays_equal(restored, dataset, original)
     if reader != "file":
         assert observed == artifact.artifact_digest
 
 
 @pytest.mark.parametrize("reader", ["file", "published", "bytes"])
-@pytest.mark.parametrize("schema", ["v3", "v4"])
+@pytest.mark.parametrize("schema", ["v3", "v4", "v5", "v6", "v7"])
 def test_dataset_reader_preserves_valid_repacked_array_identity(
     tmp_path: Path, schema: str, reader: str
 ) -> None:
-    dataset = _dataset() if schema == "v3" else _dataset_v7()
+    dataset = _synthetic_dataset(schema)
     artifact = write_market_dataset_files(tmp_path, dataset)
+    assert artifact.schema_version == f"market_dataset_artifact_{schema}"
     original = artifact.manifest_path.read_bytes()
     arrays = artifact.arrays_path.read_bytes()
     # Raw bytes and manifest digest change; semantic Dataset identity must not.
@@ -157,7 +202,6 @@ def test_dataset_reader_preserves_valid_repacked_array_identity(
     manifest, digest = _rebound_manifest(original, repacked)
     assert digest != artifact.artifact_digest
     restored, observed = _load(tmp_path, reader, manifest, repacked)
-    assert restored.dataset_id == dataset.dataset_id
-    np.testing.assert_array_equal(restored.close, dataset.close)
+    _assert_arrays_equal(restored, dataset, original)
     if reader != "file":
         assert observed == digest

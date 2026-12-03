@@ -30,6 +30,7 @@
 - **実装・公開API**：まず [package boundaries](architecture/package-boundaries.md) と [lean core](architecture/lean-core.md)、次に対象source・tests。
 - **研究仮説・結果の解釈**：[research assurance](architecture/research-assurance.md) と [current status](research/current-status.md)。研究済みの判定とunused-data境界は結果を見て書き換えない。
 - **Study / freeze / final評価**：[controlled experiment](architecture/controlled-experiment-loop.md) と [final authorization](architecture/final-evaluation-authorization.md)。
+- **M2公開境界の専用OS主体準備**：[operator-only provisioning](../deploy/m2-publication/README.md)。使い捨て受入環境の準備に限定し、実配備の完全性や研究実行は認可しない。
 - **Agent・CI・文書の変更**：[AGENTS.md](AGENTS.md) とroot [AGENTS.md](../AGENTS.md)。Human Guideは [非正本の閲覧・開発入口](../guide/README.md) を参照。
 
 ## Markdown整合性

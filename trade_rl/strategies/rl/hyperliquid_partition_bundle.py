@@ -121,6 +121,7 @@ def fit_hyperliquid_partition_ppo_bundle(
     config: SharedPortfolioPPOConfig,
 ) -> HyperliquidPartitionPPOBundleReceipt:
     pinned_env(env, expected_environment_digest)
+    env.require_training_feature_scope()
     bounded_config(config)
     root = Path(root).absolute()
     if ".." in root.parts or any(
@@ -219,7 +220,8 @@ def fit_hyperliquid_partition_ppo_bundle(
         if len(encoded) > MAX_METADATA:
             raise ValueError("hyperliquid_partition PPO manifest exceeds bound")
         with (staging / "manifest.json").open("xb") as stream:
-            stream.write(encoded)
+            if stream.write(encoded) != len(encoded):
+                raise OSError("partition PPO manifest short write")
         digest = content_digest(manifest)
         pinned_env(env, expected_environment_digest)
         if canonical_json_bytes(provenance) != canonical_json_bytes(source_runtime()):
@@ -263,9 +265,22 @@ def _verify_inputs(
         raise ValueError("hyperliquid_partition PPO manifest digest mismatch")
     manifest = decode_manifest(raw)
     pinned_env(training_env, manifest["training_environment_digest"])
+    training_env.require_training_feature_scope()
     if training_env.time_window_ns[1] >= evaluation_env.time_window_ns[0]:
         raise ValueError(
             "hyperliquid_partition PPO evaluation must be strictly later than training"
+        )
+    if (
+        training_env.published_dataset_artifact_digest is not None
+        and evaluation_env.published_dataset_artifact_digest is not None
+        and (
+            training_env.dataset_id == evaluation_env.dataset_id
+            or training_env.published_dataset_artifact_digest
+            == evaluation_env.published_dataset_artifact_digest
+        )
+    ):
+        raise ValueError(
+            "published partition evaluation requires an independent Dataset artifact"
         )
     expected = canonical_json_bytes(manifest["semantics"])
     if (

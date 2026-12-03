@@ -19,8 +19,13 @@ from trade_rl.simulation.stateful.hyperliquid_partition_episode import (
     HyperliquidPartitionEpisodeStep,
 )
 from trade_rl.strategies.portfolio_policy_codec import ExposureActionGrid
+from trade_rl.strategies.rl.hyperliquid_partition_features import (
+    HyperliquidPartitionFeatureTransform,
+    HyperliquidPartitionFeatureView,
+)
 
 OBSERVATION_SCHEMA = "hyperliquid_local_partition_gym_observation_v1"
+_FEATURE_OBSERVATION_SCHEMA = "hyperliquid_local_partition_feature_gym_observation_v1"
 POSITION_FIELDS = (
     "scope_index",
     "quantity",
@@ -105,6 +110,7 @@ class HyperliquidPartitionGymEnv(gym.Env):
         *,
         config: HyperliquidPartitionEpisodeConfig,
         exposure_grid: ExposureActionGrid,
+        feature_view: HyperliquidPartitionFeatureView | None = None,
     ) -> None:
         super().__init__()
         HyperliquidPartitionEpisode.open(opening, config=config)
@@ -123,6 +129,9 @@ class HyperliquidPartitionGymEnv(gym.Env):
         ):
             raise ValueError("partition exposure grid differs from roster or risk")
         self._opening, self._config, self._grid = opening, config, exposure_grid
+        self._feature_view = feature_view
+        self._require_feature_view()
+        self.observation_schema = self._resolved_observation_schema()
         self._environment_digest = content_digest(self.context_payload())
         self.action_space = spaces.MultiDiscrete(
             np.asarray(exposure_grid.action_counts, dtype=np.int64)
@@ -135,19 +144,59 @@ class HyperliquidPartitionGymEnv(gym.Env):
         self._episode_digest: str | None = None
         self._done = True
 
+    def _require_feature_view(self) -> None:
+        view = self._feature_view
+        if view is not None and (
+            type(view) is not HyperliquidPartitionFeatureView
+            or view.tape.digest != self._opening._tape.digest
+            or view.dataset.dataset_id != self._opening.portfolio.policy.dataset_id
+            or view.dataset_artifact_digest
+            != self._opening.published_dataset_artifact_digest
+            or view.config.digest != self._config.digest
+        ):
+            raise ValueError("partition feature view differs from opening context")
+
+    def _resolved_observation_schema(self) -> str:
+        return (
+            OBSERVATION_SCHEMA
+            if self._feature_view is None
+            else _FEATURE_OBSERVATION_SCHEMA
+        )
+
+    @property
+    def fitted_feature_transform(self) -> HyperliquidPartitionFeatureTransform | None:
+        self._require_context()
+        return None if self._feature_view is None else self._feature_view.transform
+
+    def require_training_feature_scope(self) -> None:
+        self._require_context()
+        if self._feature_view is not None:
+            self._feature_view.require_training_fit()
+
+    @property
+    def dataset_id(self) -> str:
+        self._require_context()
+        return self._opening.portfolio.policy.dataset_id
+
+    @property
+    def published_dataset_artifact_digest(self) -> str | None:
+        self._require_context()
+        return self._opening.published_dataset_artifact_digest
+
     def _observation_shape(self) -> tuple[int]:
         p = self._opening.portfolio.policy
         return (
             len(POSITION_FIELDS) * len(p.symbols)
             + len(SCOPE_FIELDS) * len(p.scope_ids)
-            + len(ACCOUNT_FIELDS),
+            + len(ACCOUNT_FIELDS)
+            + (0 if self._feature_view is None else self._feature_view.width),
         )
 
     def context_payload(self) -> dict[str, object]:
         p = self._opening.portfolio.policy
-        return {
+        payload: dict[str, object] = {
             "schema": "hyperliquid_local_partition_gym_context_v1",
-            "observation_schema": OBSERVATION_SCHEMA,
+            "observation_schema": self._resolved_observation_schema(),
             "position_fields": list(POSITION_FIELDS),
             "scope_fields": list(SCOPE_FIELDS),
             "account_fields": list(ACCOUNT_FIELDS),
@@ -160,6 +209,10 @@ class HyperliquidPartitionGymEnv(gym.Env):
             "config": self._config.payload(),
             "exposure_grid": self._grid.payload(),
         }
+        if self._feature_view is not None:
+            payload["schema"] = "hyperliquid_local_partition_feature_gym_context_v1"
+            payload["feature_view"] = self._feature_view.context_payload()
+        return payload
 
     def semantic_payload(self) -> dict[str, object]:
         """Window-independent partition identity with exact pinned rule validity."""
@@ -176,6 +229,9 @@ class HyperliquidPartitionGymEnv(gym.Env):
         # Keep the exact rules digest (including validity), initial capital,
         # allocation roster, selected leverage, execution and transfer rules.
         context["partition_policy"] = policy
+        if self._feature_view is not None:
+            context["schema"] = "hyperliquid_local_partition_feature_gym_semantics_v1"
+            context["feature_view"] = self._feature_view.semantic_payload()
         return context
 
     @property
@@ -202,7 +258,11 @@ class HyperliquidPartitionGymEnv(gym.Env):
             type(self._opening) is not HyperliquidCollateralSession
             or type(self._config) is not HyperliquidPartitionEpisodeConfig
             or type(self._grid) is not ExposureActionGrid
-            or self.observation_schema != OBSERVATION_SCHEMA
+        ):
+            raise ValueError("partition Gym context drift")
+        self._require_feature_view()
+        if (
+            self.observation_schema != self._resolved_observation_schema()
             or content_digest(self.context_payload()) != self._environment_digest
         ):
             raise ValueError("partition Gym context drift")
@@ -254,6 +314,7 @@ class HyperliquidPartitionGymEnv(gym.Env):
             self._opening,
             config=self._config,
             exposure_grid=self._grid,
+            feature_view=self._feature_view,
         )
 
     def _observe(self) -> np.ndarray:
@@ -363,9 +424,17 @@ class HyperliquidPartitionGymEnv(gym.Env):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
         except OverflowError as error:
             raise UnrepresentablePartitionObservation() from error
-        if any(
-            v != 0 and x == 0 for v, x in zip(values, observation, strict=True)
-        ) or not self.observation_space.contains(observation):
+        if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
+            raise UnrepresentablePartitionObservation()
+        if self._feature_view is not None:
+            try:
+                suffix = self._feature_view.observe(
+                    event.index, terminated=episode.terminated
+                )
+            except (ValueError, OverflowError, FloatingPointError) as error:
+                raise UnrepresentablePartitionObservation() from error
+            observation = np.concatenate((observation, suffix))
+        if not self.observation_space.contains(observation):
             raise UnrepresentablePartitionObservation()
         return observation
 

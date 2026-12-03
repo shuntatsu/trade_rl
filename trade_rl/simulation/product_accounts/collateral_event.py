@@ -54,8 +54,11 @@ class MultiCollateralEventPolicy:
     contracts: tuple[LinearContract, ...]
     liquidation_rules: tuple[LiquidationRule, ...]
     affordable_ioc_lot_limit: int | None = None
+    liquidation_capacity_fallback: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.liquidation_capacity_fallback) is not bool:
+            raise ValueError("liquidation capacity fallback must be boolean")
         if self.affordable_ioc_lot_limit is not None and (
             type(self.affordable_ioc_lot_limit) is not int
             or not 1 <= self.affordable_ioc_lot_limit <= 1024
@@ -105,6 +108,11 @@ class MultiCollateralEventPolicy:
             payload.update(
                 schema="local_multi_collateral_event_policy_v2",
                 affordable_ioc_lot_limit=self.affordable_ioc_lot_limit,
+            )
+        if self.liquidation_capacity_fallback:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v3",
+                liquidation_capacity_fallback=True,
             )
         return payload
 
@@ -559,9 +567,23 @@ def advance_multi_collateral_event(
     state = _fund(state, event)
     liquidation = None
     if state.margin.maintenance_breached:
-        # Fixed roster tie-break, not an inferred venue priority.
+        # Fixed roster tie-break, not an inferred venue priority. The opt-in
+        # policy may bypass positions for which even one whole lot cannot be
+        # executed. If all are blocked, keep the original zero-fill attempt
+        # (and its native order cancellation and residual-breach evidence).
+        candidates = range(len(event.rows))
+        executable = (
+            tuple(
+                j
+                for j in candidates
+                if min(abs(state.account.positions[j].quantity), capacity[j])
+                >= policy.liquidation_rules[j].lot_size
+            )
+            if policy.liquidation_capacity_fallback
+            else ()
+        )
         i = max(
-            range(len(event.rows)),
+            executable or candidates,
             key=lambda j: abs(state.account.positions[j].mark_notional),
         )
         row, rule = event.rows[i], policy.liquidation_rules[i]

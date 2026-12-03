@@ -66,6 +66,18 @@ ACCOUNT_FIELDS = (
 )
 
 
+DYNAMIC_ASSET_FIELDS = (
+    "observed_base_debt_ceiling_units",
+    "effective_base_debt_headroom_units",
+    "buy_borrow_allowed",
+    "sell_borrow_allowed",
+)
+DYNAMIC_ACCOUNT_FIELDS = (
+    "observed_quote_debt_ceiling_per_capital",
+    "effective_quote_debt_headroom_per_capital",
+)
+
+
 class IncompleteCreditSettlement(RuntimeError):
     """Residual inventory/debt is retained, not presented as a learning success."""
 
@@ -148,6 +160,12 @@ class CreditPortfolioGymEnv(gym.Env):
             raise ValueError("credit feature view differs from Gym context")
 
     def _resolved_observation_schema(self) -> str:
+        if self._limits.dynamic_borrowing:
+            return (
+                "local_credit_dynamic_gym_observation_v1"
+                if self._feature_view is None
+                else "local_credit_dynamic_feature_gym_observation_v1"
+            )
         return (
             OBSERVATION_SCHEMA
             if self._feature_view is None
@@ -156,6 +174,10 @@ class CreditPortfolioGymEnv(gym.Env):
 
     def _observation_shape(self) -> tuple[int]:
         base = len(ASSET_FIELDS) * len(self._grid.symbols) + len(ACCOUNT_FIELDS)
+        if self._limits.dynamic_borrowing:
+            base += len(DYNAMIC_ASSET_FIELDS) * len(self._grid.symbols) + len(
+                DYNAMIC_ACCOUNT_FIELDS
+            )
         return (base + (0 if self._feature_view is None else self._feature_view.width),)
 
     @property
@@ -185,6 +207,14 @@ class CreditPortfolioGymEnv(gym.Env):
         if self._feature_view is not None:
             payload["schema"] = "local_credit_feature_gym_context_v1"
             payload["feature_view"] = self._feature_view.context_payload()
+        if self._limits.dynamic_borrowing:
+            payload["schema"] = (
+                "local_credit_dynamic_feature_gym_context_v1"
+                if self._feature_view is not None
+                else "local_credit_dynamic_gym_context_v1"
+            )
+            payload["dynamic_asset_fields"] = list(DYNAMIC_ASSET_FIELDS)
+            payload["dynamic_account_fields"] = list(DYNAMIC_ACCOUNT_FIELDS)
         return payload
 
     def semantic_payload(self) -> dict[str, object]:
@@ -211,6 +241,12 @@ class CreditPortfolioGymEnv(gym.Env):
         if self._feature_view is not None:
             context["schema"] = "local_credit_feature_gym_semantics_v1"
             context["feature_view"] = self._feature_view.semantic_payload()
+        if self._limits.dynamic_borrowing:
+            context["schema"] = (
+                "local_credit_dynamic_feature_gym_semantics_v1"
+                if self._feature_view is not None
+                else "local_credit_dynamic_gym_semantics_v1"
+            )
         return context
 
     @property
@@ -365,6 +401,19 @@ class CreditPortfolioGymEnv(gym.Env):
                 int(terminated),
             )
         )
+        observed = state.account.credit.borrowing
+        if observed is not None:
+            headroom = state.account.credit.borrow_headroom_units
+            for i in range(len(self._grid.symbols)):
+                values.extend(
+                    (
+                        observed.max_debt_units[i + 1],
+                        headroom[i + 1],
+                        int(observed.buy_borrow_allowed[i]),
+                        int(observed.sell_borrow_allowed[i]),
+                    )
+                )
+            values.extend((observed.max_debt_units[0] / capital, headroom[0] / capital))
         try:
             with np.errstate(over="ignore", invalid="ignore", under="ignore"):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)

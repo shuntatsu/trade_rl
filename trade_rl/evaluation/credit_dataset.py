@@ -110,7 +110,6 @@ def _verify(
             for name in (
                 "symbol_active",
                 "information_available",
-                "borrow_available",
                 "buy_allowed",
                 "sell_allowed",
             )
@@ -120,9 +119,14 @@ def _verify(
         raise ValueError(
             "credit Dataset has unsupported unavailable, inactive or borrowing mask"
         )
-    # Static local credit admission does not implement dynamic borrow
-    # availability, corporate actions, futures funding, cash yield or venue
-    # tick/minimum-notional/participation constraints. Do not ignore them.
+    # The Dataset base-borrow mask projects the observed sell-side new-loan
+    # flag, not a trade ban or a promise of executable borrowing. Quote-side
+    # permissions and exact debt ceilings are supplied only by the pinned tape.
+    borrow_mask = dataset.resolved_array("borrow_available")
+    if first.borrowing is None and not borrow_mask[window].all():
+        raise ValueError("static credit Dataset has unsupported borrowing mask")
+    # Corporate actions, futures funding, cash yield and venue tick/minimum-
+    # notional/participation constraints remain unsupported. Do not ignore them.
     zero_fields = (
         "funding_due",
         "funding_event_count",
@@ -163,6 +167,14 @@ def _verify(
             or not (availability[i] == event.timestamp_ns).all()
         ):
             raise ValueError("credit Dataset event timestamp or availability differs")
+        if (
+            event.borrowing is not None
+            and tuple(bool(v) for v in borrow_mask[i])
+            != event.borrowing.sell_borrow_allowed
+        ):
+            raise ValueError(
+                "credit Dataset borrowing direction mask differs from tape"
+            )
         for j, row in enumerate(event.rows):
             if (
                 marks[i, j] != float(row.mark_price)

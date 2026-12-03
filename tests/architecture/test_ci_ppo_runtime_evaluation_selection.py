@@ -106,3 +106,14 @@ def test_ppo_runtime_requires_multi_collateral_features_and_comparison():
     assert '"test_real_published_multi_collateral_comparison[True]"' in job
     assert "assert len(multi_comparison) == 2" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_dynamic_credit_bundle():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/evaluation/test_credit_dynamic_published.py" in job
+    assert '"test_credit_dynamic_published"' in job
+    assert '"test_real_dynamic_credit_published_ppo_bundle_and_replay"' in job
+    assert "assert len(dynamic_credit) == 1" in job
+    assert "dynamic_credit[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

@@ -9,6 +9,7 @@ from collections.abc import Iterable, Mapping
 import numpy as np
 
 from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+from trade_rl.data.native_clock import _require_unmasked_array_owners
 
 MARKET_DATASET_IDENTITY_SCHEMA = "market_dataset_identity_v6"
 MARKET_DATASET_IDENTITY_SCHEMA_V7 = "market_dataset_identity_v7"
@@ -72,6 +73,8 @@ def _update_digest_array(
     name: str,
     value: np.ndarray,
 ) -> None:
+    if issubclass(type(value), np.ndarray):
+        _require_unmasked_array_owners(value, field_name="content identity array")
     array = np.ascontiguousarray(value)
     if array.dtype.hasobject:
         raise ValueError("content identity arrays must not contain object references")

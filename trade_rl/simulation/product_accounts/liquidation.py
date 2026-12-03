@@ -135,7 +135,7 @@ class LiquidationResult:
 
 def _surplus(state: FuturesMarginAccount) -> Fraction:
     margin = state.margin
-    return margin.equity_quote - margin.maintenance_quote
+    return margin.maintenance_equity - margin.maintenance_quote
 
 
 def _healthy(state: FuturesMarginAccount) -> bool:

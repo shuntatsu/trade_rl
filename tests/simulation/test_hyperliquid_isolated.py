@@ -517,3 +517,272 @@ def test_legacy_order_cannot_be_transplanted_into_isolated_scope():
     intent = _intent(legacy, 1)
     with pytest.raises(ValueError, match="policy"):
         s.reserve("BTC", intent, price_ceiling=F(1000), fee_rate_ceiling=F(0))
+
+
+@pytest.mark.parametrize("name", ["BTC", "ETH"])
+@pytest.mark.parametrize("eligible_index", [2, 3])
+def test_partition_checkpoint_enforces_tape_eligibility(name, eligible_index):
+    from trade_rl.simulation.orders.model import OrderIntent, OrderType, TimeInForce
+    from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        HyperliquidCollateralSession,
+    )
+
+    policy = _policy()
+    tape = HyperliquidEventTape(
+        tuple(_market(policy, i, HOUR - (3 - i) * MS) for i in range(3))
+    )
+    pins = {
+        "expected_tape_digest": tape.digest,
+        "expected_policy_digest": policy.digest,
+    }
+    session = HyperliquidCollateralSession.open(tape, policy, **pins)
+    scope = session.portfolio.scope_for_symbol(name)
+    intent = OrderIntent.create(
+        dataset_id=scope.dataset_id,
+        target_identity="eligibility-oracle",
+        execution_policy_digest=scope.policy_digest,
+        symbol_index=scope.account._index(name),
+        requested_quantity=1.0,
+        order_type=OrderType.MARKET,
+        time_in_force=TimeInForce.GTC,
+        limit_price=None,
+        stop_price=None,
+        submit_index=0,
+        eligible_index=eligible_index,
+        expiry_index=None,
+        submission_reference_price=float(scope.account.positions[0].mark_price),
+        decision_equity=float(scope.account.equity_quote),
+        reduce_only=False,
+    )
+    kwargs = {
+        "price_ceiling": scope.account.positions[0].mark_price,
+        "fee_rate_ceiling": F(0),
+    }
+    portfolio = session.portfolio.reserve(name, intent, **kwargs)
+    raw = session.payload() | {
+        "portfolio": portfolio.payload(),
+        "portfolio_digest": portfolio.digest,
+    }
+    if eligible_index > tape.events[-1].index:
+        with pytest.raises(ValueError, match="eligibility outside pinned tape"):
+            session.reserve(name, intent, **kwargs)
+        with pytest.raises(ValueError, match="eligibility outside pinned tape"):
+            HyperliquidCollateralSession.from_payload(
+                raw,
+                tape=tape,
+                policy=policy,
+                expected_digest=content_digest(raw),
+                **pins,
+            )
+        with pytest.raises(ValueError, match="eligibility outside pinned tape"):
+            replace(session, portfolio=portfolio)
+    else:
+        normal = session.reserve(name, intent, **kwargs)
+        assert (
+            HyperliquidCollateralSession.from_payload(
+                raw,
+                tape=tape,
+                policy=policy,
+                expected_digest=content_digest(raw),
+                **pins,
+            )
+            == normal
+        )
+        assert replace(session, portfolio=portfolio) == normal
+
+
+def _settlement_session(policy, events):
+    from trade_rl.simulation.product_accounts.event_tape import HyperliquidEventTape
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        HyperliquidCollateralSession,
+    )
+
+    tape = HyperliquidEventTape(tuple(events))
+    return HyperliquidCollateralSession.open(
+        tape,
+        policy,
+        expected_tape_digest=tape.digest,
+        expected_policy_digest=policy.digest,
+    )
+
+
+def _session_order(session, name, quantity, *, reduce_only=False):
+    scope = session.portfolio.scope_for_symbol(name)
+    index = scope.account._index(name)
+    intent = _intent(
+        scope, quantity, symbol=index, seq=scope.mark_index, reduce_only=reduce_only
+    )
+    return session.reserve(
+        name,
+        intent,
+        price_ceiling=scope.account.positions[index].mark_price,
+        fee_rate_ceiling=F(0),
+    )
+
+
+def test_partition_terminal_partial_capacity_funding_and_exact_global_reward():
+    p = _policy()
+    events = [
+        _market(p, 0, HOUR - 2 * MS),
+        _market(p, 1, HOUR - MS),
+        _market(
+            p,
+            2,
+            HOUR,
+            btc=F(1050),
+            eth=F(90),
+            btc_capacity=F(1),
+            eth_capacity=F(4),
+            fee=F(1, 1000),
+            rate=F(1, 1000),
+        ),
+        _market(
+            p,
+            3,
+            HOUR + MS,
+            btc=F(1100),
+            eth=F(90),
+            btc_capacity=F(1),
+            eth_capacity=F(6),
+            fee=F(1, 1000),
+        ),
+    ]
+    s = _settlement_session(p, events)
+    s = _session_order(s, "BTC", 2)
+    s = _session_order(s, "ETH", -10)
+    s, _ = s.advance()
+    s = _session_order(s, "BTC", -1, reduce_only=True)
+    s = _session_order(s, "ETH", -1)
+    before = s.digest
+    cancelled = {
+        o.order_id
+        for scope in s.portfolio.scopes
+        for o in scope.order_book.active_orders
+    }
+    result = s.settle_terminal(price_buffer_rate=F(1, 5), fee_rate_ceiling=F(1, 1000))
+    assert s.digest == before
+    assert result.after.at_end and result.after.cash_settled
+    assert set(result.steps[0].cancelled_order_ids) == cancelled
+    assert len(result.steps[0].submitted_order_ids) == 2
+    assert len(result.steps[1].submitted_order_ids) == 2
+    assert result.steps[-1].event is None
+    assert [x.quantity for x in result.steps[0].event.results[0].fills] == [F(4)]
+    assert [x.quantity for x in result.steps[0].event.results[1].fills] == [F(-1)]
+    btc = result.after.portfolio.scope_for_symbol("BTC").account
+    eth = result.after.portfolio.scope_for_symbol("ETH").account
+    # Independent ledger: original allocation + realized price P&L - actual fee
+    # +/- hourly funding on remaining inventory, with no internal transfers.
+    assert btc.wallet_quote == 400 + 50 + 100 - F(215, 100) - F(105, 100)
+    assert eth.wallet_quote == 600 + 100 - F(90, 100) + F(54, 100)
+    assert btc.net_collateral_transfers_quote == eth.net_collateral_transfers_quote == 0
+    assert result.reward == F(24644, 100000)
+    assert (
+        sum(row.event.reward for row in result.steps if row.event is not None)
+        == result.reward
+    )
+
+
+@pytest.mark.parametrize("all_isolated", [False, True])
+def test_partition_terminal_retains_scope_default_without_bailout(all_isolated):
+    p = _policy(all_isolated=all_isolated)
+    events = [
+        _market(p, 0, HOUR - 5 * MS),
+        _market(p, 1, HOUR - 4 * MS),
+        _market(p, 2, HOUR - 3 * MS, btc=F(700), btc_capacity=F(0)),
+        _market(p, 3, HOUR - 2 * MS, btc=F(650), btc_capacity=F(2)),
+    ]
+    s = _settlement_session(p, events)
+    s = _session_order(s, "BTC", 2)
+    s, _ = s.advance()
+    result = s.settle_terminal(price_buffer_rate=F(1), fee_rate_ceiling=F(0))
+    assert result.after.at_end and not result.after.cash_settled
+    assert result.after.portfolio.realized_debt_quote == 300
+    assert result.after.portfolio.equity_quote == 300
+    assert result.reward == -F(7, 10)
+    assert result.steps[1].submitted_order_ids == ()
+    assert (
+        result.steps[1].event.results[-1 if not all_isolated else 0].liquidation.status
+        == "default"
+    )
+    assert result.after.portfolio.scope_for_symbol("ETH").account.wallet_quote == (
+        300 if all_isolated else 600
+    )
+    assert result.after.portfolio.unallocated_quote == (300 if all_isolated else 0)
+
+
+def test_partition_terminal_fee_refusal_retries_and_receipt_is_pinned():
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        verify_collateral_terminal_settlement,
+    )
+
+    p = _policy()
+    events = [
+        _market(p, 0, HOUR - 5 * MS),
+        _market(p, 1, HOUR - 4 * MS),
+        _market(p, 2, HOUR - 3 * MS, fee=F(1, 100)),
+        _market(p, 3, HOUR - 2 * MS, fee=F(1, 1000)),
+    ]
+    s = _settlement_session(p, events)
+    s = _session_order(s, "BTC", 1)
+    s, _ = s.advance()
+    r = s.settle_terminal(price_buffer_rate=F(0), fee_rate_ceiling=F(1, 1000))
+    first = r.steps[0].event.results[1].fills[0]
+    assert (
+        first.outcome == "reservation_ceiling"
+        and first.quantity == first.fee_quote == 0
+    )
+    assert r.after.cash_settled and r.reward == -F(1, 1000)
+    assert (
+        verify_collateral_terminal_settlement(s, r.payload(), expected_digest=r.digest)
+        == r
+    )
+    forged = r.payload() | {"reward": "0"}
+    with pytest.raises(ValueError):
+        verify_collateral_terminal_settlement(
+            s, forged, expected_digest=content_digest(forged)
+        )
+    # Changing only the future event changes the overall tape pin, never an
+    # earlier decision, earlier realized fill or earlier scope state.
+    other_events = [*events[:-1], _market(p, 3, HOUR - 2 * MS, btc_capacity=F(0))]
+    other = _settlement_session(p, other_events)
+    other = _session_order(other, "BTC", 1)
+    other, _ = other.advance()
+    rr = other.settle_terminal(price_buffer_rate=F(0), fee_rate_ceiling=F(1, 1000))
+    assert r.steps[0].payload() == rr.steps[0].payload()
+    assert rr.after.at_end and not rr.after.cash_settled
+    assert rr.after.portfolio.scope_for_symbol("BTC").account.positions[0].quantity == 1
+
+
+def test_partition_terminal_at_end_cancels_without_fabricated_fill():
+    p = _policy()
+    s = _settlement_session(
+        p,
+        [
+            _market(p, 0, HOUR - 3 * MS),
+            _market(p, 1, HOUR - 2 * MS),
+            _market(p, 2, HOUR - MS, btc_capacity=F(0)),
+        ],
+    )
+    s = _session_order(s, "BTC", 1)
+    s, _ = s.advance()
+    s = _session_order(s, "BTC", -1, reduce_only=True)
+    s, _ = s.advance()
+    assert s.at_end and not s.cash_settled
+    r = s.settle_terminal(price_buffer_rate=F(0), fee_rate_ceiling=F(0))
+    assert len(r.steps) == 1 and r.steps[0].event is None
+    assert len(r.steps[0].cancelled_order_ids) == 1
+    assert not r.steps[0].submitted_order_ids
+    assert r.after.at_end and not r.after.cash_settled and r.reward == 0
+    assert r.after.portfolio.scope_for_symbol("BTC").account.positions[0].quantity == 1
+    assert not r.after.portfolio.scope_for_symbol("BTC").order_book.active_orders
+
+
+@pytest.mark.parametrize(
+    "buffer, fee", [(F(-1), F(0)), (F(2), F(0)), (F(0), F(-1)), (F(0), F(2)), (0, F(0))]
+)
+def test_partition_terminal_rejects_invalid_policy(buffer, fee):
+    p = _policy()
+    s = _settlement_session(p, [_market(p, i, HOUR - (3 - i) * MS) for i in range(3)])
+    with pytest.raises(ValueError):
+        s.settle_terminal(price_buffer_rate=buffer, fee_rate_ceiling=fee)

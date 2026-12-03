@@ -311,6 +311,26 @@ def test_published_isolated_session_uses_independent_tape_and_artifact_pins(tmp_
     session, result = session.advance()
     assert result.results[0].fills[0].quantity == 1
     assert session.portfolio.unallocated_quote == 600
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        verify_collateral_terminal_settlement,
+    )
+
+    settled = session.settle_terminal(
+        price_buffer_rate=F(1, 100), fee_rate_ceiling=F(1, 1000)
+    )
+    assert settled.after.at_end and settled.after.cash_settled
+    assert settled.after.published_dataset_artifact_digest == artifact.artifact_digest
+    assert settled.after.portfolio.unallocated_quote == 600
+    assert settled.after.portfolio.scope_for_symbol("BTC").account.wallet_quote == (
+        400 - 1 - F(2003, 1000) + F(9, 10)
+    )
+    assert settled.reward == -F(1001, 1000000)
+    assert (
+        verify_collateral_terminal_settlement(
+            session, settled.payload(), expected_digest=settled.digest
+        )
+        == settled
+    )
     for changed in (
         {"expected_dataset_artifact_digest": "f" * 64},
         {"expected_tape_digest": "f" * 64},

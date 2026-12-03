@@ -771,3 +771,246 @@ def test_affordable_ioc_price_refusal_is_not_searchable():
     assert r.fills[0].quantity == r.fills[0].fee_quote == 0
     assert r.remaining_capacity == (16,)
     assert a.state.account.wallet_quote == 100
+
+
+def _weight_config(*, cap=1.0, gross=None):
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+    from trade_rl.simulation.stateful.multi_collateral_session import (
+        MultiCollateralWeightConfig,
+    )
+
+    return MultiCollateralWeightConfig(
+        risk_config=PreTradeRiskConfig(
+            max_gross=cap if gross is None else gross,
+            max_abs_weight=cap,
+            max_turnover=None,
+            drawdown_start=0.1,
+            drawdown_stop=0.2,
+        ),
+        price_buffer_rate=F(1, 10),
+    )
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_weight_step_rechecks_actual_equity_not_submission_equity(side):
+    p, t = _affordable_case(limit=16, collateral_btc=F(60), collateral_eur=F(9, 10))
+    s = _session(p, t)
+    before = s.digest
+    config = _weight_config()
+    result = s.step_weights((float(side),), config=config, drawdown=F(0))
+    assert s.digest == before
+    assert result.target_quantities == (F(side * 5),)
+    assert result.approved_weights == (float(side),)
+    assert result.event.fills[0].outcome == "hard_risk"
+    assert result.event.fills[0].quantity == result.event.fills[0].fee_quote == 0
+    assert result.event.remaining_capacity == (F(16),)
+    assert result.after.state.account.positions[0].quantity == 0
+    assert result.reward == -F(100, 500)
+    assert not result.after.state.order_book.active_orders
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_weight_step_hold_preserves_units_and_hard_projection_reduces(side):
+    p, t = _affordable_case(limit=16, collateral_btc=F(100), collateral_eur=F(1))
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    e = t.events[2]
+    t = MultiCollateralEventTape(
+        (
+            *t.events[:2],
+            replace(
+                e,
+                rows=(
+                    replace(
+                        e.rows[0],
+                        mark_price=F(100),
+                        buy_price=F(100),
+                        sell_price=F(100),
+                    ),
+                ),
+            ),
+            t.events[3],
+        )
+    )
+    s = _session(p, t)
+    config = _weight_config(cap=2.0)
+    opened = s.step_weights((float(side),), config=config, drawdown=F(0))
+    assert opened.after.state.account.positions[0].quantity == side * 5
+    hold = opened.after.step_weights((None,), config=config, drawdown=F(0))
+    assert hold.effective_holds == (0,)
+    assert hold.event.fills == ()
+    assert hold.after.state.account.positions[0].quantity == side * 5
+    emergency = opened.after.step_weights((None,), config=config, drawdown=F(1, 5))
+    assert emergency.effective_holds == ()
+    assert emergency.target_quantities == (F(0),)
+    assert emergency.event.fills[0].quantity == -side * 5
+    assert emergency.after.state.account.positions[0].quantity == 0
+
+
+def test_weight_step_replay_binds_config_and_actual_limits():
+    from trade_rl.simulation.stateful.multi_collateral_session import (
+        verify_multi_collateral_weight_step,
+    )
+
+    p, t = _affordable_case(limit=16, collateral_btc=F(100), collateral_eur=F(1))
+    s = _session(p, t)
+    c = _weight_config()
+    r = s.step_weights((0.6,), config=c, drawdown=F(0))
+    assert r.after.state.account.positions[0].quantity == 3
+    assert r.event.payload()["fill_limits"] == {"max_gross": "1", "max_abs_weight": "1"}
+    assert (
+        verify_multi_collateral_weight_step(
+            s, r.payload(), config=c, expected_digest=r.digest
+        )
+        == r
+    )
+    forged = r.payload() | {"reward": "5"}
+    with pytest.raises(ValueError):
+        verify_multi_collateral_weight_step(
+            s, forged, config=c, expected_digest=content_digest(forged)
+        )
+    with pytest.raises(ValueError):
+        verify_multi_collateral_weight_step(
+            s, r.payload(), config=_weight_config(cap=2.0), expected_digest=r.digest
+        )
+    with pytest.raises(ValueError):
+        s.step_weights((True,), config=c, drawdown=F(0))
+    with pytest.raises(ValueError):
+        s.step_weights((0.6,), config=c, drawdown=F(2))
+    pending = s.reserve(
+        _intent(s.state, 1), price_ceiling=F(100), fee_rate_ceiling=F(0)
+    )
+    with pytest.raises(ValueError, match="pending"):
+        pending.step_weights((0.6,), config=c, drawdown=F(0))
+
+
+def test_weight_step_fees_reduce_actual_risk_headroom():
+    p, t = _affordable_case(
+        limit=16, fee=F(1, 100), collateral_btc=F(100), collateral_eur=F(1)
+    )
+    s = _session(p, t)
+    r = s.step_weights((1.0,), config=_weight_config(), drawdown=F(0))
+    # Gross equity at decision 500; actual fill fee 5 leaves 495, so
+    # marked notional 500 is outside exact 1x limit, regardless of margin.
+    assert r.event.fills[0].outcome == "hard_risk"
+    assert r.event.fills[0].quantity == r.event.fills[0].fee_quote == 0
+    assert r.after.state.account.equity_quote == 500
+
+
+def test_actual_risk_gate_requires_next_event_ioc_and_external_replay_pin():
+    from trade_rl.simulation.product_accounts.collateral_event import (
+        verify_multi_collateral_event,
+    )
+    from trade_rl.simulation.product_accounts.event import HyperliquidFillLimits
+
+    p, t = _affordable_case(limit=16)
+    s = _session(p, t)
+    limits = HyperliquidFillLimits(F(1), F(1))
+    gtc = s.reserve(_intent(s.state, 1), price_ceiling=F(100), fee_rate_ceiling=F(0))
+    with pytest.raises(ValueError, match="IOC"):
+        gtc.advance(fill_limits=limits)
+    ioc = s.reserve(
+        _intent(s.state, 1, tif=TimeInForce.IOC),
+        price_ceiling=F(100),
+        fee_rate_ceiling=F(0),
+    )
+    a, r = ioc.advance(fill_limits=limits)
+    kwargs = dict(
+        expected_policy_digest=p.digest,
+        expected_event_digest=t.event_digests[1],
+        expected_digest=r.digest,
+    )
+    assert (
+        verify_multi_collateral_event(
+            ioc.state, p, t.events[1], r.payload(), fill_limits=limits, **kwargs
+        )
+        == r
+    )
+    with pytest.raises(ValueError):
+        verify_multi_collateral_event(ioc.state, p, t.events[1], r.payload(), **kwargs)
+    with pytest.raises(ValueError):
+        s.advance(fill_limits=True)
+
+
+def _two_contract_case(*, second_multiplier=F(1)):
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    p, t = _affordable_case(limit=16)
+    p = replace(
+        p,
+        contracts=(
+            *p.contracts,
+            replace(p.contracts[0], symbol="Y", multiplier=second_multiplier),
+        ),
+        liquidation_rules=(
+            *p.liquidation_rules,
+            replace(p.liquidation_rules[0], symbol="Y"),
+        ),
+    )
+    events = tuple(
+        replace(
+            e, policy_digest=p.digest, rows=(*e.rows, replace(e.rows[0], symbol="Y"))
+        )
+        for e in t.events
+    )
+    return p, MultiCollateralEventTape(events)
+
+
+def test_weight_step_portfolio_gross_rechecks_prior_same_event_fills():
+    p, t = _two_contract_case()
+    s = _session(p, t)
+    r = s.step_weights((0.6, -0.4), config=_weight_config(), drawdown=F(0))
+    assert r.target_quantities == (F(3), F(-2))
+    # Actual equity fell from 500 to 400. First 300 notional fits; the
+    # second would take aggregate gross to 500 despite each symbol fitting.
+    assert [x.outcome for x in r.event.fills] == ["filled", "hard_risk"]
+    assert tuple(p.quantity for p in r.after.state.account.positions) == (F(3), F(0))
+    assert r.event.remaining_capacity == (F(13), F(16))
+    assert r.after.state.account.equity_quote == 400
+    assert r.after.state.account.wallet_quote == 100
+
+
+def test_weight_step_contract_multiplier_and_exact_gross_equality():
+    p, t = _two_contract_case(second_multiplier=F(2))
+    r = _session(p, t).step_weights((0.4, -0.4), config=_weight_config(), drawdown=F(0))
+    assert r.target_quantities == (F(2), F(-1))
+    assert tuple(p.quantity for p in r.after.state.account.positions) == (F(2), F(-1))
+    assert r.after.state.margin.gross_notional_quote == 400
+    assert r.after.state.account.equity_quote == 400
+    assert [x.outcome for x in r.event.fills] == ["filled", "filled"]
+
+
+def test_weight_step_per_symbol_ceiling_is_not_net_or_gross_ceiling():
+    p, t = _two_contract_case()
+    r = _session(p, t).step_weights(
+        (0.8, -0.8), config=_weight_config(cap=0.8, gross=1.6), drawdown=F(0)
+    )
+    assert r.target_quantities == (F(4), F(-4))
+    assert [x.outcome for x in r.event.fills] == ["hard_risk", "hard_risk"]
+    assert r.after.state.margin.gross_notional_quote == 0
+    assert r.event.remaining_capacity == (F(16), F(16))
+
+
+def test_weight_step_causal_prefix_is_invariant_to_future_collateral():
+    from trade_rl.simulation.product_accounts.collateral_tape import (
+        MultiCollateralEventTape,
+    )
+
+    p, t = _affordable_case(limit=16)
+    e = t.events[-1]
+    changed = replace(
+        e, collateral=_observation(p.collateral, e.index, btc=F(1), eur=F(1, 10))
+    )
+    other = MultiCollateralEventTape((*t.events[:-1], changed))
+    c = _weight_config()
+    a = _session(p, t).step_weights((0.6,), config=c, drawdown=F(0))
+    b = _session(p, other).step_weights((0.6,), config=c, drawdown=F(0))
+    assert a.before_digest != b.before_digest
+    assert a.target_quantities == b.target_quantities
+    assert a.submitted_order_ids == b.submitted_order_ids
+    assert a.event == b.event
+    assert a.after.state == b.after.state

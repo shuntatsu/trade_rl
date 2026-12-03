@@ -29,6 +29,7 @@ from trade_rl.simulation.product_accounts.collateral import (
     CollateralPolicy,
     _pin,
 )
+from trade_rl.simulation.product_accounts.event import HyperliquidFillLimits
 from trade_rl.simulation.product_accounts.futures import FuturesAccount, LinearContract
 from trade_rl.simulation.product_accounts.liquidation import (
     LiquidationResult,
@@ -395,6 +396,7 @@ class MultiCollateralEventResult:
     remaining_capacity: tuple[Fraction, ...]
     liquidation: LiquidationResult | None
     net_equity_delta_quote: Fraction
+    fill_limits: HyperliquidFillLimits | None = None
 
     @property
     def reward(self) -> Fraction:
@@ -404,7 +406,7 @@ class MultiCollateralEventResult:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_event_receipt_v1",
             "before_digest": self.before_digest,
             "policy_digest": self.policy_digest,
@@ -419,6 +421,12 @@ class MultiCollateralEventResult:
             "net_equity_delta_quote": str(self.net_equity_delta_quote),
             "reward": str(self.reward),
         }
+        if self.fill_limits is not None:
+            payload.update(
+                schema="local_multi_collateral_risk_event_receipt_v1",
+                fill_limits=self.fill_limits.payload(),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -432,6 +440,7 @@ def advance_multi_collateral_event(
     *,
     expected_policy_digest: str,
     expected_event_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> MultiCollateralEventResult:
     """One consecutive observed index; the tape cursor owns timestamp ordering."""
     _pin(expected_policy_digest, "multi-collateral event policy")
@@ -444,6 +453,16 @@ def advance_multi_collateral_event(
     policy.require_event(event, expected_event_digest)
     if event.index != before.mark_index + 1:
         raise ValueError("multi-collateral event must advance one index")
+    if fill_limits is not None:
+        if type(fill_limits) is not HyperliquidFillLimits:
+            raise ValueError("fill risk limits must be native")
+        if any(
+            order.intent.time_in_force is not TimeInForce.IOC
+            or order.intent.submit_index != before.mark_index
+            or order.intent.eligible_index != event.index
+            for order in before.order_book.active_orders
+        ):
+            raise ValueError("risk-bound fills require next-event IOC orders")
     state = before.mark(
         tuple(r.mark_price for r in event.rows),
         processing_index=event.index,
@@ -486,7 +505,7 @@ def advance_multi_collateral_event(
                     nonnegative=True,
                 )
                 try:
-                    state = state.fill(
+                    candidate = state.fill(
                         order.order_id,
                         quantity=project_quantity(quantity),
                         price=price,
@@ -495,6 +514,8 @@ def advance_multi_collateral_event(
                         lot_size=project_quantity(rule.lot_size),
                         lot_count=count,
                     )
+                    if fill_limits is not None and not order.intent.reduce_only:
+                        fill_limits.require(candidate)
                 except FuturesAdmissionError as error:
                     # Only an IOC with a released remainder can safely search
                     # smaller quantities after an actual initial-margin refusal.
@@ -517,6 +538,7 @@ def advance_multi_collateral_event(
                     outcome = error.code
                     quantity = fee = ZERO
                 else:
+                    state = candidate
                     outcome = "filled"
                     capacity[i] -= abs(quantity)
                     if order.intent.time_in_force is TimeInForce.IOC and abs(
@@ -568,6 +590,7 @@ def advance_multi_collateral_event(
             state.account.equity_quote - before.account.equity_quote,
             "multi-collateral equity increment",
         ),
+        fill_limits,
     )
     _ = result.reward
     return result
@@ -582,6 +605,7 @@ def verify_multi_collateral_event(
     expected_policy_digest: str,
     expected_event_digest: str,
     expected_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> MultiCollateralEventResult:
     result = advance_multi_collateral_event(
         before,
@@ -589,6 +613,7 @@ def verify_multi_collateral_event(
         event,
         expected_policy_digest=expected_policy_digest,
         expected_event_digest=expected_event_digest,
+        fill_limits=fill_limits,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

@@ -274,3 +274,38 @@ def test_published_affordable_ioc_binding_and_native_replay(tmp_path):
     )
     with pytest.raises(ValueError, match="provenance"):
         _open(a, old, changed)
+
+
+def test_published_weight_step_preserves_artifact_and_risk_receipt(tmp_path):
+    from tests.simulation.test_multi_collateral_tape import _weight_config
+    from trade_rl.simulation.stateful.multi_collateral_session import (
+        MultiCollateralSession,
+        verify_multi_collateral_weight_step,
+    )
+
+    a, p, t = _publish(tmp_path / "weighted", affordable_ioc=True)
+    session = _open(a, p, t)
+    config = _weight_config()
+    r = session.step_weights((0.6,), config=config, drawdown=F(0))
+    assert r.after.state.account.positions[0].quantity == 3
+    assert r.after.state.account.equity_quote == 400
+    assert r.after.published_dataset_artifact_digest == a.artifact_digest
+    assert (
+        verify_multi_collateral_weight_step(
+            session, r.payload(), config=config, expected_digest=r.digest
+        )
+        == r
+    )
+    pins = dict(
+        tape=t,
+        policy=p,
+        expected_tape_digest=t.digest,
+        expected_policy_digest=p.digest,
+        expected_digest=r.after.digest,
+        expected_dataset_artifact_digest=a.artifact_digest,
+    )
+    restored = MultiCollateralSession.from_payload(r.after.payload(), **pins)
+    assert restored == r.after
+    hold = restored.step_weights((None,), config=config, drawdown=F(0))
+    assert hold.effective_holds == (0,)
+    assert hold.event.fills == ()

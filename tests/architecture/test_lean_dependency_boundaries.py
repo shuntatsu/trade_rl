@@ -837,6 +837,7 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
         "trade_rl.simulation.product_accounts.futures",
         "trade_rl.simulation.product_accounts.reservation",
         "trade_rl.simulation.product_accounts.liquidation",
+        "trade_rl.simulation.product_accounts.event",
     } <= collect_imports(directory / "collateral_event.py")
     assert "trade_rl.simulation.product_accounts.collateral_event" in collect_imports(
         directory / "collateral_tape.py"
@@ -846,6 +847,7 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
         "trade_rl.simulation.product_accounts.collateral_conversion",
         "trade_rl.simulation.product_accounts.collateral_event",
         "trade_rl.simulation.product_accounts.collateral_tape",
+        "trade_rl.risk.pretrade",
     } <= collect_imports(cursor)
     loader = PACKAGE / "evaluation" / "multi_collateral_dataset.py"
     assert {

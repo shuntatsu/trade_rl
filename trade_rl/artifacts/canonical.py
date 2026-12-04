@@ -131,7 +131,14 @@ def freeze_json_value(
     normalized = to_json_value(value, require_native_keys=require_native_text)
 
     def freeze_item(item: JsonValue) -> object:
-        if item is None or type(item) in (str, int, float, bool):
+        # Metaclasses can override class equality; native checks use identity.
+        if (
+            item is None
+            or type(item) is str
+            or type(item) is int
+            or type(item) is float
+            or type(item) is bool
+        ):
             return item
         if issubclass(type(item), str):
             if require_native_text:

@@ -126,6 +126,13 @@ def freeze_json_value(value: object) -> object:
             )
         if isinstance(item, list):
             return tuple(freeze_item(child) for child in item)
+        if (
+            type(item) is not str
+            and issubclass(type(item), str)
+            and isinstance(item, str)
+        ):
+            # Freeze the actual JSON text, not mutable subclass hooks or state.
+            return str.__str__(item)
         return item
 
     return freeze_item(normalized)

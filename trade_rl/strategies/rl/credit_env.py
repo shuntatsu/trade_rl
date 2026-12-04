@@ -100,6 +100,14 @@ class IncompleteCreditSettlement(RuntimeError):
         self.result = result
 
 
+class UnrepresentableCreditObservation(ValueError):
+    """An observation cannot be projected; retain any committed native step."""
+
+    def __init__(self, result: CreditTargetStep | None = None) -> None:
+        super().__init__("credit observation is not representable in Gym schema")
+        self.result = result
+
+
 class CreditPortfolioGymEnv(gym.Env):
     metadata = {"render_modes": []}
     observation_schema = OBSERVATION_SCHEMA
@@ -465,18 +473,17 @@ class CreditPortfolioGymEnv(gym.Env):
             with np.errstate(over="ignore", invalid="ignore", under="ignore"):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
         except OverflowError as error:
-            raise ValueError("credit observation is not representable") from error
+            raise UnrepresentableCreditObservation() from error
         if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
-            raise ValueError("credit observation is not representable in Gym schema")
+            raise UnrepresentableCreditObservation()
         if self._feature_view is not None:
-            observation = np.concatenate(
-                (
-                    observation,
-                    self._feature_view.observe(event.index, terminated=terminated),
-                )
-            )
+            try:
+                suffix = self._feature_view.observe(event.index, terminated=terminated)
+            except (ValueError, OverflowError, FloatingPointError) as error:
+                raise UnrepresentableCreditObservation() from error
+            observation = np.concatenate((observation, suffix))
         if not self.observation_space.contains(observation):
-            raise ValueError("credit observation is not representable in Gym schema")
+            raise UnrepresentableCreditObservation()
         return observation
 
     def reset(
@@ -512,7 +519,10 @@ class CreditPortfolioGymEnv(gym.Env):
         self._done = True
         if result.terminated and not result.objective_endpoint_valid:
             raise IncompleteCreditSettlement(result)
-        observation = self._observe(terminated=result.terminated)
+        try:
+            observation = self._observe(terminated=result.terminated)
+        except UnrepresentableCreditObservation as error:
+            raise UnrepresentableCreditObservation(result) from error
         info: dict[str, object] = {
             "step_digest": result.digest,
             "state_digest": result.after.digest,

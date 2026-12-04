@@ -170,3 +170,35 @@ def test_real_binance_hourly_credit_bundle_fit_and_verified_later_replay(
     )
     with pytest.raises(ValueError, match="journal|replay"):
         _load(copy, train, evaluation, content_digest(manifest))
+
+
+def test_hourly_committed_unrepresentable_observation_retains_native_step():
+    from dataclasses import replace
+
+    from trade_rl.simulation.product_accounts.credit_tape import CreditEventTape
+
+    template = hourly_env()
+    tape, policy, limits = hourly_order_tape()
+    row = tape.events[1]
+    altered = replace(
+        row, rows=(replace(row.rows[0], executable_quantity=F(1, 10**50)), row.rows[1])
+    )
+    tape = CreditEventTape((tape.events[0], altered, *tape.events[2:]))
+    env = _env(tape, policy, limits, template._config, template._grid)
+    from tests.simulation.test_credit_target_session import _session
+
+    direct = _session(tape, policy, limits, template._config)
+    expected = direct.step_weights((None, None))
+    env.reset()
+    from trade_rl.strategies.rl.credit_env import UnrepresentableCreditObservation
+
+    with pytest.raises(
+        UnrepresentableCreditObservation, match="representable"
+    ) as caught:
+        env.step([0, 0])
+    result = caught.value.result
+    assert result == expected
+    assert result.after.digest == env.state.digest
+    assert result.after.account.mark_index == 1
+    with pytest.raises(RuntimeError, match="reset"):
+        env.step([0, 0])

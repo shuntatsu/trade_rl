@@ -35,7 +35,6 @@ from tools.github_coordination_cooperative_bootstrap import (
     REPOSITORY_NODE_ID,
     _BootstrapApi,
     _git_oid,
-    empty_registry_bytes,
 )
 from tools.github_coordination_enrollment_audit import (
     EnrollmentAudit,
@@ -106,7 +105,12 @@ def _registry_tree(raw: bytes) -> tuple[str, str, str]:
 
 
 def _require_registry_tree(
-    api: GitObjectReadApi, oid: str, raw: bytes, *, parent: str | None = None
+    api: GitObjectReadApi,
+    oid: str,
+    raw: bytes,
+    *,
+    parent: str | None = None,
+    root_repository: str = REPOSITORY,
 ) -> None:
     """Check the exact registry-only tree; a candidate must be one direct child."""
     blob, sub, root = _registry_tree(raw)
@@ -127,7 +131,14 @@ def _require_registry_tree(
         )
         for row in parents
     ]
-    if not observed and parent is None and raw != empty_registry_bytes():
+    if (
+        not observed
+        and parent is None
+        and raw
+        != CoordinatorRegistry(
+            root_repository, schema_version=REGISTRY_V2
+        ).canonical_bytes()
+    ):
         raise ValueError("parentless registry must be the canonical empty bootstrap")
     if oid in observed or (parent is not None and observed != [parent]):
         raise ValueError("candidate must be a direct child of expected registry")

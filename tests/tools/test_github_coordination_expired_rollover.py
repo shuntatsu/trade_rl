@@ -249,7 +249,7 @@ def test_rollover_rejects_conflicts(problem):
 class NativeGitRollover:
     """Real local Git objects/refs; only GitHub GET and Issue state are simulated."""
 
-    def __init__(self, tmp_path, *, repository=None):
+    def __init__(self, tmp_path, *, repository=None, history=False):
         import os
         import subprocess
 
@@ -285,21 +285,6 @@ class NativeGitRollover:
             task_contract_digest=packet.contract_digest(),
         )
         reg = e["snapshot"].registry
-        if repository is not None:
-            reg = replace(
-                reg,
-                repository=repository,
-                entries=tuple(
-                    replace(entry, repository=repository) for entry in reg.entries
-                ),
-            )
-            e["snapshot"] = replace(
-                e["snapshot"],
-                repository=repository,
-                registry=reg,
-                registry_digest=reg.digest(),
-            )
-            e["inventory"]["repository"] = repository
         reg = replace(
             reg,
             entries=tuple(
@@ -317,10 +302,38 @@ class NativeGitRollover:
                 for entry in reg.entries
             ),
         )
+        if repository is not None:
+            reg = replace(
+                reg,
+                repository=repository,
+                entries=tuple(
+                    replace(entry, repository=repository) for entry in reg.entries
+                ),
+            )
+            e["snapshot"] = replace(e["snapshot"], repository=repository)
+            e["inventory"]["repository"] = repository
         root = self.registry_commit(
             CoordinatorRegistry(reg.repository, schema_version=reg.schema_version)
         )
-        before = self.registry_commit(reg, root)
+        self.root = root
+        historic = next(
+            entry for entry in reg.entries if entry.status.task_id != lease.task_id
+        )
+        parent = root
+        for phase in (
+            TaskPhase.EXECUTING,
+            TaskPhase.REVIEW,
+            TaskPhase.VERIFICATION,
+            TaskPhase.COMPLETE,
+        ):
+            step = replace(
+                reg,
+                entries=(
+                    replace(historic, status=replace(historic.status, phase=phase)),
+                ),
+            )
+            parent = self.registry_commit(step, parent)
+        before = self.registry_commit(reg, parent)
         snapshot = replace(
             e["snapshot"], ref_oid=before, registry=reg, registry_digest=reg.digest()
         )
@@ -370,6 +383,9 @@ class NativeGitRollover:
                         "sha": sha,
                         "tree": {"sha": native.oid("rev-parse", sha + "^{tree}")},
                         "parents": [{"sha": p} for p in parts[1:]],
+                        "message": native.git("show", "-s", "--format=%B", sha)
+                        .decode()
+                        .removesuffix("\n"),
                     }
                 if suffix.startswith("git/trees/"):
                     sha = suffix.rsplit("/", 1)[1]
@@ -400,10 +416,25 @@ class NativeGitRollover:
                     )
                 return super()._request_json(method, suffix, query=query)
 
+        self.inputs = e
         self.api = GitReadApi(e)
-        self.plan = preview(e, packet, self.api, candidate_head_sha=merge)
+        self.plan = preview(
+            e,
+            packet,
+            self.api,
+            candidate_head_sha=merge,
+            expected_registry_root_oid=root if history else None,
+        )
         self.before = before
-        self.after = self.registry_commit(self.plan.after_registry, before)
+        from tools.github_coordination_lease_history import (
+            render_rollover_history_message,
+        )
+
+        self.after = self.registry_commit(
+            self.plan.after_registry,
+            before,
+            message=render_rollover_history_message(self.plan),
+        )
         self.main = main
         self.old_head = old_head
         self.merge = merge
@@ -428,12 +459,12 @@ class NativeGitRollover:
             args.extend(("-p", parent))
         return self.oid(*args, raw=message.encode() + b"\n")
 
-    def registry_commit(self, registry, *parents):
+    def registry_commit(self, registry, *parents, message="registry"):
         raw = registry.canonical_bytes()
         blob = self.oid("hash-object", "-w", "--stdin", raw=raw)
         sub = self.oid("mktree", raw=f"100644 blob {blob}\tregistry.json\n".encode())
         root = self.oid("mktree", raw=f"040000 tree {sub}\tcoordination\n".encode())
-        return self.commit("registry", *parents, root=root)
+        return self.commit(message, *parents, root=root)
 
     def stage_branch(self):
         self.git("update-ref", self.new_ref, self.merge, "0" * 40)

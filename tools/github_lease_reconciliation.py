@@ -99,6 +99,7 @@ def _inspect_visible_registry(
     branch_tips: Mapping[str, str],
     *,
     publisher_id: int,
+    retained_branches: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Match the supplied visible projections, not a trusted complete roster.
 
@@ -202,6 +203,13 @@ def _inspect_visible_registry(
         raise ValueError(
             "visible Task Issue count exceeds supplied Issue roster counts"
         )
+    if retained_branches is not None:
+        for name, head in retained_branches.items():
+            if name in lease_branches or branch_tips.get(name) != head:
+                raise ValueError(
+                    "retained lease branch absent, overlaps active fence, or changed"
+                )
+            lease_branches.add(name)
     if any(
         name.startswith("agent/") and name not in lease_branches for name in branch_tips
     ):
@@ -329,6 +337,8 @@ def inspect_expired_lease_evidence(
     now: datetime,
     expected_projection_publisher_id: int | None = None,
     main_drift_api: GitObjectReadApi | None = None,
+    registry_history_api: GitObjectReadApi | None = None,
+    expected_registry_root_oid: str | None = None,
 ) -> dict[str, Any]:
     """Compare bounded supplied inputs, reject inconsistencies, always HOLD.
 
@@ -347,6 +357,12 @@ def inspect_expired_lease_evidence(
     visible = _same_text(scope, "all_visible_issue_comments")
     if main_drift_api is not None and not visible:
         raise ValueError("main advance requires all-visible inventory scope")
+    if (registry_history_api is None) != (expected_registry_root_oid is None) or (
+        registry_history_api is not None and not visible
+    ):
+        raise ValueError(
+            "retained history requires all-visible scope, API and root OID"
+        )
     publisher_id = None
     durable_timing = None
     if visible:
@@ -461,16 +477,44 @@ def inspect_expired_lease_evidence(
     if seen.get(registry_branch) != snapshot.ref_oid:
         raise ValueError("registry ref is missing or tip differs from inventory")
     visible_evidence: dict[str, Any] = {}
+    retained_branches: dict[str, str] = {}
+    if registry_history_api is not None:
+        from tools.github_coordination_lease_history import (
+            observe_retained_lease_history,
+        )
+
+        assert expected_registry_root_oid is not None
+        history = observe_retained_lease_history(
+            registry_history_api,
+            snapshot=snapshot,
+            expected_root_oid=expected_registry_root_oid,
+        )
+        for epoch in history.retained:
+            retained_branch = epoch.projection.status.lease_branch
+            assert retained_branch is not None
+            retained_branches[retained_branch] = _sha(
+                epoch.projection.status.head_sha, "retained head"
+            )
+        visible_evidence.update(
+            retained_lease_branch_count=len(retained_branches),
+            registry_history_root_oid=history.root_oid,
+            registry_history_commit_count=len(history.commit_oids),
+        )
     if publisher_id is not None:
-        visible_evidence = _inspect_visible_registry(
-            snapshot.registry,
-            observed,
-            seen,
-            publisher_id=publisher_id,
+        visible_evidence.update(
+            _inspect_visible_registry(
+                snapshot.registry,
+                observed,
+                seen,
+                publisher_id=publisher_id,
+                retained_branches=retained_branches,
+            )
         )
     active = _unique_strings(
         observed.get("unfinished_workflow_branches"), "unfinished workflow branches"
     )
+    if set(active).intersection(retained_branches):
+        raise ValueError("retained lease branch still has unfinished workflow activity")
     if not set(active).issubset(seen):
         raise ValueError("unfinished workflow refs contain unknown branches")
 
@@ -499,6 +543,8 @@ def inspect_expired_lease_evidence(
         if type(base_ref) is not str or base_ref not in seen:
             raise ValueError("open PR base ref is missing or malformed")
         _sha(pr.get("base_sha"), "PR base_sha")
+        if head_ref in retained_branches or base_ref in retained_branches:
+            raise ValueError("retained lease branch still has open PR activity")
         if head_ref == lease.lease_branch or base_ref == lease.lease_branch:
             open_prs.append(number)
     open_pr_count = observed.get("open_pr_count")

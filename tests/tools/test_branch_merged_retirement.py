@@ -392,7 +392,7 @@ def test_only_closed_and_merged_local_pr_final_heads_count_as_evidence(
     )
 
 
-@pytest.mark.parametrize("readback_index", [1, 2, 3, 4])
+@pytest.mark.parametrize("readback_index", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize("variant", ["identical", "protected", "different-sha"])
 def test_duplicate_branch_readback_aborts_retirement(
     monkeypatch: pytest.MonkeyPatch, readback_index: int, variant: str
@@ -409,9 +409,14 @@ def test_duplicate_branch_readback_aborts_retirement(
         calls += 1
         roster = original()
         if calls == readback_index:
-            # Calls 1/3 are pre-delete, 2/4 are post-delete. Inject only
-            # once, with the last occurrence matching the expected roster.
-            name = {1: "feature/done", 3: "feature/second"}.get(calls, "main")
+            # Calls 1/2 and 4/5 are pre-delete; 3/6 are post-delete.
+            # Inject once, with the last occurrence matching the roster.
+            name = {
+                1: "feature/done",
+                2: "feature/done",
+                4: "feature/second",
+                5: "feature/second",
+            }.get(calls, "main")
             entry = next(branch for branch in roster if branch.name == name)
             duplicate = BranchInfo(
                 name,
@@ -432,10 +437,10 @@ def test_duplicate_branch_readback_aborts_retirement(
             batch_size=1,
         )
     assert calls == readback_index
-    assert api.deleted == ["feature/done", "feature/second"][: readback_index // 2]
+    assert api.deleted == ["feature/done", "feature/second"][: readback_index // 3]
 
 
-@pytest.mark.parametrize("readback_index", [1, 2, 3, 4])
+@pytest.mark.parametrize("readback_index", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize(
     ("mutation", "category", "name"),
     [
@@ -491,11 +496,16 @@ def test_roster_mismatch_reports_category_and_stops_next_batch(
             batch_size=1,
         )
     message = str(error.value)
-    assert ("before retirement" if readback_index % 2 else "post-delete") in message
+    expected_phase = {
+        1: "before retirement",
+        2: "during retirement proof",
+        0: "post-delete",
+    }[readback_index % 3]
+    assert expected_phase in message
     assert f"{category}=1" in message
     assert name in message
     assert calls == readback_index
-    assert api.deleted == ["feature/done", "feature/second"][: readback_index // 2]
+    assert api.deleted == ["feature/done", "feature/second"][: readback_index // 3]
 
 
 def test_duplicate_readback_diagnostic_names_the_duplicate(

@@ -54,6 +54,9 @@ HEARTBEAT_WRITE_GIVE_UP_SECONDS = 120.0
 SUPERVISOR_HEARTBEAT_NAME = "supervisor-heartbeat.json"
 SUPERVISOR_HEARTBEAT_SCHEMA = "paper_supervisor_heartbeat_v1"
 MAXIMUM_STARTUP_GRACE_SECONDS = 900.0
+# Operational OS waits must be portable and bounded. Use the same ceiling as
+# the current startup grace, not a platform-specific numeric conversion limit.
+MAXIMUM_SUPERVISOR_WAIT_SECONDS = 900.0
 EXIT_OK = 0
 EXIT_FAILED = 3  # a failure marker exists or was just written
 EXIT_LOCK_HELD = 4  # another live collector owns the root; nothing was written
@@ -330,15 +333,24 @@ def _supervisor_seconds(
     return seconds
 
 
+def _supervisor_wait_seconds(
+    value: object, *, field: str, allow_zero: bool = False
+) -> float:
+    seconds = _supervisor_seconds(value, field=field, allow_zero=allow_zero)
+    if seconds > MAXIMUM_SUPERVISOR_WAIT_SECONDS:
+        raise ValueError(
+            f"{field} must be finite and at most {MAXIMUM_SUPERVISOR_WAIT_SECONDS:g} seconds"
+        )
+    return seconds
+
+
 def _supervisor_timing(
     startup_grace_seconds: object, poll_seconds: object
 ) -> tuple[float, float]:
     grace = _supervisor_seconds(startup_grace_seconds, field="startup_grace_seconds")
-    poll = _supervisor_seconds(poll_seconds, field="poll_seconds")
+    poll = _supervisor_wait_seconds(poll_seconds, field="poll_seconds")
     if grace > MAXIMUM_STARTUP_GRACE_SECONDS:
         raise ValueError("startup grace exceeds the bounded maximum")
-    if not math.isfinite(3 * poll):
-        raise ValueError("poll_seconds must yield a finite freshness window")
     return grace, poll
 
 
@@ -733,10 +745,12 @@ class WatchdogPolicy:
         for name in (
             "stale_seconds",
             "restart_margin_seconds",
-            "terminate_grace_seconds",
         ):
             _supervisor_seconds(getattr(self, name), field=name)
-        _supervisor_seconds(
+        _supervisor_wait_seconds(
+            self.terminate_grace_seconds, field="terminate_grace_seconds"
+        )
+        _supervisor_wait_seconds(
             self.restart_delay_seconds, field="restart_delay_seconds", allow_zero=True
         )
         if type(self.max_restarts) is not int or self.max_restarts < 0:
@@ -765,6 +779,7 @@ def supervise_collector(
         raise ValueError("stale limit cannot exceed the frozen observation-gap limit")
     restarts = 0
     launched_at: datetime | None = None
+    pending_restart: tuple[datetime, dict[str, Any]] | None = None
 
     def status_beat(state: str) -> None:
         write_supervisor_heartbeat(
@@ -819,6 +834,26 @@ def supervise_collector(
             detail=detail,
         )
 
+    def restart_control_failure(detail: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            mid_cycle = has_incomplete_cycle(root)
+        except (sqlite3.Error, ValueError) as error:
+            return fail("CollectorControlUnreadable", str(error), detail)
+        if mid_cycle:
+            return fail(
+                "CollectorDiedMidCycle",
+                "collector process ended inside an unacknowledged cycle",
+                detail,
+            )
+        return None
+
+    def gap_failure(projected: float, detail: dict[str, Any]) -> dict[str, Any]:
+        return fail(
+            "CollectorGapUnrecoverable",
+            "a relaunch could not resume inside the frozen observation-gap limit",
+            dict(detail, projected_gap_seconds=projected),
+        )
+
     while True:
         if _failure_present(root):
             return finish("halted", EXIT_FAILED)
@@ -830,8 +865,24 @@ def supervise_collector(
             # owns this root. Spawning would only collide; recording a failure
             # would invalidate a healthy screen. Refuse without writing a marker.
             publish(dict(event="collector_lock_held"))
-            return finish("lock_contention", EXIT_LOCK_HELD)
-        started = launched_at = clock()
+            return finish("lock_contention", EXIT_LOCK_HELD, record_stop=False)
+        started = clock()
+        if pending_restart is not None:
+            # The requested delay is not a guarantee about elapsed wall time.
+            # Retain the existing marker/terminal/lock precedence above, then
+            # recheck the gap before launching the next child.
+            restart_reference, restart_detail = pending_restart
+            control_failure = restart_control_failure(restart_detail)
+            if control_failure is not None:
+                return control_failure
+            started = clock()
+            projected = (
+                started - restart_reference
+            ).total_seconds() + policy.restart_margin_seconds
+            if projected > window.maximum_gap_seconds:
+                return gap_failure(projected, restart_detail)
+            pending_restart = None
+        launched_at = started
         status_beat("launching")
         child = launch()
         publish(dict(event="launched", pid=child.pid, at=started.isoformat()))
@@ -893,29 +944,23 @@ def supervise_collector(
                 "collector refused to run; relaunching cannot change that",
                 detail,
             )
-        try:
-            mid_cycle = has_incomplete_cycle(root)
-        except (sqlite3.Error, ValueError) as error:
-            return fail("CollectorControlUnreadable", str(error), detail)
-        if mid_cycle:
-            return fail(
-                "CollectorDiedMidCycle",
-                "collector process ended inside an unacknowledged cycle",
-                detail,
-            )
+        control_failure = restart_control_failure(detail)
+        if control_failure is not None:
+            return control_failure
         now = clock()
         reference = window.start_at
         if last is not None and last.last_command_at is not None:
             reference = max(window.start_at, last.last_command_at)
-        projected = (now - reference).total_seconds() + policy.restart_margin_seconds
+        projected = (
+            (now - reference).total_seconds()
+            + policy.restart_delay_seconds
+            + policy.restart_margin_seconds
+        )
         if projected > window.maximum_gap_seconds:
-            return fail(
-                "CollectorGapUnrecoverable",
-                "a relaunch could not resume inside the frozen observation-gap limit",
-                dict(detail, projected_gap_seconds=projected),
-            )
+            return gap_failure(projected, detail)
         if restarts >= policy.max_restarts:
             return fail("CollectorRestartLimit", "restart limit reached", detail)
+        pending_restart = reference, detail
         restarts += 1
         publish(dict(event="restarting", restarts=restarts))
         sleep(policy.restart_delay_seconds)

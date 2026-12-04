@@ -185,7 +185,6 @@ def release_fresh(workspace: Path):
     def grant(name, entry):
         path = workspace / name
         is_dir = entry[4]
-        st = path.lstat()
         fd = os.open(
             path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_dir else 0)
         )
@@ -197,7 +196,9 @@ def release_fresh(workspace: Path):
                 "entry changed before mode grant",
             )
             mode = (
-                (0o750 | (stat.S_IMODE(st.st_mode) & stat.S_ISGID)) if is_dir else 0o640
+                (0o750 | (stat.S_IMODE(opened.st_mode) & stat.S_ISGID))
+                if is_dir
+                else 0o640
             )
             os.fchmod(fd, mode)
             require(
@@ -304,10 +305,15 @@ def publish(workspace: Path):
     result = inspect(workspace)
     require(result["freeze_digest"] == frozen.digest, "freeze return binding")
     result["readonly_release"] = release_fresh(workspace)
+    released = inventory(workspace, phase="released")
     require(
         inspect(workspace)
         == {k: v for k, v in result.items() if k != "readonly_release"},
         "post-release verification differs",
+    )
+    require(
+        inventory(workspace, phase="released") == released,
+        "post-release inventory changed",
     )
     return result
 
@@ -357,11 +363,12 @@ def inspect(workspace: Path):
     }
 
 
-def target_identity(role: str, workspace: Path):
+def _role_identity(role: str):
     import grp
     import pwd
 
     require(sys.platform == "linux", "Linux target required")
+    require(role in ("publisher", "worker"), "unknown role")
     publisher = pwd.getpwnam("trade-rl-m2-publisher")
     worker = pwd.getpwnam("trade-rl-m2-worker")
     reader = grp.getgrnam("trade-rl-m2-read")
@@ -405,6 +412,19 @@ def target_identity(role: str, workspace: Path):
     )
     require(status["NoNewPrivs"].strip() == "1", "NoNewPrivs required")
     require(sys.flags.isolated and sys.dont_write_bytecode, "isolated Python required")
+    return {
+        "uid": account.pw_uid,
+        "gid": account.pw_gid,
+        "publisher_uid": publisher.pw_uid,
+        "reader_gid": reader.gr_gid,
+        "capabilities": capabilities,
+        "no_new_privs": 1,
+        "namespaces": {n: os.readlink("/proc/self/ns/" + n) for n in ("user", "mnt")},
+    }
+
+
+def target_identity(role: str, workspace: Path):
+    identity = _role_identity(role)
     require(
         workspace.parent.resolve(strict=True) == workspace.parent,
         "linked target parent",
@@ -413,7 +433,7 @@ def target_identity(role: str, workspace: Path):
     require(
         stat.S_ISDIR(parent.st_mode)
         and (parent.st_uid, parent.st_gid, stat.S_IMODE(parent.st_mode))
-        == (publisher.pw_uid, reader.gr_gid, 0o2750),
+        == (identity["publisher_uid"], identity["reader_gid"], 0o2750),
         "target parent policy",
     )
     require(
@@ -439,8 +459,21 @@ def target_identity(role: str, workspace: Path):
     # Root-owned protected executable, complete dependency closure, and clean
     # environment must have been authenticated by the administrator BEFORE
     # Python starts. These runtime checks are only supplementary.
+    executable = Path(sys.executable)
+    site = prefix / "lib/python3.12/site-packages"
+    require(
+        executable.parent == prefix / "bin",
+        "runtime executable must be in protected bin",
+    )
+    require(
+        site.resolve(strict=True) == site and site.is_dir(),
+        "protected site-packages required",
+    )
+    require(executable.lstat().st_uid == 0, "runtime executable owner")
     for path in (
         Path(__file__).resolve(),
+        executable.parent,
+        site,
         Path(sys.executable).resolve(),
         Path(sys.prefix).resolve(),
         Path(sys.base_prefix).resolve(),
@@ -458,15 +491,7 @@ def target_identity(role: str, workspace: Path):
                 ),
                 "runtime path ACL",
             )
-    return {
-        "uid": account.pw_uid,
-        "gid": account.pw_gid,
-        "publisher_uid": publisher.pw_uid,
-        "reader_gid": reader.gr_gid,
-        "capabilities": capabilities,
-        "no_new_privs": 1,
-        "namespaces": {n: os.readlink("/proc/self/ns/" + n) for n in ("user", "mnt")},
-    }
+    return identity
 
 
 def worker_verify(workspace: Path, identity):

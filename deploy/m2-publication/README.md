@@ -100,6 +100,8 @@ reader-group-readable code. Neither dedicated identity may modify the runtime
 or launcher. Use a clean environment, isolated Python `-I -B`, private
 separate temporary/cache directories per role (including MPLCONFIGDIR), zero
 capability masks, NoNewPrivs=1 and the exact provisioned UID/GID/group roster.
+Use an initgroups-based privilege drop (e.g. `setpriv --init-groups`) so the
+primary GID and reader GID are both present in the supplementary group list.
 The operator alone selects one new workspace named
 `m2-full-synthetic-<unique-id>` directly beneath the fixed probes directory.
 Do not pass through worker-supplied environment, arguments or inputs.

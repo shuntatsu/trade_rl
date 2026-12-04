@@ -104,3 +104,18 @@ def test_ppo_runtime_requires_actual_dynamic_credit_bundle():
     assert "assert len(dynamic_credit) == 1" in job
     assert "dynamic_credit[0].find(tag)" in job
     assert '("skipped", "failure", "error")' in job
+
+
+def test_ppo_runtime_requires_actual_m2_full_study():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
+    assert "uv sync --extra dev --extra train-sb3 --extra forecast-gbm --locked" in job
+    assert (
+        "tests/tools/test_m2_full_study_acceptance.py::test_real_full_study_publishes_and_reloads"
+        in job
+    )
+    assert '"test_m2_full_study_acceptance"' in job
+    assert '"test_real_full_study_publishes_and_reloads"' in job
+    assert "assert len(m2) == 1" in job
+    assert "m2[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job

@@ -83,13 +83,13 @@ class _ProductionHistoryReadApi:
         self._branch = branch
         self._run_attempts: dict[int, int] = {}
 
-    def _get(
+    def _read_response(
         self,
         suffix: str,
         *,
         query: dict[str, str] | None = None,
         owner_identity: bool = False,
-    ) -> dict[str, Any]:
+    ) -> Any:
         if (
             type(suffix) is not str
             or type(owner_identity) is not bool
@@ -143,7 +143,19 @@ class _ProductionHistoryReadApi:
             )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise ValueError("production history requires strict UTF-8 JSON") from None
-        return _mapping(value, "production history response")
+        return value
+
+    def _get(
+        self,
+        suffix: str,
+        *,
+        query: dict[str, str] | None = None,
+        owner_identity: bool = False,
+    ) -> dict[str, Any]:
+        return _mapping(
+            self._read_response(suffix, query=query, owner_identity=owner_identity),
+            "production history response",
+        )
 
     def _allowed(self, suffix: str, query: dict[str, str] | None) -> bool:
         if suffix in ("", _REGISTRY_SUFFIX, "git/ref/heads/" + self._branch):

@@ -218,14 +218,6 @@ class CreditTargetSession:
             raise ValueError(
                 "Binance hourly interest requires explicit borrow/repay path, not target session"
             )
-        if (
-            type(policy) is CreditEventPolicy
-            and policy.binance_order_execution
-            and published_dataset_artifact_digest is not None
-        ):
-            raise ValueError(
-                "Binance order mode requires raw hourly tape, not annual Dataset"
-            )
         if config.terminal_reserve_events >= len(tape.events) - 1:
             raise ValueError("credit target session has no actor window")
         if published_dataset_artifact_digest is not None:

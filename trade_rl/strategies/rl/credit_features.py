@@ -85,8 +85,11 @@ class CreditFeatureTransform:
     global_mean: tuple[float, ...]
     global_scale: tuple[float, ...]
     global_counts: tuple[int, ...]
+    hourly_interest: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.hourly_interest) is not bool:
+            raise ValueError("credit feature interest mode must be native bool")
         _pin(self.training_artifact_digest, "training artifact")
         _pin(self.training_tape_digest, "training tape")
         if type(self.feature_config_digest) is not str:
@@ -136,7 +139,9 @@ class CreditFeatureTransform:
 
     def payload(self) -> dict[str, object]:
         return {
-            "schema": "local_credit_feature_transform_v1",
+            "schema": "local_credit_binance_hourly_feature_transform_v1"
+            if self.hourly_interest
+            else "local_credit_feature_transform_v1",
             "training_artifact_digest": self.training_artifact_digest,
             "training_tape_digest": self.training_tape_digest,
             "training_terminal_ns": self.training_terminal_ns,
@@ -194,6 +199,7 @@ def fit_credit_feature_transform(
         tuple(means),
         tuple(scales),
         tuple(counts),
+        hourly_interest=tape.events[0].hourly_interest_rates is not None,
     )
 
 
@@ -209,6 +215,12 @@ class CreditFeatureView:
         _pin(self.dataset_artifact_digest, "Dataset artifact")
         start, stop = _actor_window(self.dataset, self.tape, self.config)
         d, t = self.dataset, self.transform
+        if type(t) is CreditFeatureTransform and t.hourly_interest != (
+            self.tape.events[0].hourly_interest_rates is not None
+        ):
+            raise ValueError(
+                "credit feature interest mode differs from fitted transform"
+            )
         if (
             type(t) is not CreditFeatureTransform
             or d.symbols != t.symbols
@@ -254,14 +266,18 @@ class CreditFeatureView:
 
     def semantic_payload(self) -> dict[str, object]:
         return {
-            "schema": "local_credit_fitted_feature_observation_v1",
+            "schema": "local_credit_binance_hourly_fitted_feature_observation_v1"
+            if self.transform.hourly_interest
+            else "local_credit_fitted_feature_observation_v1",
             "transform": self.transform.payload(),
             "transform_digest": self.transform.digest,
         }
 
     def context_payload(self) -> dict[str, object]:
         return {
-            "schema": "local_credit_feature_view_v1",
+            "schema": "local_credit_binance_hourly_feature_view_v1"
+            if self.transform.hourly_interest
+            else "local_credit_feature_view_v1",
             "dataset_id": self.dataset.dataset_id,
             "dataset_artifact_digest": self.dataset_artifact_digest,
             "tape_digest": self.tape.digest,

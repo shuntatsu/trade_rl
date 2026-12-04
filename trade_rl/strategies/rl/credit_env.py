@@ -171,12 +171,6 @@ class CreditPortfolioGymEnv(gym.Env):
 
     def _require_feature_view(self) -> None:
         view = self._feature_view
-        if self._policy.binance_order_execution and (
-            view is not None or self._published_dataset_artifact_digest is not None
-        ):
-            raise ValueError(
-                "Binance hourly Gym requires raw hourly tape without annual features"
-            )
         if view is not None and (
             type(view) is not CreditFeatureView
             or view.tape.digest != self._tape.digest
@@ -185,13 +179,14 @@ class CreditPortfolioGymEnv(gym.Env):
         ):
             raise ValueError("credit feature view differs from Gym context")
 
+    def _binance_schema(self, kind: str) -> str:
+        dynamic = "_dynamic" if self._limits.dynamic_borrowing else ""
+        feature = "_feature" if self._feature_view is not None else ""
+        return f"local_credit_binance{dynamic}{feature}_gym_{kind}_v1"
+
     def _resolved_observation_schema(self) -> str:
         if self._policy.binance_order_execution:
-            return (
-                "local_credit_binance_dynamic_gym_observation_v1"
-                if self._limits.dynamic_borrowing
-                else "local_credit_binance_gym_observation_v1"
-            )
+            return self._binance_schema("observation")
         if self._limits.dynamic_borrowing:
             return (
                 "local_credit_dynamic_gym_observation_v1"
@@ -251,9 +246,7 @@ class CreditPortfolioGymEnv(gym.Env):
             payload["dynamic_account_fields"] = list(DYNAMIC_ACCOUNT_FIELDS)
         if self._policy.binance_order_execution:
             payload.update(
-                schema="local_credit_binance_dynamic_gym_context_v1"
-                if self._limits.dynamic_borrowing
-                else "local_credit_binance_gym_context_v1",
+                schema=self._binance_schema("context"),
                 asset_fields=list(BINANCE_ASSET_FIELDS),
                 account_fields=list(BINANCE_ACCOUNT_FIELDS),
             )
@@ -290,11 +283,7 @@ class CreditPortfolioGymEnv(gym.Env):
                 else "local_credit_dynamic_gym_semantics_v1"
             )
         if self._policy.binance_order_execution:
-            context["schema"] = (
-                "local_credit_binance_dynamic_gym_semantics_v1"
-                if self._limits.dynamic_borrowing
-                else "local_credit_binance_gym_semantics_v1"
-            )
+            context["schema"] = self._binance_schema("semantics")
         return context
 
     @property

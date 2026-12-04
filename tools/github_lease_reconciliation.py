@@ -13,9 +13,19 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from tools.agent_repo.coordination.enrollment import EnrollmentProjection
 from tools.agent_repo.coordination.leases import LeaseRecord, LeaseTiming, _utc_us
 from tools.agent_repo.coordination.model import TaskPhase
 from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+from tools.github_coordination_enrollment_audit import (
+    _commit_ref,
+    _read_state,
+    _ReadState,
+)
+from tools.github_coordination_registry_reader import (
+    GitHubRegistryObjectReader,
+    GitObjectReadApi,
+)
 from tools.github_coordination_registry_snapshot import (
     RegistryRefSnapshot,
     _valid_node_id,
@@ -29,6 +39,7 @@ from tools.github_workflow_attempts import (
 from tools.github_workflow_ref_guard import _validated_branch_names
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_MAX_MAIN_ADVANCE_COMMITS = 256
 
 
 def _object(value: object, label: str) -> dict[str, Any]:
@@ -202,6 +213,111 @@ def _inspect_visible_registry(
     }
 
 
+def _main_first_parent_chain(
+    api: GitObjectReadApi, *, base: str, current: str
+) -> list[str]:
+    base = _sha(base, "lease base SHA")
+    current = _sha(current, "current main SHA")
+    chain: list[str] = []
+    seen: set[str] = set()
+    for _ in range(_MAX_MAIN_ADVANCE_COMMITS + 1):
+        if current in seen:
+            raise ValueError("main advance ancestry contains a cycle")
+        seen.add(current)
+        row = _object(
+            api._request_json("GET", f"git/commits/{current}"),
+            "main ancestry commit",
+        )
+        if _sha(row.get("sha"), "main ancestry commit SHA") != current:
+            raise ValueError("main ancestry commit identity differs")
+        _sha(
+            _object(row.get("tree"), "main ancestry tree").get("sha"),
+            "main ancestry tree SHA",
+        )
+        parents = row.get("parents")
+        if type(parents) is not list or len(parents) > 64:
+            raise ValueError("main ancestry parents must be a bounded native list")
+        parent_oids = [
+            _sha(
+                _object(parent, "main ancestry parent").get("sha"),
+                "main ancestry parent SHA",
+            )
+            for parent in parents
+        ]
+        if len(set(parent_oids)) != len(parent_oids) or seen.intersection(parent_oids):
+            raise ValueError("main ancestry parents are duplicate or cyclic")
+        chain.append(current)
+        if current == base:
+            break
+        if not parent_oids:
+            raise ValueError("lease base is not on current main's first-parent history")
+        current = parent_oids[0]
+    else:
+        raise ValueError("main first-parent ancestry not proven within bound")
+    return chain
+
+
+def _observe_advanced_main(
+    api: GitObjectReadApi,
+    *,
+    snapshot: RegistryRefSnapshot,
+    lease: LeaseRecord,
+    entry: EnrollmentProjection,
+    expected_main_sha: str,
+) -> dict[str, Any]:
+    """Check a bounded first-parent advance, preserving the expired lease fence.
+
+    The supplied transport is still not authentication or a multi-resource
+    atomic snapshot. Read both source endpoints and the pinned registry bytes;
+    do not interpret ancestry alone as reconciliation or authority.
+    """
+    base = _sha(lease.base_sha, "lease base SHA")
+    current = _sha(expected_main_sha, "current main SHA")
+    if base == current:
+        raise ValueError("main advance requires a different current main")
+    if entry.status.phase is TaskPhase.COMPLETE:
+        raise ValueError("completed Task cannot use main advance recovery")
+
+    def source() -> _ReadState:
+        state = _read_state(
+            api,
+            repository=snapshot.repository,
+            issue_number=entry.issue_number,
+            lease_branch=lease.lease_branch,
+        )
+        if (
+            state.repository[1] != snapshot.repository_node_id
+            or state.issue[2] != entry.issue_node_id
+            or state.main_sha != expected_main_sha
+            or state.branch_sha != lease.head_sha
+            or _commit_ref(api, snapshot.ref_name) != snapshot.ref_oid
+        ):
+            raise ValueError("main advance source differs from pinned observations")
+        return state
+
+    first = source()
+    chain = _main_first_parent_chain(api, base=base, current=current)
+    # Do not follow a concurrently replaced ref to unrelated Git objects.
+    if _commit_ref(api, snapshot.ref_name) != snapshot.ref_oid:
+        raise ValueError("main advance registry ref changed")
+    reread = GitHubRegistryObjectReader(
+        api,
+        expected_repository=snapshot.repository,
+        registry_path="coordination/registry.json",
+    ).read_registry_bytes(snapshot.repository, snapshot.ref_oid)
+    if reread != snapshot.registry.canonical_bytes():
+        raise ValueError("main advance registry snapshot changed")
+    if source() != first:
+        raise ValueError("main advance source changed during observation")
+    return {
+        "main_advance_observed": True,
+        "contract_base_sha": base,
+        "current_main_sha": expected_main_sha,
+        "main_first_parent_chain": chain,
+        "fresh_integration_evidence_required": True,
+    }
+
+
 def inspect_expired_lease_evidence(
     snapshot: RegistryRefSnapshot,
     lease: LeaseRecord,
@@ -212,6 +328,7 @@ def inspect_expired_lease_evidence(
     artifacts: Sequence[Mapping[str, Any]],
     now: datetime,
     expected_projection_publisher_id: int | None = None,
+    main_drift_api: GitObjectReadApi | None = None,
 ) -> dict[str, Any]:
     """Compare bounded supplied inputs, reject inconsistencies, always HOLD.
 
@@ -221,10 +338,15 @@ def inspect_expired_lease_evidence(
     source reads; no combined atomic snapshot is possible here. All-visible
     inventory additionally requires an explicit expected publisher numeric ID
     and the native durable registry; that pin is a comparison, not authentication.
+    An explicit main_drift_api allows only a bounded, stable GET observation of
+    first-parent main progression in this all-visible scope. The default remains
+    unchanged; an observed advance does not authorize rebinding or reassignment.
     """
     observed = _object(inventory, "work inventory")
     scope = observed.get("task_scope")
     visible = _same_text(scope, "all_visible_issue_comments")
+    if main_drift_api is not None and not visible:
+        raise ValueError("main advance requires all-visible inventory scope")
     publisher_id = None
     durable_timing = None
     if visible:
@@ -298,8 +420,11 @@ def inspect_expired_lease_evidence(
         and entry.lease_timing != (durable_timing or LeaseTiming.from_lease(lease))
     ):
         raise ValueError("registry durable lease timing differs from supplied lease")
-    if lease.base_sha != expected_main_sha:
-        raise ValueError("current main differs from lease base")
+    if main_drift_api is None:
+        if lease.base_sha != expected_main_sha:
+            raise ValueError("current main differs from lease base")
+    elif _sha(lease.base_sha, "lease base SHA") == expected_main_sha:
+        raise ValueError("main advance requires a different current main")
 
     if (
         not _same_text(observed.get("schema"), "github_work_inventory_v1")
@@ -494,9 +619,24 @@ def inspect_expired_lease_evidence(
     if set(artifact_runs) != set(pairs):
         raise ValueError("attempt run has no matched artifact observation")
 
+    main_advance: dict[str, Any] = {}
+    if main_drift_api is not None:
+        main_advance = _observe_advanced_main(
+            main_drift_api,
+            snapshot=snapshot,
+            lease=lease,
+            entry=entry,
+            expected_main_sha=expected_main_sha,
+        )
+
     # Deliberately NEVER instantiate LeaseReconciliation or return a grant.
     return {
-        "schema": "github_expired_lease_evidence_hold_v1",
+        "schema": (
+            "github_expired_lease_main_advance_hold_v1"
+            if main_drift_api is not None
+            else "github_expired_lease_evidence_hold_v1"
+        ),
+        **main_advance,
         **visible_evidence,
         "repository": snapshot.repository,
         "task_id": lease.task_id,

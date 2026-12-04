@@ -71,6 +71,21 @@ class MultiCollateralPPOBundleReceipt:
     optimizer_steps: int
 
 
+def _require_bound_inputs(
+    manifest: dict[str, Any],
+    training_env: MultiCollateralGymEnv,
+    evaluation_env: MultiCollateralGymEnv,
+    expected_evaluation_digest: str,
+    stage: str,
+) -> None:
+    pinned_env(training_env, manifest["training_environment_digest"])
+    pinned_env(evaluation_env, expected_evaluation_digest)
+    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
+        source_runtime()
+    ):
+        raise ValueError(f"multi_collateral PPO source/runtime drift {stage}")
+
+
 def _verify_training_evidence(
     root: Path,
     manifest: dict[str, Any],
@@ -306,12 +321,13 @@ def _verify_inputs(
     ):
         raise ValueError("multi_collateral PPO source/runtime differs")
     _verify_training_evidence(root, manifest, training_env, config)
-    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
-        source_runtime()
-    ):
-        raise ValueError(
-            "multi_collateral PPO source/runtime drift during evidence verification"
-        )
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "during evidence verification",
+    )
     digest, size = member_contract(manifest["policy"], max_bytes=MAX_CHECKPOINT)
     return manifest, config, digest, size
 
@@ -342,12 +358,20 @@ def verify_multi_collateral_ppo_bundle_inputs(
         field="multi_collateral PPO policy",
         filename="policy.zip",
     ):
-        if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
-            source_runtime()
-        ):
-            raise ValueError(
-                "multi_collateral PPO source/runtime drift during read-only admission"
-            )
+        _require_bound_inputs(
+            manifest,
+            training_env,
+            evaluation_env,
+            expected_evaluation_digest,
+            "during read-only admission",
+        )
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "after read-only admission",
+    )
 
 
 def _load_policy(path: Path) -> Any:
@@ -429,7 +453,21 @@ def load_multi_collateral_ppo_bundle(
         field="multi_collateral PPO policy",
         filename="policy.zip",
     ) as verified:
+        _require_bound_inputs(
+            manifest,
+            training_env,
+            evaluation_env,
+            expected_evaluation_digest,
+            "before checkpoint load",
+        )
         model = _load_policy(verified)
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "during checkpoint load",
+    )
     validate_model(model, evaluation_env, config)
     binding = getattr(model, "_trade_rl_multi_collateral_checkpoint_binding", None)
     if type(binding) is not str or binding != checkpoint_binding(manifest):
@@ -438,12 +476,13 @@ def load_multi_collateral_ppo_bundle(
         raise ValueError(
             "multi_collateral PPO checkpoint final optimizer/policy state differs"
         )
-    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
-        source_runtime()
-    ):
-        raise ValueError(
-            "multi_collateral PPO source/runtime drift during checkpoint load"
-        )
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "after checkpoint validation",
+    )
     return MultiCollateralFrozenPolicy(
         model,
         evaluation_env,

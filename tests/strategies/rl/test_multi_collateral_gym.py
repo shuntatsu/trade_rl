@@ -289,3 +289,46 @@ def test_gym_action_grid_preserves_directional_leverage_limits():
             MultiCollateralGymEnv(
                 opening, config=config, exposure_grid=ExposureActionGrid(("X",), (row,))
             )
+
+
+def test_committed_nonrepresentable_observation_retains_native_step():
+    from trade_rl.simulation.stateful.multi_collateral_episode import (
+        verify_multi_collateral_episode_step,
+    )
+
+    p, t = _affordable_case(limit=16)
+    row = t.events[1]
+    prices = (
+        replace(row.collateral.prices[0], executable_units=F(1, 10**50)),
+        row.collateral.prices[1],
+    )
+    tape = MultiCollateralEventTape(
+        (
+            t.events[0],
+            replace(row, collateral=replace(row.collateral, prices=prices)),
+            *t.events[2:],
+        )
+    )
+    env = _env(p, tape)
+    env.reset()
+    before = env.episode
+    from trade_rl.strategies.rl.multi_collateral_env import (
+        UnrepresentableMultiCollateralObservation,
+    )
+
+    with pytest.raises(
+        UnrepresentableMultiCollateralObservation, match="representable"
+    ) as caught:
+        env.step([0])
+    result = caught.value.result
+    assert result is not None
+    assert result.after == env.episode
+    assert result.after.actor_steps == 1
+    assert (
+        verify_multi_collateral_episode_step(
+            before, result.payload(), expected_digest=result.digest
+        )
+        == result
+    )
+    with pytest.raises(RuntimeError, match="reset"):
+        env.step([0])

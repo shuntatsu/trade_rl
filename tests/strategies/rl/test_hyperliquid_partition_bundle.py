@@ -477,3 +477,67 @@ def test_partition_replay_classifies_untrusted_json_projection():
     ):
         with pytest.raises(ValueError):
             _ = corrupted.digest
+
+
+@pytest.mark.parametrize("entry", ["load", "verify"])
+@pytest.mark.parametrize(
+    "boundary", ["evidence_environment", "copy_source", "copy_environment", "copy_exit"]
+)
+def test_bundle_rechecks_bound_inputs_at_verified_copy(
+    bundle, monkeypatch, entry, boundary
+):
+    from contextlib import contextmanager
+
+    from trade_rl.strategies.rl import hyperliquid_partition_bundle as api
+
+    root, train, receipt = bundle
+    evaluation = _later()
+    pin = evaluation.environment_digest
+    source = api.source_runtime
+    verify = api._verify_training_evidence
+    copy = api.verified_private_copy
+
+    def change_source():
+        monkeypatch.setattr(
+            api, "source_runtime", lambda: source() | {"unexpected_change": True}
+        )
+
+    def verify_with_drift(*args):
+        verify(*args)
+        if boundary == "evidence_environment":
+            evaluation.action_space.nvec[0] += 1
+
+    @contextmanager
+    def copy_with_drift(*args, **kwargs):
+        with copy(*args, **kwargs) as path:
+            if boundary == "copy_source":
+                change_source()
+            elif boundary == "copy_environment":
+                evaluation.action_space.nvec[0] += 1
+            yield path
+        if boundary == "copy_exit":
+            change_source()
+
+    monkeypatch.setattr(api, "_verify_training_evidence", verify_with_drift)
+    monkeypatch.setattr(api, "verified_private_copy", copy_with_drift)
+    # copy_exit is after load, so a genuine checkpoint load is allowed here;
+    # all other drift must be rejected before the unsafe boundary.
+    if boundary != "copy_exit":
+        monkeypatch.setattr(
+            api,
+            "_load_policy",
+            lambda *a: pytest.fail("checkpoint deserialized after input drift"),
+        )
+    method = (
+        api.load_hyperliquid_partition_ppo_bundle
+        if entry == "load"
+        else api.verify_hyperliquid_partition_ppo_bundle_inputs
+    )
+    with pytest.raises(ValueError, match="source/runtime|space drift"):
+        method(
+            root,
+            expected_digest=receipt.manifest_digest,
+            training_env=train,
+            evaluation_env=evaluation,
+            expected_evaluation_digest=pin,
+        )

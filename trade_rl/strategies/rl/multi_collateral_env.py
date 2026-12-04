@@ -102,6 +102,14 @@ class IncompleteMultiCollateralSettlement(RuntimeError):
         self.result = result
 
 
+class UnrepresentableMultiCollateralObservation(ValueError):
+    """Projection failure; a committed native step remains available."""
+
+    def __init__(self, result: MultiCollateralEpisodeStep | None = None) -> None:
+        super().__init__("multi-collateral observation is not representable")
+        self.result = result
+
+
 class MultiCollateralGymEnv(gym.Env):
     """Raw offline observations, fixed-capital reward, explicit HOLD and flat.
 
@@ -494,22 +502,19 @@ class MultiCollateralGymEnv(gym.Env):
             with np.errstate(over="ignore", invalid="ignore", under="ignore"):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
         except OverflowError as error:
-            raise ValueError(
-                "multi-collateral observation is not representable"
-            ) from error
+            raise UnrepresentableMultiCollateralObservation() from error
         if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
-            raise ValueError("multi-collateral observation is not representable")
+            raise UnrepresentableMultiCollateralObservation()
         if self._feature_view is not None:
-            observation = np.concatenate(
-                (
-                    observation,
-                    self._feature_view.observe(
-                        event.index, terminated=episode.terminated
-                    ),
+            try:
+                suffix = self._feature_view.observe(
+                    event.index, terminated=episode.terminated
                 )
-            )
+            except (ValueError, OverflowError, FloatingPointError) as error:
+                raise UnrepresentableMultiCollateralObservation() from error
+            observation = np.concatenate((observation, suffix))
         if not self.observation_space.contains(observation):
-            raise ValueError("multi-collateral observation is not representable")
+            raise UnrepresentableMultiCollateralObservation()
         return observation
 
     def reset(
@@ -545,7 +550,10 @@ class MultiCollateralGymEnv(gym.Env):
         self._episode_digest = result.after.digest
         if result.terminated and not result.objective_endpoint_valid:
             raise IncompleteMultiCollateralSettlement(result)
-        observation = self._observe()
+        try:
+            observation = self._observe()
+        except UnrepresentableMultiCollateralObservation as error:
+            raise UnrepresentableMultiCollateralObservation(result) from error
         info: dict[str, object] = {
             "step_digest": result.digest,
             "episode_digest": result.after.digest,

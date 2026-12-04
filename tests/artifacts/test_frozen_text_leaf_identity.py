@@ -103,7 +103,7 @@ def test_generic_freeze_detaches_mutable_text_key():
     assert canonical_json_bytes(frozen) == b'{"wire":"value"}'
 
 
-def test_strict_text_mode_does_not_change_numeric_scalar_admission():
+def test_strict_text_mode_allows_detached_numeric_wire_values():
     class IntAlias(int):
         pass
 
@@ -114,8 +114,12 @@ def test_strict_text_mode_does_not_change_numeric_scalar_admission():
     number = FloatAlias(0.25)
     source = (integer, number, True, None)
     frozen = freeze_json_value(source, require_native_text=True)
-    assert frozen[0] is integer
-    assert frozen[1] is number
+    # Strict text mode does not reject numeric aliases, but generic freezing
+    # must detach their mutable subclass state to the exact native wire values.
+    assert type(frozen[0]) is int and frozen[0] == 7
+    assert type(frozen[1]) is float and frozen[1] == 0.25
+    assert to_json_value(integer) is integer
+    assert to_json_value(number) is number
     assert frozen[2] is True
     assert frozen[3] is None
     assert canonical_json_bytes(frozen) == b"[7,0.25,true,null]"

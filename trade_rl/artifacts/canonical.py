@@ -114,25 +114,45 @@ def to_json_value(
     raise TypeError(f"unsupported canonical JSON value: {type(value).__name__}")
 
 
-def freeze_json_value(value: object, *, require_native_text: bool = False) -> object:
+def freeze_json_value(
+    value: object,
+    *,
+    require_native_text: bool = False,
+    require_native_numbers: bool = False,
+) -> object:
     """Canonicalize one JSON-compatible value into deep read-only containers.
 
-    Text leaves are detached from genuine string subclasses. Strict text
-    owners instead reject such leaves and non-native mapping keys before a
-    frozen value can hide the original text type. Numeric scalar behavior
-    and the generic conversion API are unchanged.
+    Genuine string and numeric subclasses are detached to their actual wire
+    values. Strict owners instead reject aliases of the selected scalar types
+    before freezing can hide those types. The generic conversion API remains
+    unchanged. This is not a sandbox for arbitrary Python objects.
     """
 
     normalized = to_json_value(value, require_native_keys=require_native_text)
 
     def freeze_item(item: JsonValue) -> object:
-        if type(item) is str:
+        # Metaclasses can override class equality; native checks use identity.
+        if (
+            item is None
+            or type(item) is str
+            or type(item) is int
+            or type(item) is float
+            or type(item) is bool
+        ):
             return item
         if issubclass(type(item), str):
             if require_native_text:
                 raise ValueError("canonical JSON text leaves must be native strings")
             # The base descriptor extracts actual wire text without alias hooks.
             return str.__str__(item)
+        if issubclass(type(item), int):
+            if require_native_numbers:
+                raise ValueError("canonical JSON numeric leaves must be native numbers")
+            return int.__int__(cast(int, item))
+        if issubclass(type(item), float):
+            if require_native_numbers:
+                raise ValueError("canonical JSON numeric leaves must be native numbers")
+            return float.__float__(cast(float, item))
         if isinstance(item, dict):
             return MappingProxyType(
                 {key: freeze_item(child) for key, child in item.items()}
@@ -141,6 +161,8 @@ def freeze_json_value(value: object, *, require_native_text: bool = False) -> ob
             return tuple(freeze_item(child) for child in item)
         if require_native_text and isinstance(item, str):
             raise ValueError("canonical JSON text leaves must be native strings")
+        if require_native_numbers and isinstance(item, (int, float)):
+            raise ValueError("canonical JSON numeric leaves must be native numbers")
         return item
 
     return freeze_item(normalized)

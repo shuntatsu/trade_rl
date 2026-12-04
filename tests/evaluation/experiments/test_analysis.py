@@ -385,7 +385,7 @@ class _ForgedAnnualFrequency(int):
 @pytest.mark.parametrize(
     "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
 )
-def test_analysis_rejects_non_native_integer_period_metadata(
+def test_candidate_owner_rejects_forged_integer_period_metadata(
     schema: str, field: str, invalid: int
 ) -> None:
     from trade_rl.artifacts.canonical import to_json_value
@@ -397,11 +397,40 @@ def test_analysis_rejects_non_native_integer_period_metadata(
     summary["evaluation"] = {"expected_periods": 4}
     metrics = summary["by_symbol"][0]["strategies"][0]["metrics"]
     metrics[field] = invalid
+    # Reject before native normalization can turn forged numbers into
+    # apparently valid period metadata at the analysis boundary.
+    with pytest.raises(ValueError, match="native numbers"):
+        LoadedCandidateRun(
+            root=run.root,
+            summary=summary,
+            returns=run.returns,
+            provenance=run.provenance,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("n_periods", 5),
+        ("periods_per_year", 0),
+        ("n_periods", True),
+        ("periods_per_year", 365.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
+)
+def test_analysis_still_rejects_invalid_native_period_metadata(schema, field, invalid):
+    from trade_rl.artifacts.canonical import to_json_value
+
+    run = _run(0)
+    summary = to_json_value(run.summary)
+    assert isinstance(summary, dict)
+    summary["schema_version"] = schema
+    summary["evaluation"] = {"expected_periods": 4}
+    summary["by_symbol"][0]["strategies"][0]["metrics"][field] = invalid
     broken = LoadedCandidateRun(
-        root=run.root,
-        summary=summary,
-        returns=run.returns,
-        provenance=run.provenance,
+        root=run.root, summary=summary, returns=run.returns, provenance=run.provenance
     )
     with pytest.raises(ArtifactIntegrityError, match=f"candidate {field}"):
         analyze_evidence_set({0: broken, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7)
@@ -435,23 +464,15 @@ class _ForgedFloatMetric(float):
             id="native-invalid-return-kind",
         ),
         pytest.param(
-            "total_cost",
-            _ForgedIntegerMetric(7),
-            "candidate metric total_cost",
-            id="integer-cost-conversion",
+            "total_cost", "0.75", "candidate metric total_cost", id="text-cost"
         ),
-        pytest.param(
-            "total_cost",
-            _ForgedFloatMetric(0.75),
-            "candidate metric total_cost",
-            id="float-cost-conversion",
-        ),
+        pytest.param("total_cost", True, "candidate metric total_cost", id="bool-cost"),
     ],
 )
 @pytest.mark.parametrize(
     "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
 )
-def test_analysis_rejects_forged_return_kind_and_metric_numbers(
+def test_analysis_rejects_invalid_native_return_kind_and_metric_values(
     schema: str, field: str, invalid: object, message: str
 ) -> None:
     from trade_rl.artifacts.canonical import to_json_value
@@ -474,6 +495,34 @@ def test_analysis_rejects_forged_return_kind_and_metric_numbers(
     assert type(stored) is type(invalid)
     with pytest.raises(ArtifactIntegrityError, match=message):
         analyze_evidence_set({0: broken, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [_ForgedIntegerMetric(7), _ForgedFloatMetric(0.75)],
+    ids=["integer-cost-conversion", "float-cost-conversion"],
+)
+@pytest.mark.parametrize(
+    "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
+)
+def test_candidate_owner_rejects_forged_metric_number_before_analysis(schema, invalid):
+    from trade_rl.artifacts.canonical import to_json_value
+
+    run = _run(0)
+    summary = to_json_value(run.summary)
+    assert isinstance(summary, dict)
+    summary["schema_version"] = schema
+    summary["evaluation"] = {"expected_periods": 4}
+    strategy = summary["by_symbol"][0]["strategies"][-1]
+    assert strategy["name"] == "ppo"
+    strategy["metrics"]["total_cost"] = invalid
+    with pytest.raises(ValueError, match="native numbers"):
+        LoadedCandidateRun(
+            root=run.root,
+            summary=summary,
+            returns=run.returns,
+            provenance=run.provenance,
+        )
 
 
 @pytest.mark.parametrize("wire", ["unsupported", "base_bar"])
@@ -577,3 +626,46 @@ def test_comparison_native_seed_order_preserves_distinct_payload(
         **kwargs,
     )
     _assert_same_canonical_seed_payload(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("field", "alias", "message"),
+    [
+        ("n_periods", _ForgedAnalysisPeriodCount(5), "candidate n_periods"),
+        ("periods_per_year", _ForgedAnnualFrequency(365), "candidate periods_per_year"),
+        ("total_cost", _ForgedIntegerMetric(7), "candidate metric total_cost"),
+        ("total_cost", _ForgedFloatMetric(0.75), "candidate metric total_cost"),
+    ],
+)
+@pytest.mark.parametrize(
+    "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
+)
+def test_analysis_defense_in_depth_rejects_legacy_forged_numbers(
+    schema, field, alias, message
+):
+    from trade_rl.artifacts.canonical import to_json_value
+
+    native = _run(0)
+    summary = to_json_value(native.summary)
+    assert isinstance(summary, dict)
+    summary["schema_version"] = schema
+    summary["evaluation"] = {"expected_periods": 4}
+    summary["by_symbol"][0]["strategies"][-1]["metrics"][field] = alias
+    # Test-only simulation of an older malformed owner: the current public
+    # constructor intentionally rejects this input. Keep an independent
+    # oracle for the analysis-side guard without weakening that constructor.
+    malformed = object.__new__(LoadedCandidateRun)
+    for key, value in (
+        ("root", native.root),
+        ("summary", summary),
+        ("returns", native.returns),
+        ("provenance", native.provenance),
+    ):
+        object.__setattr__(malformed, key, value)
+    assert (
+        malformed.summary["by_symbol"][0]["strategies"][-1]["metrics"][field] is alias
+    )
+    with pytest.raises(ArtifactIntegrityError, match=message):
+        analyze_evidence_set(
+            {0: malformed, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7
+        )

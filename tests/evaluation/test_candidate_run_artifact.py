@@ -929,7 +929,11 @@ def test_direct_coverage_refuses_forged_period_count(
     forged = _ForgedPeriodCount(4)
     assert int(forged) == 4
     assert forged == 3
-    assert not direct_coverage(forged)
+    # A forged count now fails at immutable ownership, rather than
+    # surviving until the coverage predicate. Native invalid controls above
+    # still construct successfully and receive coverage=False.
+    with pytest.raises(ValueError, match="native numbers"):
+        direct_coverage(forged)
 
 
 def test_candidate_writer_checks_combined_metadata_before_publication(

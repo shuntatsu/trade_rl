@@ -26,7 +26,11 @@ def _require_native_scalars(value: JsonValue) -> None:
                 "factor_effect must contain native JSON strings"
             )
     elif isinstance(value, (int, float)):
-        if type(value) not in (bool, int, float):
+        if (
+            type(value) is not bool
+            and type(value) is not int
+            and type(value) is not float
+        ):
             raise ContractViolationError(
                 "factor_effect must contain native JSON numbers"
             )

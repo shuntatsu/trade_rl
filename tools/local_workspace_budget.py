@@ -179,6 +179,39 @@ def _loose_branch_names(common_dir: Path) -> frozenset[bytes]:
         raise BudgetError("could not observe loose local branch directory") from exc
 
 
+def _packed_branch_names(common_dir: Path) -> frozenset[bytes]:
+    # Git can silently omit records when packed-refs falsely claims sorted order.
+    path = common_dir / "packed-refs"
+    try:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return frozenset()
+        if not stat.S_ISREG(mode):
+            raise BudgetError("invalid packed local branch file")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise BudgetError("could not observe packed local branches") from exc
+    if raw and not raw.endswith(b"\n"):
+        raise BudgetError("incomplete packed local branch file")
+    names: set[bytes] = set()
+    for row in raw.split(b"\n")[:-1]:
+        if row.startswith((b"#", b"^")):
+            continue
+        oid, separator, ref = row.partition(b" ")
+        if (
+            not separator
+            or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+            or not ref
+        ):
+            raise BudgetError("invalid packed ref record")
+        if ref.startswith(b"refs/heads/"):
+            if ref in names:
+                raise BudgetError("duplicate packed local branch")
+            names.add(ref)
+    return frozenset(names)
+
+
 def _read_branches(cwd: Path) -> bytes:
     # for-each-ref silently omits dangling symbolic refs. For the files
     # backend, every loose ref must appear in the roster (packed refs may
@@ -191,11 +224,16 @@ def _read_branches(cwd: Path) -> bytes:
         raise BudgetError("unsupported local Git ref storage")
     common_dir = _common_dir(cwd)
     before = _loose_branch_names(common_dir)
+    packed_before = _packed_branch_names(common_dir)
     roster = _read(BRANCHES, cwd)
     if before != _loose_branch_names(common_dir):
         raise BudgetError("loose local branches changed during observation")
     if not before.issubset(roster.split(b"\n")):
         raise BudgetError("incomplete loose local branch roster")
+    if packed_before != _packed_branch_names(common_dir):
+        raise BudgetError("packed local branches changed during observation")
+    if not packed_before.issubset(roster.split(b"\n")):
+        raise BudgetError("incomplete packed local branch roster")
     return roster
 
 

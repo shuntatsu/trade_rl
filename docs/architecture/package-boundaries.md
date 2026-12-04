@@ -502,6 +502,8 @@ execution/accountingの経済正本と、order/stateful/target/diagnosticsを持
 
 The optional clearing-capital lifecycle reuses product_accounts/clearing_capital.py for equal-and-opposite native cash or free-asset transfers from pre-registered restricted reserves. The batch owns activation and permanent zero-balance retirement, and binds lifecycle state to each opt-in receipt. PostgreSQL claims remain permanent; neither a role change nor a top-up creates new capital or a new financial ledger. No ordinary strategy or actor reward invokes the lifecycle.
 
+The separate hyperliquid_documented.py profile owns pinned public rule provenance and exact local ADL scoring only. The opt-in clearing batch derives owner-wide prior-row partial history and ranking from current native accounts; native liquidation and paired clearing retain sole monetary authority. This is not enabled implicitly in ordinary event or PPO paths.
+
 
 `objectives/` は新規Study向けのpureな `CapitalContract`、`ObjectiveContract`、
 `FinancialClockContract`、`CalendarMonthFinancialClockContract`、`SessionFinancialClockContract`、`BoundObjectiveClock` と固定資本の

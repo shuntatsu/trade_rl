@@ -259,6 +259,8 @@ def test_full_software_ci_requires_dedicated_clearing_postgres():
     assert "test_clock_and_payment_share_one_postgres_frontier" in job
     assert "test_credit_clock_postgres_repayment_interest_and_restart" in job
     assert "test_capital_lifecycle_postgres_topup_retirement_replay_and_claims" in job
+    assert "test_documented_owner_cooldown_postgres_replay" in job
+    assert "test_documented_ranked_adl_postgres_race_and_resealed_rank_refusal" in job
     assert "test_capital_lifecycle_postgres_activation_topup_race_and_crash" in job
     assert (
         "test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment" in job

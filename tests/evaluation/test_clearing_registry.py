@@ -1223,3 +1223,100 @@ def test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment(url):
     reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
     assert reopened.read(expected_head_digest=g.digest) == g.after
     assert reopened.commit(b.request, expected_request_digest=b.request.digest) == b
+
+
+def test_documented_owner_cooldown_postgres_replay(url):
+    from tests.simulation.test_clearing_documented_priority import cooldown_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import ClearingClockRequest
+
+    plan = cooldown_plan()
+    store = _registry(url, plan)
+    q = ClearingClockRequest("MARK1", plan.digest, 1)
+    first = store.commit(q, expected_request_digest=q.digest)
+    q = ClearingClockRequest("MARK2", first.digest, 2)
+    second = store.commit(q, expected_request_digest=q.digest)
+    book = second.receipt.member_events[1][2].liquidation
+    assert (
+        book.owner_prior_partial_block_ms
+        == first.after.member("BTC").hyperliquid_last_partial_ms
+    )
+    assert book.filled_quantity == -2 and book.requested_quantity == -2
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=second.digest) == second.after
+    assert reopened.commit(q, expected_request_digest=q.digest) == second
+
+
+def test_documented_ranked_adl_postgres_race_and_resealed_rank_refusal(url):
+    from tests.simulation.test_clearing_documented_priority import ranking_plan
+    from trade_rl.artifacts.canonical import canonical_json_bytes, strict_json_loads
+    from trade_rl.artifacts.hashing import content_digest
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingRankedAdlRequest,
+        apply_clearing_request,
+    )
+
+    plan = ranking_plan(tie=True)
+    _registry(url, plan)
+    requests = tuple(
+        ClearingRankedAdlRequest(k, plan.digest, "USER", "BTC", F(1, 10))
+        for k in ("FIRST", "SECOND")
+    )
+    expected = {
+        q.operation_id: apply_clearing_request(plan, plan.initial_snapshot(), q)
+        for q in requests
+    }
+    ctx = mp.get_context("spawn")
+    ready, results, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    processes = [
+        ctx.Process(target=_worker, args=(url, plan, q, ready, go, results))
+        for q in requests
+    ]
+    try:
+        for proc in processes:
+            proc.start()
+        assert {ready.get(timeout=15), ready.get(timeout=15)} == {"FIRST", "SECOND"}
+        go.set()
+        outcomes = [results.get(timeout=25), results.get(timeout=25)]
+        assert sorted(k for k, v in outcomes) == ["committed", "refused"]
+        assert "stale" in next(v for k, v in outcomes if k == "refused")
+        head = next(v for k, v in outcomes if k == "committed")
+        winner = next(r for r in expected.values() if r.digest == head)
+        assert winner.receipt.selected_account_id == "B_TIE"
+        for proc in processes:
+            proc.join(10)
+            assert proc.exitcode == 0
+        reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+        assert reopened.read(expected_head_digest=head) == winner.after
+        assert (
+            reopened.commit(
+                winner.request, expected_request_digest=winner.request.digest
+            )
+            == winner
+        )
+        with _connect(url) as c, c.transaction():
+            raw = c.execute(
+                "SELECT payload FROM clearing_registry_v1.journal WHERE batch_id=%s AND sequence=1",
+                (plan.batch_id,),
+            ).fetchone()[0]
+            value = strict_json_loads(raw.decode())
+            value["receipt"]["ranking"].reverse()
+            value["receipt_digest"] = content_digest(value["receipt"])
+            changed = canonical_json_bytes(value)
+            digest = content_digest(value)
+            c.execute(
+                "UPDATE clearing_registry_v1.journal SET payload=%s,digest=%s WHERE batch_id=%s AND sequence=1",
+                (changed, digest, plan.batch_id),
+            )
+            c.execute(
+                "UPDATE clearing_registry_v1.batches SET head=%s,total=total+%s WHERE id=%s",
+                (digest, len(changed) - len(raw), plan.batch_id),
+            )
+        with pytest.raises(ValueError, match="replay"):
+            reopened.read()
+    finally:
+        for proc in processes:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)

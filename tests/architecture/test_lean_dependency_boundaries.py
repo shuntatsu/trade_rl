@@ -1386,3 +1386,18 @@ def test_clearing_capital_uses_paired_native_accounts_and_no_strategy_authority(
         PACKAGE / "strategies",
         ("trade_rl.simulation.product_accounts.clearing_capital",),
     )
+
+
+def test_documented_priority_is_opt_in_and_uses_native_liquidation_owners():
+    profile = PACKAGE / "simulation" / "product_accounts" / "hyperliquid_documented.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert "trade_rl.simulation.product_accounts.futures" in collect_imports(profile)
+    assert {
+        "trade_rl.simulation.product_accounts.hyperliquid_documented",
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.event",
+    } <= collect_imports(batch)
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.hyperliquid_documented",),
+    )

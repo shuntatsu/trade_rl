@@ -50,6 +50,7 @@ EXPECTED_PACKAGE_FILES = {
         "liquidation_clearing.py",
         "clearing_capital.py",
         "hyperliquid.py",
+        "hyperliquid_documented.py",
         "event.py",
         "event_tape.py",
     },
@@ -248,6 +249,7 @@ def test_product_accounting_does_not_import_the_legacy_book_or_executor() -> Non
         "liquidation_clearing.py",
         "clearing_capital.py",
         "hyperliquid.py",
+        "hyperliquid_documented.py",
         "event.py",
         "event_tape.py",
     ):

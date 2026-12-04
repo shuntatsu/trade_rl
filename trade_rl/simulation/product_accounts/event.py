@@ -421,6 +421,7 @@ def _advance_marked_hyperliquid_event(
     *,
     fill_limits: HyperliquidFillLimits | None = None,
     partition_fill_context: _PartitionFillContext | None = None,
+    owner_prior_partial_block_ms: int | None = None,
 ) -> HyperliquidEventResult:
     """Native fill/funding/liquidation after the already verified mark."""
     if fill_limits is not None and partition_fill_context is not None:
@@ -512,6 +513,7 @@ def _advance_marked_hyperliquid_event(
             execution_price=row.sell_price if position.quantity > 0 else row.buy_price,
             max_executable_quantity=capacities[index],
             taker_fee_rate=row.taker_fee_rate,
+            owner_prior_partial_block_ms=owner_prior_partial_block_ms,
         )
         state = liquidation.after
         capacities[index] -= abs(liquidation.filled_quantity)

@@ -24,6 +24,7 @@ from trade_rl.simulation.stateful.clearing_batch import (
     ClearingCommit,
     ClearingMembershipRequest,
     ClearingOperation,
+    ClearingRankedAdlRequest,
     ClearingRequest,
     ClearingSnapshot,
     apply_clearing_request,
@@ -417,6 +418,7 @@ class ClearingRegistry:
                 ClearingCollateralSaleRequest,
                 ClearingCapitalTransferRequest,
                 ClearingMembershipRequest,
+                ClearingRankedAdlRequest,
             )
             or request.digest != expected_request_digest
         ):

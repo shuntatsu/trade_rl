@@ -49,6 +49,10 @@ from trade_rl.simulation.product_accounts.hyperliquid import (
     HyperliquidAssetRule,
     HyperliquidFundingEvent,
 )
+from trade_rl.simulation.product_accounts.hyperliquid_documented import (
+    documented_adl_score,
+    documented_priority_digest,
+)
 from trade_rl.simulation.product_accounts.liquidation import (
     HyperliquidBookLiquidationResult,
     verify_hyperliquid_book_liquidation_receipt,
@@ -168,6 +172,7 @@ class ClearingBatchPlan:
     clock_enabled: bool = False
     product_clocks: tuple[ProductClock, ...] = ()
     reserve_account_ids: tuple[str, ...] = ()
+    documented_priority: bool = False
 
     def __post_init__(self) -> None:
         symbol(self.batch_id)
@@ -278,6 +283,30 @@ class ClearingBatchPlan:
                     require_idle_capital(m.state)
                     if m.equity_quote <= ZERO:
                         raise ValueError("opening reserve capital must be positive")
+        if type(self.documented_priority) is not bool:
+            raise ValueError("documented priority flag must be native bool")
+        if self.documented_priority:
+            if not self.clock_enabled or self.product_clocks:
+                raise ValueError(
+                    "documented priority requires native Hyperliquid clock"
+                )
+            owner_symbols: set[tuple[str, str]] = set()
+            cross_owners: set[str] = set()
+            for m in self.members:
+                assert isinstance(m.state, FuturesMarginAccount)
+                if m.state.account.collateral_scope != "isolated":
+                    if m.economic_owner_id in cross_owners:
+                        raise ValueError(
+                            "documented priority refuses multiple cross scopes for one owner"
+                        )
+                    cross_owners.add(m.economic_owner_id)
+                for position in m.state.account.positions:
+                    key = (m.economic_owner_id, position.contract.symbol)
+                    if key in owner_symbols:
+                        raise ValueError(
+                            "documented priority refuses duplicate owner symbol"
+                        )
+                    owner_symbols.add(key)
         _ = self.initial_snapshot().total_equity_quote
 
     def payload(self) -> dict[str, object]:
@@ -304,6 +333,11 @@ class ClearingBatchPlan:
                 clock_order="next_row_native_account_id_order_shared_market_capacity",
                 product_clocks=[c.payload() for c in self.product_clocks],
                 conversion="explicit_owned_sale_current_row_shared_asset_capacity",
+            )
+        if self.documented_priority:
+            payload.update(
+                schema="local_clearing_documented_priority_plan_v1",
+                documented_priority_digest=documented_priority_digest(),
             )
         if self.reserve_account_ids:
             payload.update(
@@ -677,12 +711,90 @@ class ClearingMembershipReceipt:
         return content_digest(self.payload())
 
 
+@dataclass(frozen=True, slots=True)
+class ClearingRankedAdlRequest:
+    operation_id: str
+    expected_head_digest: str
+    user_id: str
+    asset: str
+    max_quantity: Fraction
+
+    def __post_init__(self) -> None:
+        for name in (self.operation_id, self.user_id, self.asset):
+            symbol(name)
+        _pin(self.expected_head_digest, "clearing parent")
+        amount(self.max_quantity, "ranked ADL maximum quantity", positive=True)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_ranked_adl_request_v1",
+            "operation_id": self.operation_id,
+            "expected_head_digest": self.expected_head_digest,
+            "user_id": self.user_id,
+            "asset": self.asset,
+            "max_quantity": str(self.max_quantity),
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+    @classmethod
+    def from_payload(cls, value: object) -> ClearingRankedAdlRequest:
+        p = record(
+            value,
+            {
+                "schema",
+                "operation_id",
+                "expected_head_digest",
+                "user_id",
+                "asset",
+                "max_quantity",
+            },
+            field="ranked ADL request",
+        )
+        if (
+            type(p["schema"]) is not str
+            or p["schema"] != "local_clearing_ranked_adl_request_v1"
+        ):
+            raise ValueError("ranked ADL request schema differs")
+        return cls(
+            p["operation_id"],
+            p["expected_head_digest"],
+            p["user_id"],
+            p["asset"],
+            fraction(p["max_quantity"], "ADL maximum quantity"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ClearingRankedAdlReceipt:
+    selected_account_id: str
+    ranking: tuple[tuple[str, Fraction], ...]
+    clearing: FuturesClearingResult
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_clearing_ranked_adl_receipt_v1",
+            "documented_priority_digest": documented_priority_digest(),
+            "selected_account_id": self.selected_account_id,
+            "ranking": [[key, str(score)] for key, score in self.ranking],
+            "clearing": self.clearing.payload(),
+            "clearing_digest": self.clearing.digest,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
 ClearingOperation = (
     ClearingRequest
     | ClearingClockRequest
     | ClearingCollateralSaleRequest
     | ClearingCapitalTransferRequest
     | ClearingMembershipRequest
+    | ClearingRankedAdlRequest
 )
 
 
@@ -704,6 +816,8 @@ def decode_clearing_operation(value: object) -> ClearingOperation:
             return ClearingCapitalTransferRequest.from_payload(value)
         if value["schema"] == "local_clearing_membership_request_v1":
             return ClearingMembershipRequest.from_payload(value)
+        if value["schema"] == "local_clearing_ranked_adl_request_v1":
+            return ClearingRankedAdlRequest.from_payload(value)
     return ClearingRequest.from_payload(value)
 
 
@@ -781,6 +895,7 @@ class ClearingCommit:
         | CollateralConversion
         | ClearingCapitalTransfer
         | ClearingMembershipReceipt
+        | ClearingRankedAdlReceipt
     )
     members: tuple[ClearingMember, ...]
     current_backstops: tuple[BackstopEvidence, ...] = ()
@@ -861,6 +976,8 @@ def apply_clearing_request(
 def _apply_native_operation(
     plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingOperation
 ) -> ClearingCommit:
+    if type(request) is ClearingRankedAdlRequest:
+        return _ranked_adl(plan, before, request)
     if type(request) is ClearingClockRequest:
         if plan.product_clocks:
             return _advance_product_clock(plan, before, request)
@@ -869,6 +986,8 @@ def _apply_native_operation(
         return _sell_collateral(plan, before, request)
     if type(request) is not ClearingRequest:
         raise ValueError("clearing requires a native operation")
+    if plan.documented_priority and request.kind == "bilateral_adl":
+        raise ValueError("documented priority requires ranked ADL request")
     user_entry, fund_entry = (
         before.entry(request.user_id),
         before.entry(request.fund_id),
@@ -1117,6 +1236,13 @@ def _advance_clock(
         _mark_hyperliquid_event(s, e, expected_event_digest=e.digest)
         for s, e in zip(states, events, strict=True)
     )
+    owner_partial: dict[str, int] = {}
+    if plan.documented_priority:
+        for member, state in zip(before.members, states, strict=True):
+            partial = state.hyperliquid_last_partial_ms
+            if partial is not None:
+                owner = member.economic_owner_id
+                owner_partial[owner] = max(owner_partial.get(owner, partial), partial)
     updated = []
     receipts = []
     backstops = []
@@ -1137,7 +1263,16 @@ def _advance_clock(
             if event.funding
             else mark_state
         )
-        result = _advance_marked_hyperliquid_event(state, observed, mark_state)
+        context = owner_partial.get(member.economic_owner_id)
+        local = state.hyperliquid_last_partial_ms
+        if local is not None and context is not None and context <= local:
+            context = None
+        result = _advance_marked_hyperliquid_event(
+            state,
+            observed,
+            mark_state,
+            owner_prior_partial_block_ms=context,
+        )
         if result.fills or result.expired_order_ids:
             raise ValueError("clearing clock unexpectedly executed ordinary orders")
         mark_change = sum(
@@ -1537,4 +1672,93 @@ def _membership_transition(
     )
     if result.after.total_equity_quote != before.total_equity_quote:
         raise ValueError("membership transition cannot change capital")
+    return result
+
+
+def _ranked_adl(
+    plan: ClearingBatchPlan, before: ClearingSnapshot, request: ClearingRankedAdlRequest
+) -> ClearingCommit:
+    if not plan.documented_priority:
+        raise ValueError("ranked ADL requires documented priority mode")
+    user = before.entry(request.user_id)
+    a = user.state
+    if before.lifecycle is not None and not before.lifecycle.active(user.account_id):
+        raise ValueError("ranked ADL requires active user")
+    if (
+        not isinstance(a, FuturesMarginAccount)
+        or a.hyperliquid_rules is None
+        or a.account.equity_quote >= ZERO
+    ):
+        raise ValueError("ranked ADL requires negative native scope equity")
+    p = a.account.positions[a.account._index(request.asset)]
+    if not p.quantity:
+        raise ValueError("ranked ADL requires open position")
+    candidates = []
+    for member in before.members:
+        if member.economic_owner_id == user.economic_owner_id or (
+            before.lifecycle is not None
+            and not before.lifecycle.active(member.account_id)
+        ):
+            continue
+        b = member.state
+        if not isinstance(b, FuturesMarginAccount) or b.hyperliquid_rules is None:
+            raise ValueError("ranked ADL requires native futures roster")
+        other = next(
+            (x for x in b.account.positions if x.contract.symbol == request.asset), None
+        )
+        if (
+            other is None
+            or p.quantity * other.quantity >= ZERO
+            or other.unrealized_pnl_quote <= ZERO
+            or b.account.equity_quote <= ZERO
+            or not b.margin.can_increase
+        ):
+            continue
+        if a.hyperliquid_rules != b.hyperliquid_rules:
+            # Do not silently skip a profitable eligible scope simply because
+            # the existing bilateral native owner cannot align its full roster.
+            raise ValueError("ranked ADL eligible opponent has unsupported rule roster")
+        candidates.append(
+            (member.account_id, documented_adl_score(other, b.account.equity_quote))
+        )
+    ranking = tuple(sorted(candidates, key=lambda item: (-item[1], item[0])))
+    if not ranking:
+        raise ValueError("ranked ADL has no eligible profitable opposite account")
+    selected = before.entry(ranking[0][0])
+    b = selected.state
+    assert isinstance(b, FuturesMarginAccount)
+    pair = FuturesClearingPair(user.account_id, selected.account_id, a, b)
+    tape = _tape_for(plan, a)
+    actual = reduce_adl_pair(
+        pair,
+        tape=tape,
+        expected_tape_digest=tape.digest,
+        asset=request.asset,
+        max_quantity=request.max_quantity,
+        expected_pair_digest=pair.digest,
+    )
+    receipt = ClearingRankedAdlReceipt(selected.account_id, ranking, actual)
+    updated = {
+        user.account_id: actual.after.user,
+        selected.account_id: actual.after.counterparty,
+    }
+    members = tuple(
+        replace(m, state=updated[m.account_id]) if m.account_id in updated else m
+        for m in before.members
+    )
+    result = ClearingCommit(
+        request,
+        plan.digest,
+        before.sequence + 1,
+        receipt,
+        members,
+        tuple(
+            e
+            for e in before.current_backstops
+            if any(m.state == e.book.after for m in members)
+        ),
+        before.lifecycle,
+    )
+    if result.after.total_equity_quote != before.total_equity_quote:
+        raise ValueError("ranked ADL batch equity does not conserve")
     return result

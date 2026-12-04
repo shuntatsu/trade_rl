@@ -64,7 +64,7 @@ def test_release_keeps_bytes_and_inode_and_releases_root_last(tmp_path, monkeypa
     order = []
 
     def record(fd, mode):
-        order.append(os.fstat(fd).st_ino)
+        order.append((os.fstat(fd).st_ino, mode))
         if os.fstat(fd).st_ino != root.stat().st_ino:
             assert stat.S_IMODE(root.stat().st_mode) & 0o777 == 0o700
         real_chmod(fd, mode)
@@ -77,7 +77,15 @@ def test_release_keeps_bytes_and_inode_and_releases_root_last(tmp_path, monkeypa
         "bytes_unchanged": True,
         "root_released_last": True,
     }
-    assert order[-1] == root.stat().st_ino
+    assert order[-1] == (root.stat().st_ino, 0o750)
+    assert dict(order) == {
+        root.stat().st_ino: 0o750,
+        data.parent.stat().st_ino: 0o750,
+        data.stat().st_ino: 0o640,
+    }
+    assert stat.S_IMODE(root.stat().st_mode) == 0o750
+    assert stat.S_IMODE(data.parent.stat().st_mode) == 0o750
+    assert stat.S_IMODE(data.stat().st_mode) == 0o640
     assert acceptance.inventory(root, phase="released") == before
     assert data.read_bytes() == b"fixed synthetic payload"
 
@@ -314,6 +322,28 @@ def test_real_full_study_publishes_and_reloads(tmp_path, monkeypatch):
         entries = acceptance.inventory(root, phase="released")
         assert len(entries) == 40
         assert all(name in entries for name in PROBE_FILES)
+        # Independent filesystem roster, not only the implementation's inventory.
+        expected_paths = {root, *root.rglob("*")}
+        assert len(expected_paths) == 40
+        assert {root / name for name in entries} == expected_paths
+        for path in expected_paths:
+            assert stat.S_IMODE(path.stat().st_mode) == (
+                0o750 if path.is_dir() else 0o640
+            )
+        identity = {
+            "publisher_uid": root.stat().st_uid,
+            "reader_gid": root.stat().st_gid,
+        }
+        with monkeypatch.context() as worker:
+            access_calls, probes, _ = emulate_worker_access(worker, root)
+            assert acceptance.worker_verify(root, identity) == dict.fromkeys(
+                PROBE_FILES, errno.EACCES
+            )
+            assert access_calls[0] == root.parent
+            assert set(access_calls[1:]) == expected_paths
+            assert len(access_calls) == len(expected_paths) + 1
+            assert probes == [root / name for name in PROBE_FILES]
+        assert acceptance.inventory(root, phase="released") == entries
     finally:
         os.umask(old_umask)
 
@@ -343,8 +373,19 @@ def fake_role_identity(monkeypatch, role, *, change=None):
         fields["Gid"] = "\t0 0 0 0"
     elif change == "groups":
         groups.append(1)
-    elif change == "capability":
-        fields["CapEff"] = "\t0000000000000001"
+    elif change in ("CapAmb", "CapBnd", "CapEff", "CapInh", "CapPrm"):
+        fields[change] = "\t0000000000000001"
+    elif isinstance(change, str) and change.startswith(("Uid-", "Gid-")):
+        field, index = change.split("-")
+        ids = [str(uid)] * 4
+        ids[int(index)] = "0"
+        fields[field] = "\t" + " ".join(ids)
+    elif change == "missing-reader":
+        groups.remove(961)
+    elif change == "missing-primary":
+        groups.remove(uid)
+    elif change == "root-group":
+        groups.append(0)
     elif change == "nnp":
         fields["NoNewPrivs"] = "\t0"
     elif change == "isolated":
@@ -408,7 +449,15 @@ def test_role_identity_exact_proc_and_account_roster(monkeypatch, role):
         ("uid", "wrong target UID"),
         ("gid", "wrong target GID"),
         ("groups", "wrong target groups"),
-        ("capability", "unexpected capability"),
+        *(
+            (name, "unexpected capability")
+            for name in ("CapAmb", "CapBnd", "CapEff", "CapInh", "CapPrm")
+        ),
+        *((f"Uid-{index}", "wrong target UID") for index in range(4)),
+        *((f"Gid-{index}", "wrong target GID") for index in range(4)),
+        ("missing-reader", "wrong target groups"),
+        ("missing-primary", "wrong target groups"),
+        ("root-group", "wrong target groups"),
         ("nnp", "NoNewPrivs required"),
         ("isolated", "isolated Python required"),
         ("bytecode", "isolated Python required"),

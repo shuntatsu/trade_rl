@@ -114,8 +114,13 @@ def to_json_value(
     raise TypeError(f"unsupported canonical JSON value: {type(value).__name__}")
 
 
-def freeze_json_value(value: object) -> object:
-    """Canonicalize one JSON-compatible value into deep read-only containers."""
+def freeze_json_value(value: object, *, preserve_text_aliases: bool = False) -> object:
+    """Canonicalize one JSON-compatible value into deep read-only containers.
+
+    Legacy consumers that validate native scalar types after freezing must
+    preserve text aliases until their existing validators can reject them.
+    In that mode text subclass state is not detached.
+    """
 
     normalized = to_json_value(value)
 
@@ -127,7 +132,8 @@ def freeze_json_value(value: object) -> object:
         if isinstance(item, list):
             return tuple(freeze_item(child) for child in item)
         if (
-            type(item) is not str
+            not preserve_text_aliases
+            and type(item) is not str
             and issubclass(type(item), str)
             and isinstance(item, str)
         ):

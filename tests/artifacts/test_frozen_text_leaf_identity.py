@@ -52,3 +52,15 @@ def test_frozen_text_ordinary_wire_bytes(value):
     assert type(frozen["x"]) is str
     assert frozen["x"] == "wire"
     assert canonical_json_bytes(frozen) == b'{"x":"wire"}'
+
+
+def test_frozen_text_root_and_key_detachment():
+    alias = MutableText("wire")
+    frozen = freeze_json_value(alias)
+    alias.shadow = "changed"
+    assert type(frozen) is str
+    assert frozen == "wire"
+    assert canonical_json_bytes(frozen) == b'"wire"'
+    keyed = freeze_json_value({WireText.VALUE: "value"})
+    assert type(next(iter(keyed))) is str
+    assert canonical_json_bytes(keyed) == b'{"wire":"value"}'

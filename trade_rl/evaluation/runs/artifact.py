@@ -657,7 +657,8 @@ def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
 
 def _freeze_candidate_metadata(value: object, *, label: str) -> object:
     try:
-        return freeze_json_value(value)
+        # Downstream coverage/analysis guards must see the original scalar type.
+        return freeze_json_value(value, preserve_text_aliases=True)
     except RecursionError as error:
         raise ValueError(
             f"candidate {label} exceeds canonical JSON recursion limit"

@@ -253,17 +253,30 @@ def test_forged_result_schema_cannot_claim_shared_cash_support() -> None:
     assert not supports_shared_cash_result_schema(schema)
 
 
-def test_direct_run_coverage_rejects_forged_result_schema(tmp_path: Path) -> None:
+class _PlainResultSchemaAlias(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        _ForgedResultSchema("lean_candidate_result_v11"),
+        _PlainResultSchemaAlias("lean_candidate_result_v10"),
+    ],
+)
+def test_direct_run_coverage_rejects_forged_result_schema(
+    tmp_path: Path, schema: str
+) -> None:
     artifact = publish_candidate_run(tmp_path / "run", _result(), _provenance())
     loaded = load_candidate_run_artifact(artifact.root)
     assert loaded.has_verified_full_evaluation_coverage
     summary = dict(loaded.summary)
-    summary["schema_version"] = _ForgedResultSchema("lean_candidate_result_v11")
+    summary["schema_version"] = schema
     direct = LoadedCandidateRun(
         root=loaded.root,
         summary=summary,
         returns=loaded.returns,
         provenance=loaded.provenance,
     )
-    assert type(direct.summary["schema_version"]) is _ForgedResultSchema
     assert not direct.has_verified_full_evaluation_coverage
+    assert type(direct.summary["schema_version"]) is type(schema)

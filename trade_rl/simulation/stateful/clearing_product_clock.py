@@ -11,6 +11,10 @@ from fractions import Fraction
 
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.simulation.product_accounts._values import ZERO, amount, symbol
+from trade_rl.simulation.product_accounts.binance_interest import (
+    HOUR_NS,
+    INTEREST_QUANTUM,
+)
 from trade_rl.simulation.product_accounts.collateral_event import (
     MultiCollateralEventPolicy,
     MultiCollateralEventResult,
@@ -73,6 +77,14 @@ class CreditClearingClock:
             or state.credit.borrowing != event.borrowing
         ):
             raise ValueError("credit clearing current observation differs")
+        if self.policy.binance_hourly_interest:
+            CreditEventState(
+                state,
+                self.policy,
+                event.timestamp_ns,
+                event.next_annual_rates,
+                event.hourly_interest_rates,
+            )
         return event
 
 
@@ -148,6 +160,9 @@ def common_market(events: tuple[ProductEvent, ...]) -> dict[str, Fraction]:
     collateral: dict[str, object] = {}
     capacity: dict[str, Fraction] = {}
     rates: dict[str, Fraction] = {}
+    hourly_mode = (
+        isinstance(first, CreditMarketEvent) and first.hourly_interest_rates is not None
+    )
     for event in events:
         if type(event) is not type(first) or (
             event.dataset_id,
@@ -156,17 +171,21 @@ def common_market(events: tuple[ProductEvent, ...]) -> dict[str, Fraction]:
         ) != (first.dataset_id, first.index, first.timestamp_ns):
             raise ValueError("product clearing tape alignment differs")
         if isinstance(event, CreditMarketEvent):
-            for row, rate in zip(event.rows, event.next_annual_rates[1:], strict=True):
+            if hourly_mode != (event.hourly_interest_rates is not None):
+                raise ValueError("shared credit hourly interest mode differs")
+            observed_rates = (
+                event.next_annual_rates
+                if event.hourly_interest_rates is None
+                else event.hourly_interest_rates
+            )
+            for row, rate in zip(event.rows, observed_rates[1:], strict=True):
                 if (
                     market.setdefault(row.asset, row) != row
                     or rates.setdefault(row.asset, rate) != rate
                 ):
                     raise ValueError("shared credit market observation differs")
                 capacity[row.asset] = row.executable_quantity
-            if (
-                rates.setdefault("$QUOTE", event.next_annual_rates[0])
-                != event.next_annual_rates[0]
-            ):
+            if rates.setdefault("$QUOTE", observed_rates[0]) != observed_rates[0]:
                 raise ValueError("shared credit quote rate differs")
         else:
             for price in event.collateral.prices:
@@ -244,7 +263,11 @@ def advance_credit_clock(
         ),
     )
     before = CreditEventState(
-        state, clock.policy, current.timestamp_ns, current.next_annual_rates
+        state,
+        clock.policy,
+        current.timestamp_ns,
+        current.next_annual_rates,
+        current.hourly_interest_rates,
     )
     r = advance_credit_event(before, clipped, expected_event_digest=clipped.digest)
     balances = state.credit.account.balances
@@ -256,10 +279,18 @@ def advance_credit_clock(
         ),
         ZERO,
     )
-    charges = tuple(
-        b.principal * rate * r.elapsed_years
-        for b, rate in zip(balances, current.next_annual_rates, strict=True)
-    )
+    if event.hourly_interest_rates is None:
+        charges = tuple(
+            b.principal * rate * r.elapsed_years
+            for b, rate in zip(balances, current.next_annual_rates, strict=True)
+        )
+    else:
+        charges = tuple(
+            -(-b.principal * rate // INTEREST_QUANTUM) * INTEREST_QUANTUM
+            if event.timestamp_ns % HOUR_NS == 0
+            else ZERO
+            for b, rate in zip(balances, event.hourly_interest_rates, strict=True)
+        )
     if r.interest_units != charges or r.fills or r.expired_order_ids:
         raise ValueError("credit clearing unexpected interest or ordinary order")
     interest = -sum((q * m for q, m in zip(charges, marks, strict=True)), ZERO)

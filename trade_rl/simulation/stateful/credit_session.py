@@ -204,6 +204,10 @@ class CreditTargetSession:
             or type(config) is not CreditTargetSessionConfig
         ):
             raise ValueError("credit target session requires native tape and config")
+        if type(policy) is CreditEventPolicy and policy.binance_hourly_interest:
+            raise ValueError(
+                "Binance hourly interest requires explicit borrow/repay path, not target session"
+            )
         if config.terminal_reserve_events >= len(tape.events) - 1:
             raise ValueError("credit target session has no actor window")
         if published_dataset_artifact_digest is not None:

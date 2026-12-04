@@ -1320,3 +1320,38 @@ def test_documented_ranked_adl_postgres_race_and_resealed_rank_refusal(url):
             if proc.is_alive():
                 proc.terminate()
                 proc.join(5)
+
+
+def test_binance_hourly_clearing_postgres_replay_and_repayment(url):
+    from tests.simulation.test_binance_credit_interest import hourly_clearing_plan
+    from trade_rl.evaluation.clearing_registry import ClearingRegistry
+    from trade_rl.simulation.stateful.clearing_batch import (
+        ClearingClockRequest,
+        ClearingRequest,
+    )
+
+    plan = hourly_clearing_plan()
+    store = _registry(url, plan)
+    q = ClearingClockRequest("HOUR1", plan.digest, 2)
+    first = store.commit(q, expected_request_digest=q.digest)
+    assert first.receipt.interest_delta_quote == -1200
+    assert first.after.member("A").credit.account.balance("AAA").interest == F(3, 2)
+    q = ClearingRequest(
+        "PAY", first.digest, "A", "FUND", "credit_payment", asset="AAA", limit=F(2)
+    )
+    paid = store.commit(q, expected_request_digest=q.digest)
+    assert paid.receipt.principal_paid_units == F(1, 2)
+    q = ClearingClockRequest("HOUR2", paid.digest, 3)
+    second = store.commit(q, expected_request_digest=q.digest)
+    assert second.receipt.interest_delta_quote == -495
+    reopened = ClearingRegistry(url, plan, expected_plan_digest=plan.digest)
+    assert reopened.read(expected_head_digest=second.digest) == second.after
+    assert reopened.commit(q, expected_request_digest=q.digest) == second
+    assert (
+        reopened.commit(first.request, expected_request_digest=first.request.digest)
+        == first
+    )
+    stale = ClearingClockRequest("OLD", second.digest, 3)
+    with pytest.raises(ValueError, match="next"):
+        reopened.commit(stale, expected_request_digest=stale.digest)
+    assert reopened.read(expected_head_digest=second.digest) == second.after

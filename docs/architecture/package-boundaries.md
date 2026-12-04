@@ -504,6 +504,8 @@ The optional clearing-capital lifecycle reuses product_accounts/clearing_capital
 
 The separate hyperliquid_documented.py profile owns pinned public rule provenance and exact local ADL scoring only. The opt-in clearing batch derives owner-wide prior-row partial history and ranking from current native accounts; native liquidation and paired clearing retain sole monetary authority. This is not enabled implicitly in ordinary event or PPO paths.
 
+The separate binance_interest.py profile owns documented first-charge and UTC hourly rounding rules. Native credit_event.py owns opt-in mark/periodic interest and explicit fee-inclusive borrow receipts using the existing ledger. Generic annual-rate Dataset/target/PPO contracts explicitly reject the new mode. Clearing product clocks can replay periodic interest and repayment but do not originate new loans.
+
 
 `objectives/` は新規Study向けのpureな `CapitalContract`、`ObjectiveContract`、
 `FinancialClockContract`、`CalendarMonthFinancialClockContract`、`SessionFinancialClockContract`、`BoundObjectiveClock` と固定資本の

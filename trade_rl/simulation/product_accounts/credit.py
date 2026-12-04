@@ -200,6 +200,13 @@ class CreditAccount:
             "interest charge",
             nonnegative=True,
         )
+        return self._post_interest_charge(asset, charge)
+
+    def _post_interest_charge(self, asset: str, charge: Fraction) -> CreditAccount:
+        """Book an already determined exact charge; the native ledger owns interest."""
+        amount(charge, "interest charge", nonnegative=True)
+        i = self._index(asset)
+        b = self.balances[i]
         return self._replace(i, replace(b, interest=b.interest + charge))
 
     def trade(

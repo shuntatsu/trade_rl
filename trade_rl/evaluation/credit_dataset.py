@@ -47,6 +47,8 @@ def credit_tape_provenance(
     if type(tape) is not CreditEventTape:
         raise ValueError("expected native credit tape")
     tape.require_policy(policy)
+    if policy.binance_hourly_interest:
+        raise ValueError("published credit Dataset v1 supports ACT/365F rates only")
     policy_payload = policy.payload()
     rules = []
     for rule in policy.rules:

@@ -571,6 +571,23 @@ class CreditOrderAccount:
             accrued_assets=(*self.accrued_assets, asset),
         )
 
+    def _post_periodic_interest(
+        self, asset: str, charge: Fraction, *, processing_index: int
+    ) -> CreditOrderAccount:
+        self._current(processing_index)
+        if self.liquidation_attempted or asset in self.accrued_assets:
+            raise ValueError(
+                "periodic credit interest already booked or liquidation attempted"
+            )
+        return replace(
+            self,
+            credit=replace(
+                self.credit,
+                account=self.credit.account._post_interest_charge(asset, charge),
+            ),
+            accrued_assets=(*self.accrued_assets, asset),
+        )
+
     def borrow(self, asset: str, quantity: Fraction) -> CreditOrderAccount:
         if self.liquidation_attempted:
             raise ValueError("credit liquidation already attempted at this mark")

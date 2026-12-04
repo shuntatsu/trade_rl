@@ -584,6 +584,7 @@ jobs:
               "test_capital_lifecycle_postgres_activation_topup_race_and_crash",
               "test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment",
               "test_documented_owner_cooldown_postgres_replay",
+              "test_binance_hourly_clearing_postgres_replay_and_repayment",
               "test_documented_ranked_adl_postgres_race_and_resealed_rank_refusal",
           }
           assert required <= names, "mandatory PostgreSQL clearing cases missing"

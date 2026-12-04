@@ -1401,3 +1401,30 @@ def test_documented_priority_is_opt_in_and_uses_native_liquidation_owners():
         PACKAGE / "strategies",
         ("trade_rl.simulation.product_accounts.hyperliquid_documented",),
     )
+
+
+def test_binance_interest_clock_keeps_native_credit_ledger_and_opt_in_boundary():
+    clock = PACKAGE / "simulation" / "product_accounts" / "binance_interest.py"
+    event = PACKAGE / "simulation" / "product_accounts" / "credit_event.py"
+    assert "trade_rl.simulation.product_accounts.binance_interest" in collect_imports(
+        event
+    )
+    assert "trade_rl.simulation.product_accounts.credit_reservation" in collect_imports(
+        event
+    )
+    assert not any(
+        within_module(module, prefix)
+        for module in collect_imports(clock)
+        for prefix in (
+            "trade_rl.simulation.stateful",
+            "trade_rl.evaluation",
+            "trade_rl.strategies",
+            "trade_rl.integrations",
+            "psycopg",
+            "sqlite3",
+        )
+    )
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.binance_interest",),
+    )

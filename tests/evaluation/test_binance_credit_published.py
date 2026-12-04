@@ -26,8 +26,10 @@ def rebind(tape, policy, dataset_id):
     ), p
 
 
-def hourly_data(*, shift=0, terminal_feature=100.0, native=None):
-    tape, policy, limits = hourly_order_tape(shift=shift, limits=native)
+def hourly_data(
+    *, shift=0, terminal_feature=100.0, native=None, rates=(F(1, 10000), F(0), F(0))
+):
+    tape, policy, limits = hourly_order_tape(shift=shift, limits=native, rates=rates)
     n = len(tape.events)
     mark = np.tile([100.0, 50.0], (n, 1))
     local = np.repeat(
@@ -504,3 +506,151 @@ def test_hourly_terminal_reserve_requires_causal_sale_then_cover():
             assert final.after.account.credit.account.balance("BBB").debt == 0
         else:
             assert final.after.account.credit.account.balance("BBB").debt == 4
+
+
+def test_real_hourly_fractional_credit_controlled_experiment(tmp_path):
+    """Actual software-only budget comparison, with positive short interest."""
+    pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    from tests.evaluation.experiments.test_credit_experiment import _research
+    from trade_rl.artifacts.canonical import strict_json_loads
+    from trade_rl.artifacts.hashing import content_digest
+    from trade_rl.evaluation.experiments import ControlledFactor
+    from trade_rl.evaluation.experiments import credit_experiment as api
+    from trade_rl.evaluation.experiments import credit_study as study
+    from trade_rl.evaluation.experiments.contracts.research import StudyResearchContext
+
+    rates = (F(1, 10000), F(1, 10000), F(1, 10000))
+    train, limits = published(tmp_path / "train", rates=rates)
+    later, _ = published(tmp_path / "later", shift=20, rates=rates)
+    template = comparison(train, later, limits, "a" * 64)
+    template = replace(
+        template, config=replace(template.config, terminal_fractional_settlement=True)
+    )
+    cohorts = []
+    saw_fractional = False
+    for label, budget in (("baseline", 12), ("candidate", 24)):
+        c = replace(
+            template,
+            training_config=replace(template.training_config, total_timesteps=budget),
+        )
+        roots = tuple(tmp_path / f"{label}-{seed}" for seed in (2, 3))
+        fits = tuple(
+            fit_bundle(
+                root,
+                replace(c, training_config=replace(c.training_config, ppo_seed=seed)),
+            )
+            for seed, root in zip((2, 3), roots, strict=True)
+        )
+        assert all(
+            f.actor_steps == budget and f.completed_episodes == budget // 3
+            for f in fits
+        )
+        for f in fits:
+            for line in (f.root / "journal.jsonl").read_text().splitlines():
+                row = strict_json_loads(line)
+                for tr in row["step_receipt"]["transitions"]:
+                    event = tr["event"]
+                    receipt = event.get("fractional_terminal_settlement")
+                    if receipt is not None:
+                        assert tr["kind"] == "terminal_settlement"
+                        saw_fractional |= bool(receipt["fills"])
+        plan = study.CreditStudyPlan(
+            replace(c, bundle_digest=fits[0].manifest_digest),
+            StudyResearchContext((), ()),
+            tuple(
+                study.CreditSeedBundle(seed, f.manifest_digest)
+                for seed, f in zip((2, 3), fits, strict=True)
+            ),
+            n_bootstrap=16,
+            bootstrap_seed=7,
+            block_size_events=1,
+        )
+        inputs = api.CreditCohortInputs(tmp_path / label, roots)
+        study.prepare_credit_study(
+            inputs.study_root,
+            plan,
+            bundle_roots=roots,
+            expected_plan_digest=plan.digest,
+        )
+        cohorts.append((plan, inputs))
+    assert saw_fractional
+    base, base_inputs = cohorts[0]
+    candidate, inputs = cohorts[1]
+    # The fractional settlement approximation is a fixed economic control.
+    altered = replace(
+        candidate,
+        comparison=replace(
+            candidate.comparison,
+            config=replace(
+                candidate.comparison.config, terminal_fractional_settlement=False
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="fixed"):
+        api.validate_credit_factor(base, altered, ControlledFactor.PPO_TRAINING_BUDGET)
+    baseline = study.run_credit_study(
+        base_inputs.study_root,
+        base,
+        bundle_roots=base_inputs.bundle_roots,
+        expected_plan_digest=base.digest,
+    )
+    assert baseline.summary["status"] == "complete"
+    research = _research(base, baseline.summary_digest, budget=1)
+    root = tmp_path / "research"
+    head = api.create_credit_research(
+        root,
+        research,
+        baseline_inputs=base_inputs,
+        expected_plan_digest=research.digest,
+    )
+    registered, head = api.register_credit_experiment(
+        root,
+        research,
+        baseline_inputs=base_inputs,
+        trials=(),
+        expected_plan_digest=research.digest,
+        expected_history_digest=head,
+        candidate=candidate,
+        candidate_inputs=inputs,
+        factor=ControlledFactor.PPO_TRAINING_BUDGET,
+        hypothesis="More optimizer updates",
+    )
+    outcome = study.run_credit_study(
+        inputs.study_root,
+        candidate,
+        bundle_roots=inputs.bundle_roots,
+        expected_plan_digest=candidate.digest,
+    )
+    assert outcome.summary["status"] == "complete"
+    decision, head = api.decide_credit_experiment(
+        root,
+        research,
+        baseline_inputs=base_inputs,
+        trials=(registered,),
+        expected_plan_digest=research.digest,
+        expected_history_digest=head,
+        expected_candidate_summary_digest=outcome.summary_digest,
+    )
+    assert decision["candidate_summary_digest"] == outcome.summary_digest
+    freeze = api.freeze_credit_research(
+        root,
+        research,
+        baseline_inputs=base_inputs,
+        trials=(registered,),
+        expected_plan_digest=research.digest,
+        expected_history_digest=head,
+    )
+    assert freeze["final_evaluation_authorized"] is False
+    assert (
+        api.verify_credit_research_freeze(
+            root,
+            research,
+            baseline_inputs=base_inputs,
+            trials=(registered,),
+            expected_plan_digest=research.digest,
+            expected_history_digest=head,
+            expected_freeze_digest=content_digest(freeze),
+        )
+        == freeze
+    )

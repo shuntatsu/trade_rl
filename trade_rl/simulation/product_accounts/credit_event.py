@@ -575,6 +575,108 @@ class CreditEventState:
 
 
 @dataclass(frozen=True, slots=True)
+class CreditFractionalClose:
+    asset: str
+    quantity: Fraction
+    price: Fraction
+    fee_quote: Fraction
+    before_digest: str
+    after_digest: str
+    net_equity_delta_quote: Fraction
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "asset": self.asset,
+            "quantity": str(self.quantity),
+            "price": str(self.price),
+            "fee_quote": str(self.fee_quote),
+            "before_digest": self.before_digest,
+            "after_digest": self.after_digest,
+            "net_equity_delta_quote": str(self.net_equity_delta_quote),
+        }
+
+
+def _fractional_terminal_close(
+    state: CreditOrderAccount,
+    policy: CreditEventPolicy,
+    event: CreditMarketEvent,
+    capacity: list[Fraction],
+    fee_ceiling: Fraction,
+) -> tuple[CreditOrderAccount, tuple[CreditFractionalClose, ...]]:
+    """Local exact sublot conversion, after ordinary fills and maintenance.
+
+    No new orders, credit, capacity, or assumed price improvement. Close only
+    a complete remaining sublot net position, at the observed side quote.
+    Sell owned residuals before covering residual debt. Failed candidates
+    leave native balances and the row capacity unchanged.
+    """
+    if state.order_book.active_orders or state.reservations:
+        raise ValueError("fractional terminal settlement requires no pending orders")
+    if state.liquidation_attempted or not _healthy(
+        state.credit.account, policy.rules[0]
+    ):
+        return state, ()
+    fills = []
+    for selling in (True, False):
+        for i, (row, rule) in enumerate(zip(event.rows, policy.rules, strict=True)):
+            ledger = state.credit.account
+            balance = ledger.balances[i + 1]
+            q = amount(balance.debt - balance.free, "fractional close quantity")
+            if (
+                not q
+                or (q < ZERO) != selling
+                or abs(q) >= rule.lot_size
+                or abs(q) > capacity[i]
+                or row.taker_fee_rate > fee_ceiling
+            ):
+                continue
+            price = row.sell_price if selling else row.buy_price
+            fee = amount(
+                abs(q) * price * row.taker_fee_rate,
+                "fractional close fee",
+                nonnegative=True,
+            )
+            try:
+                credit = state.credit.trade(
+                    row.asset, q, price, fee, auto_borrow=False, auto_repay=True
+                )
+            except CreditAdmissionError:
+                continue
+            if not _healthy(credit.account, policy.rules[0]):
+                continue
+            after = replace(state, credit=credit)
+            target = credit.account.balance(row.asset)
+            delta = amount(
+                credit.account.equity_quote - ledger.equity_quote,
+                "fractional close equity delta",
+            )
+            if (
+                target.free != target.debt
+                or any(
+                    b.principal > a.principal
+                    for a, b in zip(
+                        ledger.balances, credit.account.balances, strict=True
+                    )
+                )
+                or credit.account.fees_quote - ledger.fees_quote != fee
+                or delta != q * (row.mark_price - price) - fee
+            ):
+                raise ValueError("fractional terminal settlement does not reconcile")
+            fills.append(
+                CreditFractionalClose(
+                    row.asset, q, price, fee, state.digest, after.digest, delta
+                )
+            )
+            capacity[i] = amount(
+                capacity[i] - abs(q),
+                "remaining fractional close capacity",
+                nonnegative=True,
+            )
+            state = after
+    return state, tuple(fills)
+
+
+@dataclass(frozen=True, slots=True)
 class CreditEventResult:
     before_digest: str
     event_digest: str
@@ -587,6 +689,8 @@ class CreditEventResult:
     net_equity_delta_quote: Fraction
     after: CreditEventState
     fill_limits: CreditFillLimits | None = None
+    terminal_fractional_fee_ceiling: Fraction | None = None
+    fractional_fills: tuple[CreditFractionalClose, ...] = ()
 
     def payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -618,6 +722,15 @@ class CreditEventResult:
             )
         if self.after.policy.binance_order_execution:
             payload["schema"] = "local_credit_binance_order_event_receipt_v1"
+        if self.terminal_fractional_fee_ceiling is not None:
+            payload["schema"] = (
+                str(payload["schema"]).removesuffix("_v1") + "_fractional_terminal_v1"
+            )
+            payload["fractional_terminal_settlement"] = {
+                "model": "local_observed_sublot_conversion_v1",
+                "fee_rate_ceiling": str(self.terminal_fractional_fee_ceiling),
+                "fills": [fill.payload() for fill in self.fractional_fills],
+            }
         return payload
 
     @property
@@ -667,6 +780,7 @@ def advance_credit_event(
     *,
     expected_event_digest: str,
     fill_limits: CreditFillLimits | None = None,
+    terminal_fractional_fee_ceiling: Fraction | None = None,
 ) -> CreditEventResult:
     """One pure observed transition, with interest and maintenance before orders."""
     if fill_limits is not None and type(fill_limits) is not CreditFillLimits:
@@ -684,6 +798,23 @@ def advance_credit_event(
         != tuple(r.asset for r in before.policy.rules)
     ):
         raise ValueError("credit event identity, clock or ordered roster differs")
+    if terminal_fractional_fee_ceiling is not None:
+        amount(
+            terminal_fractional_fee_ceiling,
+            "fractional terminal fee ceiling",
+            nonnegative=True,
+        )
+        if (
+            terminal_fractional_fee_ceiling > ONE
+            or any(r.auto_borrow for r in before.account.reservations)
+            or (
+                fill_limits is not None
+                and (fill_limits.max_gross or fill_limits.max_abs_weight)
+            )
+        ):
+            raise ValueError(
+                "fractional terminal settlement requires debt-free order financing and zero target risk ceilings"
+            )
     if any(
         not r.valid_from_index <= event.index < r.valid_until_index
         for r in before.policy.rules
@@ -786,6 +917,11 @@ def advance_credit_event(
         )
         capacity[i] -= abs(liquidation.filled_quantity)
         state = liquidation.after
+    fractional_fills: tuple[CreditFractionalClose, ...] = ()
+    if terminal_fractional_fee_ceiling is not None:
+        state, fractional_fills = _fractional_terminal_close(
+            state, before.policy, event, capacity, terminal_fractional_fee_ceiling
+        )
     after = CreditEventState(
         state,
         before.policy,
@@ -809,6 +945,8 @@ def advance_credit_event(
         delta,
         after,
         fill_limits,
+        terminal_fractional_fee_ceiling,
+        fractional_fills,
     )
 
 
@@ -820,12 +958,14 @@ def verify_credit_event(
     expected_event_digest: str,
     expected_digest: str,
     fill_limits: CreditFillLimits | None = None,
+    terminal_fractional_fee_ceiling: Fraction | None = None,
 ) -> CreditEventResult:
     result = advance_credit_event(
         before,
         event,
         expected_event_digest=expected_event_digest,
         fill_limits=fill_limits,
+        terminal_fractional_fee_ceiling=terminal_fractional_fee_ceiling,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

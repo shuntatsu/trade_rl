@@ -55,6 +55,7 @@ class CreditTargetSessionConfig:
     terminal_reserve_events: int
     max_order_lots: int
     risk_config: PreTradeRiskConfig | None = None
+    terminal_fractional_settlement: bool = False
 
     def __post_init__(self) -> None:
         amount(self.initial_quote, "initial quote", positive=True)
@@ -62,6 +63,7 @@ class CreditTargetSessionConfig:
         amount(self.fee_rate_ceiling, "credit fee ceiling", nonnegative=True)
         if (
             type(self.allow_borrow) is not bool
+            or type(self.terminal_fractional_settlement) is not bool
             or self.price_buffer_rate >= ONE
             or self.fee_rate_ceiling > ONE
             or type(self.terminal_reserve_events) is not int
@@ -89,6 +91,13 @@ class CreditTargetSessionConfig:
         }
         if self.risk_config is not None:
             payload["risk_config"] = asdict(self.risk_config)
+        if self.terminal_fractional_settlement:
+            payload["schema"] = (
+                str(payload["schema"]).removesuffix("_v1") + "_fractional_terminal_v1"
+            )
+            payload["terminal_fractional_settlement"] = (
+                "local_observed_sublot_conversion_v1"
+            )
         return payload
 
     @property
@@ -431,6 +440,9 @@ class CreditTargetSession:
             self._tape.events[offset + 1],
             expected_event_digest=self._tape.event_digests[offset + 1],
             fill_limits=fill_limits,
+            terminal_fractional_fee_ceiling=self._config.fee_rate_ceiling
+            if terminal and self._config.terminal_fractional_settlement
+            else None,
         )
         after = result.after
         if after.account.order_book.active_orders:

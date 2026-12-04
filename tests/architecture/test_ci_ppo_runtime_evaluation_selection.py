@@ -86,9 +86,10 @@ def test_ppo_runtime_requires_hourly_published_raw_fitted_and_study():
         "test_real_hourly_published_credit_comparison_and_reverification[False]",
         "test_real_hourly_published_credit_comparison_and_reverification[True]",
         "test_real_hourly_published_credit_seed_study_and_reverification",
+        "test_real_hourly_fractional_credit_controlled_experiment",
     ):
         assert f'"{name}"' in job
-    assert "assert len(hourly_published) == 3" in job
+    assert "assert len(hourly_published) == 4" in job
     assert "case.find(tag)" in job and '("skipped", "failure", "error")' in job
 
 

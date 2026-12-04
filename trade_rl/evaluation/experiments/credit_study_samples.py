@@ -215,7 +215,13 @@ def credit_event_rewards(
                 or transition.get("before_digest") != previous
                 or transition.get("kind") != expected_kind
                 or (expected_kind == "terminal_settlement" and not final_step)
-                or event.get("schema") != event_schema
+                or event.get("schema")
+                != (
+                    event_schema.removesuffix("_v1") + "_fractional_terminal_v1"
+                    if expected_kind == "terminal_settlement"
+                    and config.terminal_fractional_settlement
+                    else event_schema
+                )
                 or event.get("event_digest") != tape.event_digests[offset]
                 or fraction(event.get("elapsed_years"), "event elapsed years")
                 != Fraction(

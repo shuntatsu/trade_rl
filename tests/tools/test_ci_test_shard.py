@@ -615,3 +615,101 @@ def test_stepwise_modes_cannot_issue_shard_receipt(tmp_path: Path, mode: str) ->
     assert run.returncode != 0, run.stdout + run.stderr
     assert "cannot use selection filters" in run.stderr
     assert not report.exists()
+
+
+@pytest.mark.parametrize(
+    "addopts",
+    [
+        "-o python_files=test_keep.py",
+        "-o python_classes=TestKeep",
+        "-o python_functions=test_keep",
+        "-o norecursedirs=omitted",
+    ],
+)
+@pytest.mark.parametrize("stage", ["shard", "aggregate"])
+def test_collection_ini_override_cannot_certify_partial_suite(
+    tmp_path: Path, addopts: str, stage: str
+) -> None:
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_keep.py").write_text(
+        "class TestKeep:\n    def test_keep(self): pass\n"
+    )
+    omitted = tests / "omitted"
+    omitted.mkdir()
+    (omitted / "test_bad.py").write_text(
+        "class TestBad:\n    def test_bad(self): assert False\n"
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(ROOT),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+    )
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    report = reports / "shard-0" / "core-shard.json"
+    if stage == "shard":
+        report.parent.mkdir()
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "tools.ci_test_shard",
+            "--ci-shard-index",
+            "0",
+            "--ci-shard-count",
+            "1",
+            "--ci-shard-head",
+            HEAD,
+            "--ci-shard-report",
+            str(report),
+            "tests",
+        ]
+        expected = "test_bad"
+    else:
+        _reports(reports, ["tests/test_keep.py::TestKeep::test_keep"], count=1)
+        command = [
+            sys.executable,
+            "-m",
+            "tools.ci_test_shard",
+            "--directory",
+            str(reports),
+            "--count",
+            "1",
+            "--head",
+            HEAD,
+        ]
+        expected = "independent full collection"
+
+    # Independently prove the fixture really includes the bad test.
+    unfiltered = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert unfiltered.returncode != 0
+    assert expected in unfiltered.stdout + unfiltered.stderr
+    if stage == "shard":
+        assert not report.exists()
+
+    env["PYTEST_ADDOPTS"] = addopts
+    run = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert run.returncode != 0, run.stdout + run.stderr
+    assert "cannot use selection filters" in run.stderr
+    if stage == "shard":
+        assert not report.exists()

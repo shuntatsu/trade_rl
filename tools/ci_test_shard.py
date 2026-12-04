@@ -333,6 +333,18 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def _reject_collection_filters(config: pytest.Config) -> None:
+    # Explicit ini overrides can narrow both independent collection and shards.
+    collection_ini = {
+        "python_files",
+        "python_classes",
+        "python_functions",
+        "norecursedirs",
+    }
+    overrides = config.getoption("override_ini", default=()) or ()
+    if any(
+        override.partition("=")[0].strip() in collection_ini for override in overrides
+    ):
+        raise pytest.UsageError("CI shard collection cannot use selection filters")
     if any(
         config.getoption(option, default=False)
         for option in (

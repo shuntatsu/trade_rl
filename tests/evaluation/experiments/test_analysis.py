@@ -626,3 +626,46 @@ def test_comparison_native_seed_order_preserves_distinct_payload(
         **kwargs,
     )
     _assert_same_canonical_seed_payload(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("field", "alias", "message"),
+    [
+        ("n_periods", _ForgedAnalysisPeriodCount(5), "candidate n_periods"),
+        ("periods_per_year", _ForgedAnnualFrequency(365), "candidate periods_per_year"),
+        ("total_cost", _ForgedIntegerMetric(7), "candidate metric total_cost"),
+        ("total_cost", _ForgedFloatMetric(0.75), "candidate metric total_cost"),
+    ],
+)
+@pytest.mark.parametrize(
+    "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
+)
+def test_analysis_defense_in_depth_rejects_legacy_forged_numbers(
+    schema, field, alias, message
+):
+    from trade_rl.artifacts.canonical import to_json_value
+
+    native = _run(0)
+    summary = to_json_value(native.summary)
+    assert isinstance(summary, dict)
+    summary["schema_version"] = schema
+    summary["evaluation"] = {"expected_periods": 4}
+    summary["by_symbol"][0]["strategies"][-1]["metrics"][field] = alias
+    # Test-only simulation of an older malformed owner: the current public
+    # constructor intentionally rejects this input. Keep an independent
+    # oracle for the analysis-side guard without weakening that constructor.
+    malformed = object.__new__(LoadedCandidateRun)
+    for key, value in (
+        ("root", native.root),
+        ("summary", summary),
+        ("returns", native.returns),
+        ("provenance", native.provenance),
+    ):
+        object.__setattr__(malformed, key, value)
+    assert (
+        malformed.summary["by_symbol"][0]["strategies"][-1]["metrics"][field] is alias
+    )
+    with pytest.raises(ArtifactIntegrityError, match=message):
+        analyze_evidence_set(
+            {0: malformed, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7
+        )

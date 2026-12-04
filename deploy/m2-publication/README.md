@@ -76,3 +76,52 @@ trading. Actual deployment isolation remains a separate open acceptance conditio
 
 This profile grants no new MCP authority. An installed management endpoint
 requires a separately reviewed, administrator-installed fixed-operation boundary.
+
+
+## Installed full-runtime synthetic acceptance (operator only)
+
+The fixed `full_study_acceptance.py` launcher is a separate bounded
+acceptance check, not a new research runner, privileged command service, or
+production deployment certificate. It uses generated in-memory data, the actual
+installed Dataset/Candidate/Study APIs, two symbols and two seeds, and a fixed
+budget-only Experiment ending with synthetic KEEP_BASELINE / NO_WINNER. It
+never accepts arbitrary code, callbacks, config, market data, model paths,
+credentials, or a research authorization. These synthetic decisions must not be
+applied to real research. No historical Study may be adopted or modified.
+
+The operator installs independently authenticated CPython 3.12, the exact
+locked dependencies (`forecast-gbm`, `train-sb3`) and a noneditable wheel into
+a fresh root-owned runtime below `/var/lib/trade-rl-m2/runtime-<source-pin>`.
+Verify the interpreter, stdlib, dynamic libraries, complete installed
+package/dependency closure, ownership, hashes, symlinks, ACL, permissions and
+mount boundary before executing any package code. Copy the reviewed launcher
+to `/var/lib/trade-rl-m2/code/full_study_acceptance.py` as root-owned
+reader-group-readable code. Neither dedicated identity may modify the runtime
+or launcher. Use a clean environment, isolated Python `-I -B`, private
+separate temporary/cache directories per role (including MPLCONFIGDIR), zero
+capability masks, NoNewPrivs=1 and the exact provisioned UID/GID/group roster.
+The operator alone selects one new workspace named
+`m2-full-synthetic-<unique-id>` directly beneath the fixed probes directory.
+Do not pass through worker-supplied environment, arguments or inputs.
+
+Run the launcher with `publisher WORKSPACE --target-host` under the dedicated
+publisher (never root), followed only on success by
+`worker WORKSPACE --target-host` under the dedicated worker using the same
+protected runtime. The private workspace is created exclusively; the publisher
+builds, freezes and strictly reloads the generated Study before releasing
+read/traverse permissions. Dataset and Candidate Run roots may initially have
+0700 due to private staging. The permission handoff verifies the bounded tree,
+regular files, ownership, ACL, device, mode, single links, inode/content
+inventory, sets only read/traverse group access on descendants, checks the
+inventory again with the root still private, then releases the root last.
+It assumes a single trusted publisher, no competing privileged writer and a
+trusted local filesystem; it is not a general race-free chmod or adversarial
+same-UID protocol. The worker checks the released boundary before loading
+artifacts, requires no write access throughout and probes three actual
+non-truncating write opens. Compare both strict reload receipts' dataset,
+Study, baseline, freeze, implementation and runtime digests and identity
+records. Preserve all output and exit status; on any failure preserve the tree
+and investigate; do not retry, repair historical evidence, or relax permissions.
+The earlier bounded StudyStore two-UID interruption/denial probe is a separate
+complementary check. Successful full-runtime synthetic acceptance does not
+authorize real-data research, final evaluation or live trading.

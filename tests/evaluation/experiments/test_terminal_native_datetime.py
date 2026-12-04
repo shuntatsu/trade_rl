@@ -88,3 +88,55 @@ def test_native_offset_and_identity(owner):
     assert getattr(updated, field) is value
     with pytest.raises(ContractViolationError, match=field):
         replace(artifact, **{field: value.replace(tzinfo=None)})
+
+
+@pytest.mark.parametrize("owner", ["decision", "failure", "freeze"])
+@pytest.mark.parametrize(
+    "wire", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"]
+)
+def test_terminal_rejects_unrepresentable_utc_before_digest(owner, wire):
+    artifact, field = _terminal(owner)
+    value = datetime.fromisoformat(wire)
+    with pytest.raises(ContractViolationError, match=field):
+        replace(artifact, **{field: value})
+
+
+@pytest.mark.parametrize("owner", ["decision", "failure", "freeze"])
+@pytest.mark.parametrize(
+    "wire", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"]
+)
+def test_terminal_reader_rejects_unrepresentable_utc(owner, wire):
+    from trade_rl.evaluation.experiments import codec
+    from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
+
+    artifact, field = _terminal(owner)
+    payload = artifact.to_payload()
+    payload[field] = wire
+    reader = {
+        "decision": codec._decision_from_payload,
+        "failure": codec._failure_from_payload,
+        "freeze": codec._freeze_from_payload,
+    }[owner]
+    with pytest.raises(ArtifactIntegrityError) as caught:
+        reader(payload)
+    assert isinstance(caught.value.__cause__, ContractViolationError)
+    assert field in str(caught.value.__cause__)
+
+
+@pytest.mark.parametrize("owner", ["decision", "failure", "freeze"])
+@pytest.mark.parametrize(
+    ("wire", "utc_wire"),
+    [
+        ("0001-01-01T01:00:00+01:00", "0001-01-01T00:00:00Z"),
+        ("9999-12-31T22:59:59.999999-01:00", "9999-12-31T23:59:59.999999Z"),
+    ],
+)
+def test_terminal_accepts_representable_utc_boundaries(owner, wire, utc_wire):
+    artifact, field = _terminal(owner)
+    value = datetime.fromisoformat(wire)
+    updated = replace(artifact, **{field: value})
+    expected = updated.to_payload()
+    expected[field] = utc_wire
+    encoded = json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
+    assert updated.digest == sha256(encoded).hexdigest()
+    assert getattr(updated, field) is value

@@ -492,3 +492,40 @@ def test_native_dataclass_and_mapping_proxy_preserve_identity() -> None:
     )
     assert comparison.factor_effect_digest == digest
     assert _comparison_from_payload(comparison.to_payload()).digest == comparison.digest
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("reader", [False, True])
+def test_comparison_rejects_invalid_utf8_factor_effect(bad, as_key, reader):
+    comparison = _comparison()
+    nested = {bad: "value"} if as_key else {"value": bad}
+    effect = {"nested": [nested], "analysis_digest": comparison.factor_effect_digest}
+    if reader:
+        payload = comparison.to_payload()
+        payload["factor_effect"] = effect
+        with pytest.raises(
+            ArtifactIntegrityError, match="comparison.json violates"
+        ) as error:
+            _comparison_from_payload(payload)
+        assert isinstance(error.value.__cause__, ContractViolationError)
+    else:
+        with pytest.raises(
+            ContractViolationError, match="factor_effect must be valid UTF-8"
+        ):
+            replace(comparison, factor_effect=effect)
+
+
+def test_comparison_unicode_factor_effect_preserves_identity():
+    body = {"日本語": ["e\u0301", "\U0001f680", ""]}
+    expected = json.dumps(
+        body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    digest = sha256(expected).hexdigest()
+    result = replace(
+        _comparison(),
+        factor_effect_digest=digest,
+        factor_effect={**body, "analysis_digest": digest},
+    )
+    assert _comparison_from_payload(result.to_payload()).digest == result.digest
+    assert result.factor_effect_digest == digest

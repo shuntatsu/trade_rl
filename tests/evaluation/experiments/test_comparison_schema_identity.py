@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
+from types import MappingProxyType
 
 import pytest
 
@@ -433,3 +434,61 @@ def test_factor_effect_canonical_container_conversion_is_lossless() -> None:
         _comparison_from_payload(json.loads(json.dumps(payload))).digest
         == comparison.digest
     )
+
+
+@pytest.mark.parametrize("wrap", [dict, _DictAlias, MappingProxyType])
+def test_direct_comparison_rejects_key_alias_inside_sequence(wrap) -> None:
+    body = {"nested": (wrap({_SchemaAlias("mode"): "valid"}),)}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must contain native JSON strings"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+def test_direct_comparison_rejects_nonreference_root_key_alias() -> None:
+    body = {_SchemaAlias("mode"): "valid"}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect digest reference mismatch"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+@dataclass
+class _FactorContainer:
+    nested: object
+
+
+def test_direct_comparison_rejects_key_alias_in_dataclass() -> None:
+    body = {"nested": _FactorContainer({_SchemaAlias("mode"): "valid"})}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must contain native JSON strings"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+def test_native_dataclass_and_mapping_proxy_preserve_identity() -> None:
+    body = {"nested": _FactorContainer(MappingProxyType({"mode": "valid"}))}
+    expected = b'{"nested":{"nested":{"mode":"valid"}}}'
+    digest = sha256(expected).hexdigest()
+    comparison = replace(
+        _comparison(),
+        factor_effect_digest=digest,
+        factor_effect={**body, "analysis_digest": digest},
+    )
+    assert comparison.factor_effect_digest == digest
+    assert _comparison_from_payload(comparison.to_payload()).digest == comparison.digest

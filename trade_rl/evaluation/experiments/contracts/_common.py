@@ -13,6 +13,10 @@ from trade_rl.evaluation.experiments.errors import ContractViolationError
 def contract_text(value: object, *, field: str) -> str:
     if type(value) is not str or not value:
         raise ContractViolationError(f"{field} must be non-empty")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ContractViolationError(f"{field} must be valid UTF-8 text") from error
     return value
 
 

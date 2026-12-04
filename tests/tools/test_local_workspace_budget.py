@@ -543,3 +543,100 @@ def test_conflicting_parent_child_branch_roster_is_not_success(
     output = capsys.readouterr()
     assert not output.out
     assert "conflicting local branch" in output.err
+
+
+def test_packed_roster_silent_omission_is_not_success(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "files")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    for i in range(10):
+        git(repo, "branch", f"task-{i:02}")
+        git(repo, "tag", f"tag-{i:02}")
+    git(repo, "pack-refs", "--all", "--prune")
+    assert main([], cwd=repo) == 1
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 11
+    packed = repo / ".git" / "packed-refs"
+    header, *records = packed.read_bytes().splitlines(keepends=True)
+    assert b" sorted " in header
+    heads = [row for row in records if b" refs/heads/" in row]
+    tags = [row for row in records if b" refs/tags/" in row]
+    assert len(heads) == 11 and len(tags) == 10
+    # Git trusts the sorted flag; a corrupt order can hide the entire heads
+    # namespace from a prefix query without a diagnostic.
+    packed.write_bytes(header + b"".join(tags + heads))
+    assert main([], cwd=repo) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "incomplete packed local branch roster" in output.err
+
+
+def test_packed_roster_drift_is_not_success(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import local_workspace_budget as budget
+
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "files")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    git(repo, "pack-refs", "--all", "--prune")
+    original_read = budget._read
+    added = False
+
+    def read(args: Sequence[str], cwd: Path) -> bytes:
+        nonlocal added
+        if args == budget.BRANCHES and not added:
+            git(repo, "branch", "concurrent")
+            git(repo, "pack-refs", "--all", "--prune")
+            added = True
+        return original_read(args, cwd)
+
+    monkeypatch.setattr(budget, "_read", read)
+    assert main([], cwd=repo) == 2
+    assert added
+    output = capsys.readouterr()
+    assert not output.out
+    assert "packed local branches changed during observation" in output.err
+
+
+def test_packed_roster_accepts_peeled_tag_and_loose_shadow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "files")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+    git(repo, *identity, "commit", "--allow-empty", "-m", "initial")
+    git(repo, *identity, "tag", "-a", "tag", "-m", "tag")
+    git(repo, "pack-refs", "--all", "--prune")
+    git(repo, *identity, "commit", "--allow-empty", "-m", "next")
+    assert (repo / ".git" / "refs" / "heads" / "main").is_file()
+    assert b"\n^" in (repo / ".git" / "packed-refs").read_bytes()
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 1

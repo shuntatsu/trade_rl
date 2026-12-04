@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime
 
 from trade_rl._validation import require_aware_datetime, require_sha256
 from trade_rl.evaluation.experiments.errors import ContractViolationError
@@ -30,9 +30,15 @@ def contract_aware_datetime(value: object, *, field: str) -> datetime:
     if type(value) is not datetime:
         raise ContractViolationError(f"{field} must be timezone-aware")
     try:
-        return require_aware_datetime(value, field=field)
+        aware = require_aware_datetime(value, field=field)
+        # Canonical identity serializes timestamps in UTC. Reject offsets
+        # that would move a valid local datetime outside the UTC range.
+        aware.astimezone(UTC)
+    except OverflowError as error:
+        raise ContractViolationError(f"{field} must be representable in UTC") from error
     except ValueError as error:
         raise ContractViolationError(str(error)) from error
+    return aware
 
 
 def contract_non_negative_int(value: object, *, field: str) -> int:

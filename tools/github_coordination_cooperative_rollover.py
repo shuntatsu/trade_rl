@@ -35,6 +35,7 @@ from tools.github_coordination_disposable_e2e import (
 )
 from tools.github_coordination_expired_rollover import (
     ExpiredRolloverPreview,
+    _require_native_issue_identity,
     inspect_expired_rollover,
     preview_expired_rollover,
     verify_expired_rollover_candidate,
@@ -136,6 +137,7 @@ def _target(preview: ExpiredRolloverPreview, candidate_oid: str) -> str:
             "production rollover target must be exact trusted owner repository"
         )
     _sha(preview.expected_registry_root_oid, "registry root")
+    _require_native_issue_identity(preview.issue_identity)
     old, new = preview.before_projection.status, preview.after_projection.status
     if (
         old.owner != OWNER_LOGIN
@@ -481,7 +483,9 @@ def _observe_before(
         api=api,
         expected_registry_root_oid=preview.expected_registry_root_oid,
     )
-    if fresh != preview:
+    if fresh != preview or tx._canonical_record(
+        _base_intent(fresh, candidate_oid)
+    ) != tx._canonical_record(_base_intent(preview, candidate_oid)):
         raise ValueError("production fresh reconciliation differs from exact proposal")
     if (
         _validate_histories(api.workflow_histories(affected), affected) != histories

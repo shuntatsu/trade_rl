@@ -668,3 +668,26 @@ def test_native_git_readback_rejects_non_native_preview_fields(tmp_path, field):
     git.plan = replace(git.plan, **{field: object()})
     with pytest.raises(ValueError):
         git.inspect()
+
+
+@pytest.mark.parametrize("index", [0, 1, 5])
+def test_native_git_readback_rejects_integer_shaped_float_issue_identity(
+    tmp_path, index
+):
+    from tools.github_coordination_expired_rollover import (
+        verify_expired_rollover_candidate,
+    )
+
+    git = NativeGitRollover(tmp_path)
+    identity = list(git.plan.issue_identity)
+    identity[index] = float(identity[index])
+    changed = replace(git.plan, issue_identity=tuple(identity))
+    assert changed == git.plan
+    before = git.git("show-ref")
+    with pytest.raises(ValueError, match="native"):
+        verify_expired_rollover_candidate(changed, candidate_oid=git.after, api=git.api)
+    assert git.git("show-ref") == before
+    git.stage_branch()
+    git.plan = changed
+    with pytest.raises(ValueError, match="native"):
+        git.inspect()

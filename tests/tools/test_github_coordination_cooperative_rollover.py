@@ -11,6 +11,7 @@ import json
 import urllib.error
 import urllib.parse
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -760,3 +761,64 @@ def test_new_ci_identity_cannot_disappear_or_change_between_stages(env, fault):
     assert result["journal_stage"] == "PROJECTION-DISPATCH-INTENT"
     assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
     assert result["retry_authorized"] is False
+
+
+@pytest.mark.parametrize("index", [0, 1, 5])
+def test_non_native_issue_identity_rejected_before_binding_and_approval(env, index):
+    wire, directory = env
+    identity = list(wire.plan.issue_identity)
+    identity[index] = float(identity[index])
+    changed = replace(wire.plan, issue_identity=tuple(identity))
+    assert changed == wire.plan
+    with pytest.raises(ValueError, match="native"):
+        core.observe_cooperative_rollover_binding(
+            TOKEN,
+            changed,
+            candidate_oid=wire.candidate,
+            source_repository=wire.root,
+            resolutions={},
+        )
+    with pytest.raises(ValueError, match="native"):
+        core.render_owner_rollover_authorization(
+            changed, wire.candidate, wire.evidence_digest
+        )
+    wire.plan = changed
+    with pytest.raises(ValueError, match="native"):
+        wire.execute(directory)
+    assert not wire.writes and not list(directory.iterdir())
+
+
+def test_float_issue_identity_cannot_dispatch_even_if_synthetic_approval_matches(env):
+    wire, directory = env
+    changed = replace(
+        wire.plan,
+        issue_identity=(
+            float(wire.plan.issue_identity[0]),
+            *wire.plan.issue_identity[1:],
+        ),
+    )
+    assert changed == wire.plan
+    # The original RED was accepted at both binding and dispatch after the
+    # synthetic caller recomputed its matching approval. Preserve the
+    # no-write oracle even if the binding were to regress again.
+    try:
+        binding = core.observe_cooperative_rollover_binding(
+            TOKEN,
+            changed,
+            candidate_oid=wire.candidate,
+            source_repository=wire.root,
+            resolutions={},
+        )
+    except ValueError:
+        assert not wire.writes and not list(directory.iterdir())
+        return
+    wire.plan = changed
+    evidence = deepcopy(wire.evidence)
+    evidence["binding"] = binding["binding"]
+    try:
+        wire.set_evidence(evidence)
+        wire.execute(directory)
+    except ValueError:
+        pass
+    assert not wire.writes
+    assert not list(directory.iterdir())

@@ -430,15 +430,9 @@ class _ForgedFloatMetric(float):
     [
         pytest.param(
             "return_kind",
-            _ForgedReturnKind("unsupported"),
+            "unsupported",
             "candidate return kind",
-            id="return-kind-alias",
-        ),
-        pytest.param(
-            "return_kind",
-            _ForgedReturnKind("base_bar"),
-            "candidate return kind",
-            id="valid-wire-return-kind-alias",
+            id="native-invalid-return-kind",
         ),
         pytest.param(
             "total_cost",
@@ -470,17 +464,6 @@ def test_analysis_rejects_forged_return_kind_and_metric_numbers(
     strategy = summary["by_symbol"][0]["strategies"][-1]
     assert strategy["name"] == "ppo"
     strategy["metrics"][field] = invalid
-    if field == "return_kind":
-        # Reject text aliases at the immutable owner, before normalization
-        # can make a forged kind indistinguishable from a native one.
-        with pytest.raises(ValueError, match="native strings"):
-            LoadedCandidateRun(
-                root=run.root,
-                summary=summary,
-                returns=run.returns,
-                provenance=run.provenance,
-            )
-        return
     broken = LoadedCandidateRun(
         root=run.root,
         summary=summary,
@@ -491,6 +474,31 @@ def test_analysis_rejects_forged_return_kind_and_metric_numbers(
     assert type(stored) is type(invalid)
     with pytest.raises(ArtifactIntegrityError, match=message):
         analyze_evidence_set({0: broken, 1: _run(1)}, n_bootstrap=100, bootstrap_seed=7)
+
+
+@pytest.mark.parametrize("wire", ["unsupported", "base_bar"])
+@pytest.mark.parametrize(
+    "schema", ["lean_candidate_result_v1", "lean_candidate_result_v10"]
+)
+def test_candidate_owner_rejects_forged_return_kind_before_analysis(schema, wire):
+    from trade_rl.artifacts.canonical import to_json_value
+
+    run = _run(0)
+    summary = to_json_value(run.summary)
+    assert isinstance(summary, dict)
+    summary["schema_version"] = schema
+    summary["evaluation"] = {"expected_periods": 4}
+    strategy = summary["by_symbol"][0]["strategies"][-1]
+    assert strategy["name"] == "ppo"
+    strategy["metrics"]["return_kind"] = _ForgedReturnKind(wire)
+    # An invalid text alias cannot survive as a frozen Candidate owner.
+    with pytest.raises(ValueError, match="native strings"):
+        LoadedCandidateRun(
+            root=run.root,
+            summary=summary,
+            returns=run.returns,
+            provenance=run.provenance,
+        )
 
 
 class _SeedSortTrap(int):

@@ -370,6 +370,24 @@ def test_direct_candidate_rejects_text_aliases_before_ownership(tmp_path, locati
         LoadedCandidateRun(
             root=tmp_path, summary=summary, returns=returns, provenance=provenance
         )
-    alias.claim = "SYNTH"
+    # The independent valid owner is still detached from source edits.
+    assert type(native.summary["schema_version"]) is str
+    assert type(native.summary["by_symbol"][0]["symbol"]) is str
+    assert native.summary["by_symbol"][0]["symbol"] == "SYNTH"
+    assert type(native.provenance["source"]["name"]) is str
+    assert all(type(key) is str for key in native.returns)
     assert native.has_verified_full_evaluation_coverage
     assert native.artifact_digest == native_digest
+
+
+def test_direct_candidate_coverage_rejects_native_unknown_schema(tmp_path):
+    summary = _direct_native_candidate_parts()
+    summary["schema_version"] = "lean_candidate_result_v11"
+    run = LoadedCandidateRun(
+        root=tmp_path,
+        summary=summary,
+        returns={"k": np.array([0.0])},
+        provenance={},
+    )
+    assert type(run.summary["schema_version"]) is str
+    assert not run.has_verified_full_evaluation_coverage

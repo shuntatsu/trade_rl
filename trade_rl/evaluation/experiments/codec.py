@@ -1063,12 +1063,16 @@ def _analysis_binding(
 
 
 def _persisted_analysis_digest(payload: dict[str, object]) -> str:
-    """Classify recursion exhaustion while hashing a decoded analysis tree."""
+    """Classify canonical encoding failures while hashing an analysis tree."""
     try:
         return content_digest(payload)
     except RecursionError as error:
         raise ArtifactIntegrityError(
             "analysis binding exceeds canonical JSON recursion limit"
+        ) from error
+    except ValueError as error:
+        raise ArtifactIntegrityError(
+            "analysis binding contains invalid canonical JSON"
         ) from error
 
 

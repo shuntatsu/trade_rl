@@ -87,6 +87,10 @@ class ExperimentComparison:
             raise ContractViolationError(
                 "factor_effect must contain native JSON strings"
             ) from error
+        except ValueError as error:
+            raise ContractViolationError(
+                "factor_effect contains invalid canonical JSON"
+            ) from error
         if not isinstance(payload, dict):
             raise ContractViolationError("factor_effect must be a JSON object")
         if any(type(key) is not str for key in payload):
@@ -104,6 +108,10 @@ class ExperimentComparison:
             actual_digest = content_digest(body)
         except UnicodeEncodeError as error:
             raise ContractViolationError("factor_effect must be valid UTF-8") from error
+        except ValueError as error:
+            raise ContractViolationError(
+                "factor_effect contains invalid canonical JSON"
+            ) from error
         if actual_digest != self.factor_effect_digest:
             raise ContractViolationError("factor_effect content digest mismatch")
         object.__setattr__(self, "factor_effect", freeze_json_value(payload))

@@ -338,6 +338,9 @@ class _NestedFloatTrap(float):
         "mapping-trap",
         "class",
         "tuple",
+        "set",
+        "bytes",
+        "nonstring-key",
         "key",
         "text",
         "int",
@@ -385,6 +388,9 @@ def test_nested_evidence_reader_requires_native_json_before_hashing(reader, kind
         "mapping-trap": lambda: _NestedMappingTrap(native),
         "class": _ClassTrap,
         "tuple": lambda: (2, 5),
+        "set": lambda: {2, 5},
+        "bytes": lambda: b"wire",
+        "nonstring-key": lambda: {7: "wire"},
         "key": lambda: {_SchemaAlias("score", "score"): 1},
         "text": lambda: _AllTextHooksTrap("native"),
         "int": lambda: _NestedIntTrap(1),
@@ -400,7 +406,7 @@ def test_nested_evidence_reader_requires_native_json_before_hashing(reader, kind
         else f"{field} must contain native JSON "
         + (
             "strings"
-            if kind in {"key", "text"}
+            if kind in {"key", "nonstring-key", "text"}
             else "numbers"
             if kind in {"int", "float"}
             else "values"
@@ -509,3 +515,56 @@ def test_decoded_deep_evidence_has_integrity_error(reader, kind):
             ).analysis_digest
             == valid_binding["analysis_digest"]
         )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "\ud800",
+        "\ud83d\ude00",
+        {"\udfff": "value"},
+    ],
+)
+def test_analysis_binding_rejects_unserializable_native_json(bad):
+    payload = _binding_payload()
+    payload["analysis"]["nested"] = {"values": [bad]}
+    original_digests = (
+        payload["analysis_digest"],
+        payload["analysis"]["analysis_digest"],
+    )
+    with pytest.raises(
+        ArtifactIntegrityError, match="analysis binding contains invalid canonical JSON"
+    ) as caught:
+        codec._analysis_binding_from_payload(
+            payload, expected_evidence_fingerprint="a" * 64
+        )
+    expected = ValueError if type(bad) is float else UnicodeEncodeError
+    assert type(caught.value.__cause__) is expected
+    assert str(caught.value) == "analysis binding contains invalid canonical JSON"
+    # A failed read must not rewrite the caller's binding or digest.
+    assert payload["analysis"]["nested"]["values"][0] is bad
+    assert (
+        payload["analysis_digest"],
+        payload["analysis"]["analysis_digest"],
+    ) == original_digests
+
+
+def test_analysis_binding_classifies_outer_digest_encoding_after_valid_inner():
+    payload = _binding_payload()
+    # The inner analysis has a valid independent wire digest. The matching
+    # synthetic fingerprint fails only when the outer binding is encoded.
+    body = {k: v for k, v in payload["analysis"].items() if k != "analysis_digest"}
+    assert _wire_digest(body) == payload["analysis"]["analysis_digest"]
+    fingerprint = "synthetic\ud800"
+    payload["evidence_fingerprint"] = fingerprint
+    original_wire = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+    with pytest.raises(ArtifactIntegrityError) as caught:
+        codec._analysis_binding_from_payload(
+            payload, expected_evidence_fingerprint=fingerprint
+        )
+    assert type(caught.value.__cause__) is UnicodeEncodeError
+    assert str(caught.value) == "analysis binding contains invalid canonical JSON"
+    assert json.dumps(payload, ensure_ascii=True, sort_keys=True) == original_wire

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
@@ -569,3 +570,70 @@ def test_comparison_unicode_factor_effect_preserves_identity(tmp_path):
     assert restored.to_payload() == expected_payload
     assert restored.digest == result.digest
     assert restored.factor_effect_digest == result.factor_effect_digest == digest
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reader", [False, True])
+def test_nonfinite_comparison_has_contract_error_taxonomy(bad, nested, reader):
+    comparison = _comparison()
+    effect = comparison.to_payload()["factor_effect"]
+    value = {"values": [bad]} if nested else bad
+    effect["score"] = value
+    old_digest = comparison.digest
+    if reader:
+        payload = comparison.to_payload()
+        payload["factor_effect"] = effect
+        with pytest.raises(ArtifactIntegrityError) as error:
+            _comparison_from_payload(payload)
+        assert (
+            str(error.value) == "comparison.json violates ExperimentComparison contract"
+        )
+        cause = error.value.__cause__
+        assert type(cause) is ContractViolationError
+    else:
+        with pytest.raises(ContractViolationError) as error:
+            replace(comparison, factor_effect=effect)
+        cause = error.value
+    assert str(cause) == "factor_effect contains invalid canonical JSON"
+    assert type(cause.__cause__) is ValueError
+    assert str(cause.__cause__) == "canonical JSON floats must be finite"
+    assert effect["score"] is value
+    assert comparison.digest == old_digest
+    assert _comparison_from_payload(comparison.to_payload()).digest == old_digest
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_comparison_classifies_integer_encoder_limit_after_native_conversion(reader):
+    comparison = _comparison()
+    digest = comparison.digest
+    effect = comparison.to_payload()["factor_effect"]
+    limit = sys.int_info.str_digits_check_threshold
+    bad = 10**limit
+    effect["score"] = bad
+    prior_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(limit)
+        if reader:
+            payload = comparison.to_payload()
+            payload["factor_effect"] = effect
+            with pytest.raises(ArtifactIntegrityError) as caught:
+                _comparison_from_payload(payload)
+            assert (
+                str(caught.value)
+                == "comparison.json violates ExperimentComparison contract"
+            )
+            cause = caught.value.__cause__
+            assert type(cause) is ContractViolationError
+        else:
+            with pytest.raises(ContractViolationError) as caught:
+                replace(comparison, factor_effect=effect)
+            cause = caught.value
+        assert str(cause) == "factor_effect contains invalid canonical JSON"
+        assert type(cause.__cause__) is ValueError
+        assert "digit" in str(cause.__cause__)
+        assert effect["score"] is bad
+        assert comparison.digest == digest
+        assert _comparison_from_payload(comparison.to_payload()).digest == digest
+    finally:
+        sys.set_int_max_str_digits(prior_limit)

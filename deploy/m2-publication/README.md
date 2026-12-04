@@ -72,7 +72,9 @@ ACLs, SELinux and mount boundaries; run the probe under both distinct nonroot
 identities in a new workspace under probes. Require denied pre/post publication
 writes, genuine publication/readback, no replacement and failure/crash controls.
 Passing the disposable probe does not authorize real-data research or live
-trading. Actual deployment isolation remains a separate open acceptance condition.
+trading. Actual deployment isolation must be established for each intended
+deployment; the bounded full-runtime acceptance below does not certify
+production isolation.
 
 This profile grants no new MCP authority. An installed management endpoint
 requires a separately reviewed, administrator-installed fixed-operation boundary.
@@ -127,3 +129,12 @@ and investigate; do not retry, repair historical evidence, or relax permissions.
 The earlier bounded StudyStore two-UID interruption/denial probe is a separate
 complementary check. Successful full-runtime synthetic acceptance does not
 authorize real-data research, final evaluation or live trading.
+
+The bounded actual Fedora operator-host acceptance for #1131 completed on
+2026-12-04: [final evidence](https://github.com/shuntatsu/trade_rl/issues/1131#issuecomment-7407085694)
+records the integrated #1793 launcher, two distinct actual UIDs, both exits
+zero, all six paired digests matching, root-last read-only release, and actual
+write-open denials. The earlier StudyStore probe and runtime installation
+evidence remain complementary. This completes the bounded audit, not
+production deployment certification; keep `deployment_certified=false` and
+verify the boundary anew for any different deployment.

@@ -107,6 +107,7 @@ class ExpiredRolloverPreview:
     main_first_parent_chain: tuple[str, ...]
     reconciliation_report_sha256: str
     observed_at_us: int
+    expected_registry_root_oid: str | None = None
     decision: str = field(default="HOLD", init=False)
     fresh_verification_required: bool = field(default=True, init=False)
     authoritative_registry_established: bool = field(default=False, init=False)
@@ -219,6 +220,7 @@ def preview_expired_rollover(
     now: datetime,
     expected_projection_publisher_id: int,
     api: GitObjectReadApi,
+    expected_registry_root_oid: str | None = None,
 ) -> ExpiredRolloverPreview:
     """Prepare a strictly limited same-owner rollover after main advances.
 
@@ -259,6 +261,8 @@ def preview_expired_rollover(
         now=now,
         expected_projection_publisher_id=expected_projection_publisher_id,
         main_drift_api=api,
+        registry_history_api=api if expected_registry_root_oid is not None else None,
+        expected_registry_root_oid=expected_registry_root_oid,
     )
     if (
         report["observed_open_pr_numbers"]
@@ -375,6 +379,7 @@ def preview_expired_rollover(
         main_first_parent_chain=tuple(report["main_first_parent_chain"]),
         reconciliation_report_sha256=_digest(report),
         observed_at_us=observed_at_us,
+        expected_registry_root_oid=expected_registry_root_oid,
     )
 
 
@@ -485,7 +490,12 @@ def _inspect_rollover(
     ):
         if reader.read_registry_bytes(preview.repository, oid) != raw:
             raise ValueError("rollover immutable registry payload differs")
-        _require_registry_tree(api, oid, raw, parent=parent)
+        _require_registry_tree(
+            api, oid, raw, parent=parent, root_repository=preview.repository
+        )
+    from tools.github_coordination_lease_history import require_rollover_history_message
+
+    require_rollover_history_message(api, candidate_oid=after_oid, preview=preview)
 
     issue, comments = _stable_issue_comments(api, old)
     if (

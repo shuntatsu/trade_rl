@@ -332,6 +332,39 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-shard-report")
 
 
+def _reject_collection_filters(config: pytest.Config) -> None:
+    # Explicit ini overrides can narrow both independent collection and shards.
+    collection_ini = {
+        "python_files",
+        "python_classes",
+        "python_functions",
+        "norecursedirs",
+    }
+    overrides = config.getoption("override_ini", default=()) or ()
+    if any(
+        override.partition("=")[0].strip() in collection_ini for override in overrides
+    ):
+        raise pytest.UsageError("CI shard collection cannot use selection filters")
+    if any(
+        config.getoption(option, default=False)
+        for option in (
+            "keyword",
+            "markexpr",
+            "deselect",
+            "ignore",
+            "ignore_glob",
+            "lf",
+            "stepwise",
+            "stepwise_skip",
+            "stepwise_reset",
+            "inifilename",
+            "noconftest",
+            "confcutdir",
+        )
+    ):
+        raise pytest.UsageError("CI shard collection cannot use selection filters")
+
+
 def pytest_configure(config: pytest.Config) -> None:
     index, count = (
         config.getoption("ci_shard_index"),
@@ -341,6 +374,7 @@ def pytest_configure(config: pytest.Config) -> None:
         config.getoption("ci_shard_head"),
         config.getoption("ci_shard_report"),
     )
+    _reject_collection_filters(config)
     try:
         _validate_count(count)
         _validate_head(head)
@@ -350,11 +384,9 @@ def pytest_configure(config: pytest.Config) -> None:
             config.getoption("collectonly")
             or config.getoption("setuponly")
             or config.getoption("setupplan")
-            or config.getoption("keyword")
-            or config.getoption("markexpr")
         ):
             raise ValueError(
-                "shard execution cannot filter or use nonexecuting collection/setup modes"
+                "shard execution cannot use nonexecuting collection/setup modes"
             )
         path = Path(report)
         if path.exists():
@@ -367,6 +399,9 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 class _FullCollection:
+    def pytest_configure(self, config: pytest.Config) -> None:
+        _reject_collection_filters(config)
+
     def __init__(self) -> None:
         self.items: list[str] = []
         self.collection_skips: list[tuple[str, str]] = []

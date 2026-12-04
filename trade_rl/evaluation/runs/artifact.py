@@ -659,9 +659,11 @@ def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
 
 def _freeze_candidate_metadata(value: object, *, label: str) -> object:
     try:
-        # Reject text aliases at ownership, before detachment could promote a
-        # value that downstream native-text admission would otherwise refuse.
-        return freeze_json_value(value, require_native_text=True)
+        # Reject scalar aliases at ownership, before detachment could promote
+        # a value that downstream native-scalar admission would otherwise refuse.
+        return freeze_json_value(
+            value, require_native_text=True, require_native_numbers=True
+        )
     except RecursionError as error:
         raise ValueError(
             f"candidate {label} exceeds canonical JSON recursion limit"

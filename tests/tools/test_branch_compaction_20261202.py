@@ -262,3 +262,64 @@ def test_real_atomic_git_lease_preserves_all_on_conflict(tmp_path, monkeypatch):
         (BranchInfo("old-a", old, False), BranchInfo("old-b", newer, False))
     )
     assert refs() == {"refs/heads/main": old}
+
+
+_INTEGRATED_JOBS = (
+    "Fast Push",
+    "Lean Core",
+    "PPO Runtime",
+    "Market Store PostgreSQL",
+    "Main Integrated Software Verification",
+    *(f"Lean Core tests ({i}/8)" for i in range(8)),
+)
+
+
+@pytest.mark.parametrize("bad_job", [None, *_INTEGRATED_JOBS])
+def test_current_integrated_gate_after_ui_retirement(monkeypatch, bad_job):
+    """Only the obsolete UI job is gone; all remaining exact-head jobs are hard."""
+    api = Mock()
+    api.branches.return_value = tuple(fixture().values())
+    monkeypatch.setattr(c, "_git_history", lambda *args: c.ARCHIVE_TREE)
+    monkeypatch.setattr(c.subprocess, "check_output", lambda *args: TEST_MANIFEST)
+    jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in _INTEGRATED_JOBS
+        if name != bad_job
+    ]
+    api._request_json.side_effect = [
+        {
+            "id": 1103009698,
+            "node_id": "R_kgDOQb6Xog",
+            "default_branch": "main",
+            "full_name": c.REPO,
+        },
+        {
+            "sha": c.ARCHIVE_OID,
+            "tree": {"sha": c.ARCHIVE_TREE},
+            "parents": [
+                {"sha": v} for v in (MAIN, *c._manifest(TEST_MANIFEST).values())
+            ],
+        },
+        {
+            "total_count": 1,
+            "workflow_runs": [
+                {
+                    "id": 1,
+                    "path": ".github/workflows/ci.yml",
+                    "head_sha": MAIN,
+                    "head_branch": "main",
+                    "event": "push",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ],
+        },
+        {"total_count": len(jobs), "jobs": jobs},
+    ]
+    entries = c._manifest(TEST_MANIFEST)
+    if bad_job is None:
+        c._live_gate(api, MAIN, entries)
+    else:
+        with pytest.raises(ValueError, match="integrated required jobs incomplete"):
+            c._live_gate(api, MAIN, entries)
+    api.delete_branches_with_leases.assert_not_called()

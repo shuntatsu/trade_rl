@@ -1045,9 +1045,9 @@ G0 is now bound to the exact Dataset, development/final windows, and immutable
 StudyPlan before outcomes exist, but G0 has not passed fresh independent
 result-blind review. G1 is fixed in the same plan and also awaits that review.
 G2 remains NOT ESTABLISHED until the exact implementation receives fresh
-independent result-blind review and all required contract checks pass. Human
-review of the updated Guide description is a separate documentation gate
-required before its source fingerprints are refreshed; it is not a G2 oracle.
+independent result-blind review and all required contract checks pass. The former explanation-UI documentation review was separate from G2. Current
+documentation is maintained in docs against source and contract tests; this is
+not a G2 oracle.
 No PPO training or economic replay has started for this duration study. G4
 remains blocked; existing M2 results are not evidence for this duration
 question. The next sequence is to close G0-G2 on this exact packet, then freshly
@@ -1469,11 +1469,11 @@ runtime contract matches Python implementation/version, machine architecture, OS
 family, and the complete bound package map while treating kernel release as recorded
 provenance rather than an equality gate.
 
-The repository now has a separate authenticated one-shot transport capability in
+Historically, the repository had a separate authenticated one-shot transport capability in
 `tools/ppo_normalization_actions.py` and
 `.github/workflows/ppo-normalization-execution.yml`. It accepts only an open Draft
 execution-request PR whose sole delta is the canonical request record, requires that
-exact HEAD to contain current `main` and pass Core / real-PPO / Guide / generic
+exact HEAD to contain the then-current `main` and pass Core / real-PPO / Guide / generic
 independent-review gates, revalidates the merged implementation seal/review tags and
 the frozen source Artifact, and requires the static repository activation tag to be
 absent. The request HEAD is not the economic implementation authority: the canonical
@@ -1788,6 +1788,8 @@ identity-preservation repair and does not change the registered feature roster.
 
 ### PPO 4h indicator smoke: preregistered, not yet executed
 
+**Historical protocol.** The dedicated executable review/trigger route is retired from current core. The original gate and job identities below are retained as historical requirements; they are not the current software CI or authority to resume the smoke.
+
 A new development-only smoke is preregistered for the single-symbol PPO path.
 The user's shorthand is fixed before results as **MACD + ATR + DI± + Ichimoku
 on the native 4h feature clock**. The selected observation roster is exactly
@@ -1831,7 +1833,7 @@ independent result-blind review is still absent or invalid; `READY` means only
 that the authenticated review-evidence transition may proceed, not that PPO
 economics may run directly.
 
-A separate trusted reviewer transport is being integrated in `tools/ppo_4h_gemini_review.py` and `.github/workflows/ppo-4h-gemini-review.yml`. Its authority model separates canonical request/packet generation, secret-free exact-SHA Core / PPO Runtime / Human Guide verification, and a fresh secret-bearing Google Gemini review job. The reviewer attestation binds exact code/tag identity, frozen trusted workflow/runner identity, request authority, canonical result-blind packet digest, trusted verification job identities, system-instruction/Gemini-request digests, raw Gemini-response digest, and returned Gemini model/response identity. The review job does not execute target code or consume artifacts produced by target-executing jobs. This capability is **not yet an authorization for this smoke by itself**: after the transport is independently reviewed and merged, its exact implementation identity must be frozen, and the active execution gate must consume and independently verify reviewer-run evidence from that frozen authority before same-GitHub-principal posting can replace its current distinct-principal requirement. No Gemini reviewer artifact, PPO fit/replay, or economic result is claimed by merely integrating the transport capability.
+The historical trusted reviewer transport was developed in `tools/ppo_4h_gemini_review.py` and `.github/workflows/ppo-4h-gemini-review.yml`. Its authority model separates canonical request/packet generation, secret-free exact-SHA Core / PPO Runtime / Human Guide verification, and a fresh secret-bearing Google Gemini review job. The reviewer attestation binds exact code/tag identity, frozen trusted workflow/runner identity, request authority, canonical result-blind packet digest, trusted verification job identities, system-instruction/Gemini-request digests, raw Gemini-response digest, and returned Gemini model/response identity. The review job does not execute target code or consume artifacts produced by target-executing jobs. This capability is **not yet an authorization for this smoke by itself**: after the transport is independently reviewed and merged, its exact implementation identity must be frozen, and the active execution gate must consume and independently verify reviewer-run evidence from that frozen authority before same-GitHub-principal posting can replace its current distinct-principal requirement. No Gemini reviewer artifact, PPO fit/replay, or economic result is claimed by merely integrating the transport capability.
 
 The repository now has an A2C intent adapter, sequential CPU fitter, and
 algorithm-specific inference bundle over the same `Discrete(3)` environment.

@@ -136,7 +136,7 @@ def test_main_push_reuses_all_exact_head_software_lanes() -> None:
         "github.event.pull_request.base.ref == 'main')"
     )
     predicate = f"({main_push} || {pr})"
-    for job in ("core-tests", "core", "ppo-runtime", "guide", "market-store"):
+    for job in ("core-tests", "core", "ppo-runtime", "market-store"):
         section = source.split(f"  {job}:\n", 1)[1]
         section = re.split(r"^  [a-z][a-z-]*:\n", section, maxsplit=1, flags=re.M)[0]
         expected = ("always() && " if job == "core" else "") + predicate
@@ -153,7 +153,7 @@ def test_main_push_reuses_all_exact_head_software_lanes() -> None:
     gate = source.split("  pr-software-verification:\n", 1)[1].split(
         "  independent-review:\n", 1
     )[0]
-    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert "needs: [core, ppo-runtime, market-store]" in gate
     assert "github.event_name == 'pull_request' " in gate
     assert "github.event_name == 'pull_request_review'" not in gate
 
@@ -164,7 +164,7 @@ def test_main_integrated_software_gate_refuses_skipped_or_incomplete_lanes() -> 
     section = source.split("  main-integrated-software-verification:\n", 1)[1]
     section = re.split(r"^  [a-z][a-z-]*:\n", section, maxsplit=1, flags=re.M)[0]
     assert "name: Main Integrated Software Verification" in section
-    assert "needs: [fast, core, ppo-runtime, guide, market-store]" in section
+    assert "needs: [fast, core, ppo-runtime, market-store]" in section
     assert (
         "if: always() && github.event_name == 'push' "
         "&& github.ref == 'refs/heads/main'\n"
@@ -174,7 +174,6 @@ def test_main_integrated_software_gate_refuses_skipped_or_incomplete_lanes() -> 
         ("FAST_RESULT", "fast"),
         ("CORE_RESULT", "core"),
         ("PPO_RESULT", "ppo-runtime"),
-        ("GUIDE_RESULT", "guide"),
         ("MARKET_STORE_RESULT", "market-store"),
     ):
         assert f"{var}: " + chr(36) + "{{ needs." + job + ".result }}" in section

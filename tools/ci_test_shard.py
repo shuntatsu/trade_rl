@@ -333,7 +333,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def _reject_collection_filters(config: pytest.Config) -> None:
-    if any(config.getoption(option) for option in ("keyword", "markexpr", "deselect")):
+    if any(
+        config.getoption(option, default=False)
+        for option in (
+            "keyword",
+            "markexpr",
+            "deselect",
+            "ignore",
+            "ignore_glob",
+            "lf",
+            "stepwise",
+            "stepwise_skip",
+            "stepwise_reset",
+        )
+    ):
         raise pytest.UsageError("CI shard collection cannot use selection filters")
 
 
@@ -358,7 +371,7 @@ def pytest_configure(config: pytest.Config) -> None:
             or config.getoption("setupplan")
         ):
             raise ValueError(
-                "shard execution cannot filter or use nonexecuting collection/setup modes"
+                "shard execution cannot use nonexecuting collection/setup modes"
             )
         path = Path(report)
         if path.exists():

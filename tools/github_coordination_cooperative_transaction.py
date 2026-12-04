@@ -23,7 +23,6 @@ from tools.agent_repo.coordination.model import TaskPacket
 from tools.agent_repo.coordination.registry import (
     REGISTRY_V2,
     parse_registry_bytes,
-    plan_registry_transition,
 )
 from tools.github_coordination_cooperative_bootstrap import (
     REGISTRY_PATH,
@@ -39,6 +38,10 @@ from tools.github_coordination_cooperative_enrollment import (
 from tools.github_coordination_disposable_e2e import (
     _reject_duplicate_keys,
     _reject_nonfinite_json_constant,
+)
+from tools.github_coordination_enrollment_audit import (
+    _plan_enrollment_transition,
+    _require_first_parent_ancestry,
 )
 from tools.github_coordination_ref_cas import (
     _UPDATE_REF_MUTATION,
@@ -95,6 +98,7 @@ def execute_cooperative_enrollment(
     candidate_oid: str,
     journal_directory: Path,
     apply: bool = False,
+    expected_previous_head_sha: str | None = None,
 ) -> dict[str, object]:
     """Persist one already-prepared direct-child transition, at most once.
 
@@ -108,6 +112,11 @@ def execute_cooperative_enrollment(
     if apply is not True:
         raise ValueError("enrollment mutation requires explicit apply=True")
     before, after = _pair(expected_oid, candidate_oid)
+    previous_head = (
+        None
+        if expected_previous_head_sha is None
+        else _sha(expected_previous_head_sha, "previous lease HEAD", allow_zero=False)
+    )
     # Avoid accepting a foreign path-like object's filesystem hooks.
     if type(journal_directory) is not type(Path()):
         raise ValueError("journal directory must be a native Path")
@@ -135,6 +144,7 @@ def execute_cooperative_enrollment(
             expected_issue_node_id=expected_issue_node_id,
             expected_oid=before,
             candidate_oid=after,
+            expected_previous_head_sha=previous_head,
         )
         audit = prepared.preview.audit
         intent = {
@@ -155,6 +165,8 @@ def execute_cooperative_enrollment(
             "lease_head_sha": audit.branch_sha,
             "main_sha": audit.main_sha,
         }
+        if previous_head is not None:
+            intent["previous_lease_head_sha"] = previous_head
         # O_EXCL also serializes competing same-before callers sharing this
         # directory. Never truncate, replace or remove the journal.
         fd = os.open(
@@ -224,7 +236,11 @@ def execute_cooperative_enrollment(
                 prepared.require_source(after)
                 observed_us = prepared.require_clock(dispatch_us)
                 receipt: dict[str, object] = {
-                    "schema": "cooperative_enrollment_cas_observation_v1",
+                    "schema": (
+                        "cooperative_enrollment_cas_observation_v1"
+                        if previous_head is None
+                        else "cooperative_enrollment_head_advance_cas_observation_v1"
+                    ),
                     **intent,
                     "operation": audit.plan.operation,
                     "observed_at_us": observed_us,
@@ -295,7 +311,12 @@ class _EnrollmentJournal:
 
 
 def _read_enrollment_journal(
-    directory: int, name: str, *, before: str, after: str
+    directory: int,
+    name: str,
+    *,
+    before: str,
+    after: str,
+    previous_head_sha: str | None = None,
 ) -> _EnrollmentJournal:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
@@ -345,9 +366,18 @@ def _read_enrollment_journal(
     ):
         raise ValueError("enrollment journal stages or canonical bytes differ")
     first = rows[0]
-    if set(first) != _INTENT_FIELDS | {"stage", "observed_at_us"}:
+    fields = _INTENT_FIELDS
+    if previous_head_sha is not None:
+        fields = fields | {"previous_lease_head_sha"}
+    if set(first) != fields | {"stage", "observed_at_us"}:
         raise ValueError("enrollment journal intent fields differ")
-    intent = {key: first[key] for key in _INTENT_FIELDS}
+    intent = {key: first[key] for key in fields}
+    if previous_head_sha is not None and (
+        _sha(intent["previous_lease_head_sha"], "journal prior HEAD", allow_zero=False)
+        != previous_head_sha
+        or intent["lease_head_sha"] == previous_head_sha
+    ):
+        raise ValueError("enrollment journal head advance identity differs")
     if (
         intent["repository"] != REPOSITORY
         or intent["ref"] != REGISTRY_REF
@@ -413,11 +443,18 @@ def _read_enrollment_journal(
             raise ValueError("enrollment verified stage fields differ")
         receipt = _mapping(rows[3]["receipt"], "enrollment verified receipt")
         operation = receipt.get("operation")
-        if type(operation) is not str or operation not in ("create", "update"):
+        operations = (
+            ("create", "update") if previous_head_sha is None else ("advance_head",)
+        )
+        if type(operation) is not str or operation not in operations:
             raise ValueError("enrollment receipt operation differs")
         check_time(receipt.get("observed_at_us"))
         expected_receipt = {
-            "schema": "cooperative_enrollment_cas_observation_v1",
+            "schema": (
+                "cooperative_enrollment_cas_observation_v1"
+                if previous_head_sha is None
+                else "cooperative_enrollment_head_advance_cas_observation_v1"
+            ),
             **intent,
             "operation": operation,
             "observed_at_us": times[-1],
@@ -444,6 +481,7 @@ def inspect_cooperative_enrollment(
     expected_oid: str,
     candidate_oid: str,
     journal_directory: Path | None = None,
+    expected_previous_head_sha: str | None = None,
 ) -> dict[str, object]:
     """Read-only recovery even after expiry; never attribute an observed ref.
 
@@ -453,8 +491,18 @@ def inspect_cooperative_enrollment(
     Neither path authenticates historical clock/dispatch or authorizes retry.
     """
     before, after = _pair(expected_oid, candidate_oid)
+    previous_head = (
+        None
+        if expected_previous_head_sha is None
+        else _sha(expected_previous_head_sha, "previous lease HEAD", allow_zero=False)
+    )
     if journal_directory is None:
-        return _inspect_enrollment_transition(token, before=before, after=after)
+        return _inspect_enrollment_transition(
+            token,
+            before=before,
+            after=after,
+            previous_head_sha=previous_head,
+        )
     if (
         type(journal_directory) is not type(Path())
         or not hasattr(os, "O_DIRECTORY")
@@ -470,12 +518,18 @@ def inspect_cooperative_enrollment(
         info = os.fstat(directory)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("enrollment journal directory is not private")
-        journal = _read_enrollment_journal(directory, name, before=before, after=after)
+        journal = _read_enrollment_journal(
+            directory, name, before=before, after=after, previous_head_sha=previous_head
+        )
         result = _inspect_enrollment_transition(
-            token, before=before, after=after, journal=journal
+            token,
+            before=before,
+            after=after,
+            journal=journal,
+            previous_head_sha=previous_head,
         )
         final_journal = _read_enrollment_journal(
-            directory, name, before=before, after=after
+            directory, name, before=before, after=after, previous_head_sha=previous_head
         )
         current = journal_directory.lstat()
         if final_journal != journal or (
@@ -487,7 +541,11 @@ def inspect_cooperative_enrollment(
             raise ValueError("enrollment journal changed during inspection")
         return {
             **result,
-            "schema": "cooperative_enrollment_journal_reconciliation_v1",
+            "schema": (
+                "cooperative_enrollment_journal_reconciliation_v1"
+                if previous_head is None
+                else "cooperative_enrollment_head_advance_journal_reconciliation_v1"
+            ),
             "journal_stage": journal.stage,
             "journal_sha256": journal.digest,
             "journal_intent_matches_candidate": True,
@@ -497,7 +555,12 @@ def inspect_cooperative_enrollment(
 
 
 def _inspect_enrollment_transition(
-    token: str, *, before: str, after: str, journal: _EnrollmentJournal | None = None
+    token: str,
+    *,
+    before: str,
+    after: str,
+    journal: _EnrollmentJournal | None = None,
+    previous_head_sha: str | None = None,
 ) -> dict[str, object]:
     api = _BootstrapApi(token)
 
@@ -526,9 +589,21 @@ def _inspect_enrollment_transition(
     changes = [entry for key, entry in new.items() if old.get(key) != entry]
     if old.keys() - new.keys() or len(changes) != 1:
         raise ValueError("reconciliation candidate is not one nondeleting transition")
-    plan = plan_registry_transition(
-        prior, changes[0], expected_before_digest=prior.digest()
+    plan = _plan_enrollment_transition(
+        prior,
+        changes[0],
+        expected_before_digest=prior.digest(),
+        previous_head_sha=previous_head_sha,
     )
+    head_fields: dict[str, object] = {}
+    if previous_head_sha is not None:
+        new_head = changes[0].status.head_sha
+        assert new_head is not None
+        _require_first_parent_ancestry(api, previous_head_sha, new_head)
+        head_fields = {
+            "previous_lease_head_sha": previous_head_sha,
+            "lease_head_sha": new_head,
+        }
     if plan.after_registry != proposed:
         raise ValueError("reconciliation candidate differs from canonical transition")
     if journal is not None:
@@ -552,6 +627,8 @@ def _inspect_enrollment_transition(
             "lease_head_sha": status.head_sha,
             "main_sha": status.base_sha,
         }
+        if previous_head_sha is not None:
+            expected_intent["previous_lease_head_sha"] = previous_head_sha
         if _canonical_record(journal.intent) != _canonical_record(expected_intent) or (
             journal.operation is not None and journal.operation != plan.operation
         ):
@@ -578,7 +655,12 @@ def _inspect_enrollment_transition(
         else "CONFLICTING_OID_OBSERVED"
     )
     return {
-        "schema": "cooperative_enrollment_reconciliation_v1",
+        "schema": (
+            "cooperative_enrollment_reconciliation_v1"
+            if previous_head_sha is None
+            else "cooperative_enrollment_head_advance_reconciliation_v1"
+        ),
+        **head_fields,
         "repository": REPOSITORY,
         "ref": REGISTRY_REF,
         "before_oid": before,

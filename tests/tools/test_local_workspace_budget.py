@@ -401,10 +401,12 @@ def test_packed_and_symbolic_branches_count_normally(
     assert report["cleanup_authorized"] is False
 
 
+@pytest.mark.parametrize("storage", [b"reftable\n", b"", b"files\nreftable\n"])
 def test_unverified_ref_storage_is_not_success(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    storage: bytes,
 ) -> None:
     from tools import local_workspace_budget as budget
 
@@ -415,7 +417,15 @@ def test_unverified_ref_storage_is_not_success(
 
     def read(args: Sequence[str], cwd: Path) -> bytes:
         if args[0] == "config":
-            return b"reftable\n"
+            assert tuple(args) == (
+                "config",
+                "--local",
+                "--default",
+                "files",
+                "--get",
+                "extensions.refStorage",
+            )
+            return storage
         return original_read(args, cwd)
 
     monkeypatch.setattr(budget, "_read", read)
@@ -423,3 +433,42 @@ def test_unverified_ref_storage_is_not_success(
     output = capsys.readouterr()
     assert not output.out
     assert "unsupported local Git ref storage" in output.err
+
+
+def test_loose_branch_drift_with_real_git_is_not_success(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools import local_workspace_budget as budget
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    original_read = budget._read
+    added = False
+
+    def read(args: Sequence[str], cwd: Path) -> bytes:
+        nonlocal added
+        if args == budget.BRANCHES and not added:
+            git(repo, "branch", "concurrent")
+            added = True
+        return original_read(args, cwd)
+
+    monkeypatch.setattr(budget, "_read", read)
+    assert main([], cwd=repo) == 2
+    assert added
+    output = capsys.readouterr()
+    assert not output.out
+    assert "loose local branches changed during observation" in output.err

@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 
-from trade_rl.artifacts.canonical import JsonValue, freeze_json_value, to_json_value
+from trade_rl.artifacts.canonical import (
+    JsonValue,
+    NonNativeMappingKeyError,
+    freeze_json_value,
+    to_json_value,
+)
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.contracts._common import contract_sha256
 from trade_rl.evaluation.experiments.errors import ContractViolationError
@@ -68,7 +73,16 @@ class ExperimentComparison:
         schema_version = self.schema_version
         if type(schema_version) is not str or schema_version != _COMPARISON_SCHEMA:
             raise ContractViolationError("unsupported ExperimentComparison schema")
-        payload = to_json_value(self.factor_effect)
+        try:
+            payload = to_json_value(self.factor_effect, require_native_keys=True)
+        except NonNativeMappingKeyError as error:
+            if error.root:
+                raise ContractViolationError(
+                    "factor_effect digest reference mismatch"
+                ) from error
+            raise ContractViolationError(
+                "factor_effect must contain native JSON strings"
+            ) from error
         if not isinstance(payload, dict):
             raise ContractViolationError("factor_effect must be a JSON object")
         if any(type(key) is not str for key in payload):

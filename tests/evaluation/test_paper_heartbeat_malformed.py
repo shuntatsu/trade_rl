@@ -1,6 +1,7 @@
 """Read-only malformed heartbeat regression tests on fabricated status files."""
 
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -235,3 +236,51 @@ def test_policy_accepts_zero_restart_delay_and_count():
     policy = watchdog.WatchdogPolicy(restart_delay_seconds=0, max_restarts=0)
     assert policy.restart_delay_seconds == 0
     assert policy.max_restarts == 0
+
+
+@pytest.mark.parametrize(
+    "field", ["poll_seconds", "restart_delay_seconds", "terminate_grace_seconds"]
+)
+@pytest.mark.parametrize("value", [math.nextafter(900.0, math.inf), 1e10, 5e307])
+def test_policy_refuses_out_of_domain_finite_os_waits(field, value):
+    assert math.isfinite(value) and value > 900
+    with pytest.raises(ValueError, match=field):
+        watchdog.WatchdogPolicy(**{field: value})
+
+
+@pytest.mark.parametrize(
+    "field", ["poll_seconds", "restart_delay_seconds", "terminate_grace_seconds"]
+)
+@pytest.mark.parametrize("value", [900, 900.0, 0.25])
+def test_policy_accepts_os_wait_boundary_without_coercion(field, value):
+    policy = watchdog.WatchdogPolicy(**{field: value})
+    assert getattr(policy, field) == value
+    assert type(getattr(policy, field)) is type(value)
+
+
+@pytest.mark.parametrize("value", [math.nextafter(900.0, math.inf), 901, 5e307])
+def test_supervisor_reader_refuses_out_of_domain_finite_poll(tmp_path, value):
+    original = _supervisor_bytes(tmp_path)
+    path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    malformed = json.loads(original)
+    malformed["poll_seconds"] = value
+    invalid = json.dumps(malformed).encode()
+    path.write_bytes(invalid)
+    try:
+        assert watchdog.read_supervisor_heartbeat(tmp_path, DIGEST) is None
+        assert path.read_bytes() == invalid
+    finally:
+        path.write_bytes(original)
+    _assert_supervisor_valid(tmp_path)
+
+
+@pytest.mark.parametrize("value", [900, 900.0])
+def test_supervisor_reader_accepts_poll_wait_boundary(tmp_path, value):
+    original = _supervisor_bytes(tmp_path)
+    path = tmp_path / watchdog.SUPERVISOR_HEARTBEAT_NAME
+    record = json.loads(original)
+    record["poll_seconds"] = value
+    path.write_text(json.dumps(record))
+    heartbeat = watchdog.read_supervisor_heartbeat(tmp_path, DIGEST)
+    assert heartbeat is not None
+    assert heartbeat.poll_seconds == 900.0

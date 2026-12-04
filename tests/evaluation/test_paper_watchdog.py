@@ -700,7 +700,8 @@ def test_restart_that_cannot_resume_inside_the_gap_limit_is_a_failure(sealed):
     assert result["outcome"] == "failed" and len(harness.children) == 1
     record = failure_of(root)
     assert record["error_type"] == "CollectorGapUnrecoverable"
-    assert record["projected_gap_seconds"] == 210
+    # 150 s elapsed + 2 s requested delay + 60 s launch margin.
+    assert record["projected_gap_seconds"] == 150 + 2 + 60
 
 
 def test_restart_loop_is_bounded(sealed):
@@ -1004,8 +1005,8 @@ def test_check_does_not_defer_for_a_dead_stopped_or_unbounded_supervisor(
     assert report["state"] == "failed_stale" and report["severity"] == "failed"
 
 
-@pytest.mark.parametrize("poll_token", ["1e400", "1e308"])
-def test_check_does_not_defer_for_nonfinite_supervisor_freshness(sealed, poll_token):
+@pytest.mark.parametrize("poll_token", ["1e400", "1e308", "5e307", "901"])
+def test_check_does_not_defer_for_unusable_supervisor_freshness(sealed, poll_token):
     root, digest = sealed
     launched = START + timedelta(seconds=200)
     now = launched + timedelta(seconds=100)
@@ -1488,3 +1489,316 @@ def test_a_genuinely_held_lock_is_reported_after_the_bounded_patience(
             sleep=lambda _s: None,
             monotonic=lambda: float(next(ticks)),
         )
+
+
+@pytest.mark.parametrize(
+    "field", ["poll_seconds", "restart_delay_seconds", "terminate_grace_seconds"]
+)
+def test_invalid_wait_policy_cannot_launch_or_write_status(sealed, field):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+    launches = []
+    events = []
+
+    def forbidden_launch():
+        launches.append(True)
+        pytest.fail("invalid wait reached child launch")
+
+    with pytest.raises(ValueError, match=field):
+        supervise_collector(
+            root,
+            protocol_sha256=digest,
+            launch=forbidden_launch,
+            policy=WatchdogPolicy(**{field: 5e307}),
+            clock=WallClock(START),
+            sleep=lambda _: pytest.fail("invalid wait reached sleep"),
+            publish=events.append,
+        )
+    assert launches == events == []
+    assert not (root / "collection-failure.json").exists()
+    assert not (root / "supervisor-heartbeat.json").exists()
+    assert journal_fingerprint(root) == before
+
+
+def test_restart_delay_is_included_in_frozen_gap_projection(sealed):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    def finishes(child, polls):
+        harness.beat(state="finished", last=harness.clock.value)
+        return 0
+
+    harness = Harness(root, digest, [dies, finishes])
+    harness.clock.value = START + timedelta(seconds=60)
+    sleeps = []
+    original_sleep = harness.clock.sleep
+
+    def observe_sleep(seconds):
+        sleeps.append(seconds)
+        original_sleep(seconds)
+
+    harness.clock.sleep = observe_sleep
+    result = harness.run(restart_margin_seconds=60, restart_delay_seconds=130)
+    assert result["outcome"] == "failed" and result["exit_code"] == 3
+    assert len(harness.children) == 1 and result["restarts"] == 0
+    assert sleeps == []
+    record = failure_of(root)
+    assert record["error_type"] == "CollectorGapUnrecoverable"
+    assert record["projected_gap_seconds"] == 60 + 130 + 60
+    assert read_supervisor_heartbeat(root, digest).state == "stopped"
+    assert journal_fingerprint(root) == before
+
+
+def test_restart_delay_and_margin_accept_exact_gap_boundary(sealed):
+    root, digest = sealed
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    def finishes(child, polls):
+        assert harness.clock.value == START + timedelta(seconds=120)
+        harness.beat(state="finished", last=harness.clock.value)
+        return 0
+
+    harness = Harness(root, digest, [dies, finishes])
+    harness.clock.value = START + timedelta(seconds=60)
+    result = harness.run(restart_margin_seconds=60, restart_delay_seconds=60)
+    assert result["outcome"] == "finished"
+    assert result["restarts"] == 1 and len(harness.children) == 2
+    assert not (root / "collection-failure.json").exists()
+
+
+@pytest.mark.parametrize("oversleep_seconds", [61, 121])
+@pytest.mark.parametrize("restart_delay", [0, 2])
+def test_relaunch_rechecks_gap_after_actual_restart_wait(
+    sealed, oversleep_seconds, restart_delay
+):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    def finishes(child, polls):
+        harness.beat(state="finished", last=harness.clock.value)
+        return 0
+
+    harness = Harness(root, digest, [dies, finishes])
+    harness.clock.value = START + timedelta(seconds=60)
+    sleeps = []
+
+    def oversleep(seconds):
+        sleeps.append(seconds)
+        harness.clock.value += timedelta(seconds=oversleep_seconds)
+
+    harness.clock.sleep = oversleep
+    result = harness.run(
+        restart_margin_seconds=60, restart_delay_seconds=restart_delay, max_restarts=1
+    )
+    assert result["outcome"] == "failed" and result["exit_code"] == 3
+    assert len(harness.children) == 1 and sleeps == [restart_delay]
+    assert result["restarts"] == 1
+    assert [e["event"] for e in harness.events].count("restarting") == 1
+    record = failure_of(root)
+    assert record["error_type"] == "CollectorGapUnrecoverable"
+    assert record["projected_gap_seconds"] == 60 + oversleep_seconds + 60
+    assert read_supervisor_heartbeat(root, digest).state == "stopped"
+    assert journal_fingerprint(root) == before
+
+
+def _change_control_after_wait(root, digest, control_state, at):
+    if control_state == "unreadable":
+        (root / "collection-control.sqlite").write_bytes(b"not sqlite" * 50)
+    elif control_state == "incomplete":
+        control = CollectionControl(root, digest)
+        try:
+            control.begin(at)
+        finally:
+            control.close()
+
+
+@pytest.mark.parametrize("intervening", ["failure", "terminal", "live_lock"])
+@pytest.mark.parametrize("control_state", ["clean", "incomplete", "unreadable"])
+def test_restart_recheck_preserves_intervening_authority(
+    sealed, intervening, control_state
+):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    harness = Harness(root, digest, [dies])
+    harness.clock.value = START + timedelta(seconds=60)
+    status_after_other = []
+    marker_after_other = []
+    locks = []
+
+    def oversleep(seconds):
+        assert seconds == 2
+        harness.clock.value += timedelta(seconds=121)
+        _change_control_after_wait(root, digest, control_state, harness.clock.value)
+        if intervening == "failure":
+            assert (
+                write_collection_failure(
+                    root,
+                    protocol_sha256=digest,
+                    error_type="InterveningFailure",
+                    error="synthetic preserved first cause",
+                )
+                is not None
+            )
+            marker_after_other.append((root / "collection-failure.json").read_bytes())
+        elif intervening == "terminal":
+            harness.beat(state="finished", last=harness.clock.value)
+        else:
+            locks.append(lock_module.acquire_collector_lock(root))
+            supervisor_beat(
+                root,
+                digest,
+                pid=777,
+                at=harness.clock.value,
+                child_launched_at=harness.clock.value,
+            )
+            status_after_other.append((root / "supervisor-heartbeat.json").read_bytes())
+
+    harness.clock.sleep = oversleep
+    try:
+        result = harness.run(
+            restart_margin_seconds=60, restart_delay_seconds=2, max_restarts=1
+        )
+    finally:
+        for owner in locks:
+            owner.close()
+    assert len(harness.children) == 1
+    assert result["restarts"] == 1
+    assert [e["event"] for e in harness.events].count("restarting") == 1
+    assert journal_fingerprint(root) == before
+    if intervening == "failure":
+        assert result["outcome"] == "halted"
+        assert (root / "collection-failure.json").read_bytes() == marker_after_other[0]
+    elif intervening == "terminal":
+        assert result["outcome"] == "already_terminal"
+        assert not (root / "collection-failure.json").exists()
+    else:
+        assert result["outcome"] == "lock_contention" and result["exit_code"] == 4
+        assert not (root / "collection-failure.json").exists()
+        assert (root / "supervisor-heartbeat.json").read_bytes() == status_after_other[
+            0
+        ]
+
+
+@pytest.mark.parametrize("control_state", ["incomplete", "unreadable"])
+@pytest.mark.parametrize("actual_wait_seconds", [2, 121])
+def test_restart_rechecks_control_after_wait(
+    sealed, control_state, actual_wait_seconds
+):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    def finishes(child, polls):
+        harness.beat(state="finished", last=harness.clock.value)
+        return 0
+
+    harness = Harness(root, digest, [dies, finishes])
+    harness.clock.value = START + timedelta(seconds=60)
+
+    def another_incomplete_cycle(seconds):
+        assert seconds == 2
+        harness.clock.value += timedelta(seconds=actual_wait_seconds)
+        _change_control_after_wait(root, digest, control_state, harness.clock.value)
+
+    harness.clock.sleep = another_incomplete_cycle
+    result = harness.run(
+        restart_margin_seconds=60, restart_delay_seconds=2, max_restarts=1
+    )
+    assert result["outcome"] == "failed" and result["exit_code"] == 3
+    assert len(harness.children) == 1 and result["restarts"] == 1
+    expected = (
+        "CollectorControlUnreadable"
+        if control_state == "unreadable"
+        else "CollectorDiedMidCycle"
+    )
+    assert failure_of(root)["error_type"] == expected
+    if control_state == "incomplete":
+        assert has_incomplete_cycle(root)
+    assert read_supervisor_heartbeat(root, digest).state == "stopped"
+    assert journal_fingerprint(root) == before
+
+
+@pytest.mark.parametrize("restart_delay", [0, 2])
+def test_relaunch_includes_elapsed_time_of_postwait_control_read(
+    sealed, monkeypatch, restart_delay
+):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    def finishes(child, polls):
+        harness.beat(state="finished", last=harness.clock.value)
+        return 0
+
+    harness = Harness(root, digest, [dies, finishes])
+    harness.clock.value = START + timedelta(seconds=60)
+    real_check = watchdog.has_incomplete_cycle
+    calls = []
+
+    def slow_second_check(path):
+        calls.append(path)
+        result = real_check(path)
+        if len(calls) == 2:
+            # 60 elapsed + requested delay + control read + 60 margin = 181.
+            harness.clock.value += timedelta(seconds=61 - restart_delay)
+        return result
+
+    monkeypatch.setattr(watchdog, "has_incomplete_cycle", slow_second_check)
+    result = harness.run(
+        restart_margin_seconds=60, restart_delay_seconds=restart_delay, max_restarts=1
+    )
+    assert calls == [root, root]
+    assert len(harness.children) == 1 and result["restarts"] == 1
+    assert result["outcome"] == "failed" and result["exit_code"] == 3
+    record = failure_of(root)
+    assert record["error_type"] == "CollectorGapUnrecoverable"
+    assert (
+        record["projected_gap_seconds"]
+        == 60 + restart_delay + (61 - restart_delay) + 60
+    )
+    assert read_supervisor_heartbeat(root, digest).state == "stopped"
+    assert journal_fingerprint(root) == before
+
+
+def test_zero_restart_budget_refuses_before_wait_and_does_not_count_attempt(sealed):
+    root, digest = sealed
+    before = journal_fingerprint(root)
+
+    def dies(child, polls):
+        harness.beat(last=START)
+        return -9
+
+    harness = Harness(root, digest, [dies])
+    harness.clock.value = START + timedelta(seconds=60)
+    harness.clock.sleep = lambda _: pytest.fail("exhausted restart budget reached wait")
+    result = harness.run(
+        restart_margin_seconds=60, restart_delay_seconds=2, max_restarts=0
+    )
+    assert result["outcome"] == "failed" and result["exit_code"] == 3
+    assert len(harness.children) == 1 and result["restarts"] == 0
+    assert failure_of(root)["error_type"] == "CollectorRestartLimit"
+    assert [e["event"] for e in harness.events].count("restarting") == 0
+    assert read_supervisor_heartbeat(root, digest).state == "stopped"
+    assert journal_fingerprint(root) == before

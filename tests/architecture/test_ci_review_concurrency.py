@@ -59,7 +59,6 @@ def test_review_triggers_and_required_gate_roster_are_preserved() -> None:
         "Fast Push",
         "Lean Core",
         "PPO Runtime",
-        "Human Guide",
         "Market Store PostgreSQL",
         "PR Software Verification",
         "Generic Independent Research Review",
@@ -72,7 +71,7 @@ def _software_gate() -> str:
     gate = text.split("  pr-software-verification:\n", 1)[1].split(
         "  independent-review:\n", 1
     )[0]
-    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert "needs: [core, ppo-runtime, market-store]" in gate
     assert (
         "if: always() && github.event_name == 'pull_request' "
         "&& github.event.pull_request.base.ref == 'main'"
@@ -84,27 +83,23 @@ def _software_gate() -> str:
     )[0]
 
 
-def test_pr_software_gate_requires_all_four_job_results_without_exceptions() -> None:
+def test_pr_software_gate_requires_all_three_job_results_without_exceptions() -> None:
     env, run = _software_gate().split("        run: |\n", 1)
     assert textwrap.dedent(env).splitlines() == [
         "env:",
         "  CORE_RESULT: ${{ needs.core.result }}",
         "  PPO_RESULT: ${{ needs.ppo-runtime.result }}",
-        "  GUIDE_RESULT: ${{ needs.guide.result }}",
         "  MARKET_STORE_RESULT: ${{ needs.market-store.result }}",
     ]
     assert textwrap.dedent(run).strip().splitlines() == [
         "set -euo pipefail",
         'test "$CORE_RESULT" = "success"',
         'test "$PPO_RESULT" = "success"',
-        'test "$GUIDE_RESULT" = "success"',
         'test "$MARKET_STORE_RESULT" = "success"',
     ]
 
 
-@pytest.mark.parametrize(
-    "lane", ["CORE_RESULT", "PPO_RESULT", "GUIDE_RESULT", "MARKET_STORE_RESULT"]
-)
+@pytest.mark.parametrize("lane", ["CORE_RESULT", "PPO_RESULT", "MARKET_STORE_RESULT"])
 @pytest.mark.parametrize("bad_result", ["failure", "cancelled", "skipped", "", None])
 def test_pr_software_gate_refuses_incomplete_lanes(
     lane: str, bad_result: str | None
@@ -114,7 +109,6 @@ def test_pr_software_gate_refuses_incomplete_lanes(
         **os.environ,
         "CORE_RESULT": "success",
         "PPO_RESULT": "success",
-        "GUIDE_RESULT": "success",
         "MARKET_STORE_RESULT": "success",
     }
     good = subprocess.run(["bash", "-c", run], env=env, check=False)
@@ -146,3 +140,31 @@ def test_review_event_runs_only_review_validation_on_exact_head() -> None:
     assert 'elif [ "$OUTCOME" = "PENDING" ]; then' in review
     assert "uv sync" not in review
     assert "pytest" not in review
+
+
+@pytest.mark.parametrize(
+    "lane", ["FAST_RESULT", "CORE_RESULT", "PPO_RESULT", "MARKET_STORE_RESULT"]
+)
+@pytest.mark.parametrize("bad_result", ["failure", "cancelled", "skipped", "", None])
+def test_integrated_gate_refuses_incomplete_lanes(lane, bad_result) -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    gate = text.split("  main-integrated-software-verification:\n", 1)[1].split(
+        "  pr-software-verification:\n", 1
+    )[0]
+    assert "needs: [fast, core, ppo-runtime, market-store]" in gate
+    run = textwrap.dedent(
+        gate.split("        run: |\n", 1)[1].split("\n  # Full software", 1)[0]
+    )
+    env = {
+        **os.environ,
+        "FAST_RESULT": "success",
+        "CORE_RESULT": "success",
+        "PPO_RESULT": "success",
+        "MARKET_STORE_RESULT": "success",
+    }
+    assert subprocess.run(["bash", "-c", run], env=env, check=False).returncode == 0
+    if bad_result is None:
+        del env[lane]
+    else:
+        env[lane] = bad_result
+    assert subprocess.run(["bash", "-c", run], env=env, check=False).returncode != 0

@@ -371,69 +371,6 @@ jobs:
           PY
 
 
-  guide:
-    name: Human Guide
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
-    runs-on: ubuntu-24.04
-    env:
-      GUIDE_SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - name: Checkout exact head
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: "24.21.0"
-          cache: npm
-          cache-dependency-path: guide/package-lock.json
-
-      - name: Install Guide dependencies
-        working-directory: guide
-        run: npm ci
-
-      - name: Guide source contract
-        working-directory: guide
-        run: npm run source-check
-
-      - name: Guide lint
-        working-directory: guide
-        run: npm run lint
-
-      - name: Guide typecheck
-        working-directory: guide
-        run: npm run typecheck
-
-      - name: Guide unit tests
-        working-directory: guide
-        run: npm run test
-
-      - name: Guide build
-        working-directory: guide
-        run: npm run build
-
-      - name: Install Chromium
-        working-directory: guide
-        run: npx playwright install --with-deps chromium
-
-      - name: Browser UX and accessibility
-        working-directory: guide
-        run: npm run e2e
-
-      - name: Upload Guide browser evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: human-guide-browser-${{ github.run_id }}
-          path: |
-            guide/test-results/
-            guide/playwright-report/
-          if-no-files-found: ignore
-          retention-days: 14
-
   market-store:
     name: Market Store PostgreSQL
     if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
@@ -495,7 +432,7 @@ jobs:
   # reviewed PR head and final merge tree differ because the target advanced.
   main-integrated-software-verification:
     name: Main Integrated Software Verification
-    needs: [fast, core, ppo-runtime, guide, market-store]
+    needs: [fast, core, ppo-runtime, market-store]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions: {}
@@ -505,20 +442,18 @@ jobs:
           FAST_RESULT: ${{ needs.fast.result }}
           CORE_RESULT: ${{ needs.core.result }}
           PPO_RESULT: ${{ needs.ppo-runtime.result }}
-          GUIDE_RESULT: ${{ needs.guide.result }}
           MARKET_STORE_RESULT: ${{ needs.market-store.result }}
         run: |
           set -euo pipefail
           test "$FAST_RESULT" = "success"
           test "$CORE_RESULT" = "success"
           test "$PPO_RESULT" = "success"
-          test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
   # Full software checks run once per PR head, independently of review events.
   pr-software-verification:
     name: PR Software Verification
-    needs: [core, ppo-runtime, guide, market-store]
+    needs: [core, ppo-runtime, market-store]
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     permissions: {}
@@ -527,13 +462,11 @@ jobs:
         env:
           CORE_RESULT: ${{ needs.core.result }}
           PPO_RESULT: ${{ needs.ppo-runtime.result }}
-          GUIDE_RESULT: ${{ needs.guide.result }}
           MARKET_STORE_RESULT: ${{ needs.market-store.result }}
         run: |
           set -euo pipefail
           test "$CORE_RESULT" = "success"
           test "$PPO_RESULT" = "success"
-          test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
   # Review edits and submissions refresh only the exact-head review decision.

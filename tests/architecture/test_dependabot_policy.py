@@ -31,7 +31,7 @@ def _ecosystem_sections(source: str | None = None) -> dict[str, str]:
             raise AssertionError(f"noncanonical update layout: {line}")
     matches = list(ECOSYSTEM_PATTERN.finditer(source))
     names = [match.group(1) for match in matches]
-    assert names == ["github-actions", "uv", "npm", "docker-compose"]
+    assert names == ["github-actions", "uv", "docker-compose"]
     sections: dict[str, str] = {}
     for index, match in enumerate(matches):
         start = match.end()
@@ -86,7 +86,6 @@ def test_update_roster_and_weekly_review_limits() -> None:
     expected = {
         "github-actions": ("/", 5),
         "uv": ("/", 0),
-        "npm": ("/guide", 2),
         "docker-compose": ("/deploy/market-store", 1),
     }
     for ecosystem, (directory, limit) in expected.items():
@@ -94,7 +93,6 @@ def test_update_roster_and_weekly_review_limits() -> None:
         _require_update_scope(section, directory, limit)
 
     assert (ROOT / "uv.lock").is_file()
-    assert (ROOT / "guide" / "package-lock.json").is_file()
     assert (ROOT / "deploy" / "market-store" / "compose.yml").is_file()
 
 
@@ -156,16 +154,16 @@ def test_update_roster_refuses_hidden_entries(suffix: str) -> None:
     ("original", "replacement"),
     [
         (
-            '    directory: "/guide"',
-            '    # directory: "/guide"\n    directory: "/other"',
+            '    directory: "/deploy/market-store"',
+            '    # directory: "/deploy/market-store"\n    directory: "/other"',
         ),
         (
-            '    directory: "/guide"',
-            '    directory: "/other"\n    ignored:\n      directory: "/guide"',
+            '    directory: "/deploy/market-store"',
+            '    directory: "/other"\n    ignored:\n      directory: "/deploy/market-store"',
         ),
         (
-            '    directory: "/guide"',
-            '    directory: "/guide"\n    "directory": "/other"',
+            '    directory: "/deploy/market-store"',
+            '    directory: "/deploy/market-store"\n    "directory": "/other"',
         ),
         (
             '      interval: "weekly"',
@@ -197,11 +195,11 @@ def test_update_roster_refuses_hidden_entries(suffix: str) -> None:
 def test_update_scope_refuses_directory_and_schedule_decoys(
     original: str, replacement: str
 ) -> None:
-    section = _ecosystem_sections()["npm"]
+    section = _ecosystem_sections()["docker-compose"]
     assert section.count(original) == 1
     changed = section.replace(original, replacement, 1)
     with pytest.raises(AssertionError):
-        _require_update_scope(changed, "/guide", 2)
+        _require_update_scope(changed, "/deploy/market-store", 1)
 
 
 def _direct_block(section: str, key: str) -> tuple[str, ...]:
@@ -275,17 +273,6 @@ def test_python_lockfile_only_recipe_is_retained_for_reenable() -> None:
     )
 
 
-def test_guide_runtime_and_build_updates_remain_separate() -> None:
-    _require_update_recipe(
-        _ecosystem_sections()["npm"],
-        strategy="increase-if-necessary",
-        groups=(
-            ("guide-runtime-minor-patch", "production"),
-            ("guide-dev-minor-patch", "development"),
-        ),
-    )
-
-
 def test_market_store_updates_reject_major_without_automatic_deploy() -> None:
     _require_update_recipe(
         _ecosystem_sections()["docker-compose"], strategy=None, groups=()
@@ -341,19 +328,9 @@ def test_locked_advisory_monitor_is_read_only_and_separate_from_updater() -> Non
             '    # versioning-strategy: "lockfile-only"\n    versioning-strategy: "increase"',
         ),
         (
-            "npm",
-            '    versioning-strategy: "increase-if-necessary"',
-            '    versioning-strategy: "increase"\n    # versioning-strategy: "increase-if-necessary"',
-        ),
-        (
             "uv",
             '    versioning-strategy: "lockfile-only"',
             '    versioning-strategy: "increase"\n    decoy:\n      versioning-strategy: "lockfile-only"',
-        ),
-        (
-            "npm",
-            '    versioning-strategy: "increase-if-necessary"',
-            '    versioning-strategy: "increase-if-necessary"\n    "versioning-strategy": "increase"',
         ),
         (
             "uv",
@@ -361,22 +338,7 @@ def test_locked_advisory_monitor_is_read_only_and_separate_from_updater() -> Non
             '        # applies-to: "version-updates"\n        applies-to: "security-updates"',
         ),
         (
-            "npm",
-            "      guide-runtime-minor-patch:",
-            "      # guide-runtime-minor-patch:\n      other-group:",
-        ),
-        (
-            "npm",
-            '        dependency-type: "production"',
-            '        # dependency-type: "production"\n        dependency-type: "development-other"',
-        ),
-        (
             "uv",
-            '          - "minor"\n          - "patch"',
-            '          - "minor"\n          - "patch"\n          - "major"',
-        ),
-        (
-            "npm",
             '          - "minor"\n          - "patch"',
             '          - "minor"\n          - "patch"\n          - "major"',
         ),
@@ -409,7 +371,6 @@ def test_update_recipe_refuses_decoy_or_broadened_policy(
     monkeypatch.setitem(globals(), "MANIFEST", manifest)
     check = {
         "uv": test_python_lockfile_only_recipe_is_retained_for_reenable,
-        "npm": test_guide_runtime_and_build_updates_remain_separate,
         "docker-compose": test_market_store_updates_reject_major_without_automatic_deploy,
     }[ecosystem]
     with pytest.raises(AssertionError):

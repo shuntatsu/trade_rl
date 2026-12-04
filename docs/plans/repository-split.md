@@ -59,7 +59,6 @@ trade_rl/
 │   ├── architecture/        # common contracts only
 │   ├── specs/               # active core changes only
 │   └── plans/               # active core migrations only
-├── guide/                   # non-authoritative platform guide
 ├── deploy/                  # existing operational integration, initially retained
 ├── report/                  # existing immutable evidence, not new research output
 ├── LICENSE
@@ -167,7 +166,7 @@ artifact identity、`forward_study` / `forward_acquisition` の現行消費記�
 paper運用、training/inferenceの共有部品は初期移行から除外する。
 研究固有部分と共通authorityが混在するものは個別の責務分離PRを先行させる。
 現行 `tests/architecture/` は現在のpath/APIを検証しているため、物理移動時に
-実装とテスト・docs・Guide・package-data・CI・source pinを同時に更新する。
+実装とテスト・docs・package-data・CI・source pinを同時に更新する。
 テストを削除/緩和して移行を成立させない。
 
 ## 最初の移行パイロット
@@ -324,7 +323,7 @@ core mainを研究PRの都合で直接変更せず、reviewer/CI結果の適用s
 研究docsの入口ではstudyごとの状態、仮説、固定protocol、判定、限界、次gateへ案内する。
 研究の進捗はIssue/PR、実験の生記録はimmutable artifact、現行判断は研究repoの
 current-statusとし、同じ内容を両repoへ複製しない。分離途中は旧statusを正本のまま維持し、
-移行した研究だけを明示的に参照先変更する。既存Guideの参照とfingerprintを検査する。
+移行した研究だけを明示的に参照先変更する。正本docsの参照とsource契約を検査する。
 
 既存の `report/` のpacket、provenance、registry、negative/invalid result、source-bound
 evidenceは改変しない。旧repoのexact Git commit/pathを参照可能なまま保持し、
@@ -345,13 +344,13 @@ closed study stop ruleは別repoに移しただけでは更新できない。新
    source/path/digestが変わる場合は新しいidentityを記録する。旧経済結果は読替えない。
 3. **連携とcutover**: core wheelの検証、研究CI、研究側auth/registry/保存先を
    実環境でreadback。旧runner停止と新runnerへの一度限りの委譲を確認し、
-   開いているPR、review、automation、CLI、docs、Guide、package resourcesを追跡する。
+   開いているPR、review、automation、CLI、docs、package resourcesを追跡する。
 4. **既存研究の移行**: 進行中の研究、封印済み研究、閉じた研究を区別し、
    依存の少ない研究群から一群ずつ移植する。閉じた研究は再評価せず、
    旧exact-sourceへの参照だけでもよい。混在するcore責務は先に分離する。
 5. **基盤の整理**: 外部research packageのimport・replay・artifact readbackと
    coreの公開consumer/CIが全て通ってから、移行済みsourceのみ削除する。
-   書換えなしの履歴参照、old checkpoint compatibility、license、docs/Guide更新を確認。
+   書換えなしの履歴参照、old checkpoint compatibility、license、docs更新を確認。
    path維持だけのforwarding shimを恒久化しない。公開契約を外す場合はversioned
    migrationとconsumer更新を同一目的PRで行う。
 

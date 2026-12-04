@@ -878,9 +878,12 @@ def apply_merged_retirement(
 ) -> tuple[str, ...]:
     """Delete only exact, revalidated integrated PR main ancestors using atomic SHA leases.
 
-    Before *each* batch a fresh PR, workflow and branch inventory must still
-    authorize every candidate. After each batch every removed ref is read back.
-    A stale snapshot aborts rather than applying an old authorization.
+    Before *each* batch the observed PR, workflow and branch inventory must
+    still authorize every candidate. After each batch every removed ref is
+    read back. Observed mismatches stop further work. The atomic push leases
+    only the deleted refs, not main, protection or new PR/workflow references.
+    Stale REST observations or drift after the final read can be detected
+    only after deletion; a readback failure does not prove no ref was removed.
     """
 
     if api._repository != "shuntatsu/trade_rl" or default_branch != "main":

@@ -253,17 +253,141 @@ def test_forged_result_schema_cannot_claim_shared_cash_support() -> None:
     assert not supports_shared_cash_result_schema(schema)
 
 
-def test_direct_run_coverage_rejects_forged_result_schema(tmp_path: Path) -> None:
+class _PlainResultSchemaAlias(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        _ForgedResultSchema("lean_candidate_result_v11"),
+        _PlainResultSchemaAlias("lean_candidate_result_v10"),
+    ],
+)
+def test_direct_run_coverage_rejects_forged_result_schema(
+    tmp_path: Path, schema: str
+) -> None:
     artifact = publish_candidate_run(tmp_path / "run", _result(), _provenance())
     loaded = load_candidate_run_artifact(artifact.root)
     assert loaded.has_verified_full_evaluation_coverage
     summary = dict(loaded.summary)
-    summary["schema_version"] = _ForgedResultSchema("lean_candidate_result_v11")
-    direct = LoadedCandidateRun(
-        root=loaded.root,
-        summary=summary,
-        returns=loaded.returns,
-        provenance=loaded.provenance,
+    summary["schema_version"] = schema
+    # A forged schema must never become a valid frozen owner. Earlier
+    # rejection is stronger than constructing a run with coverage False.
+    with pytest.raises(ValueError, match="native strings"):
+        LoadedCandidateRun(
+            root=loaded.root,
+            summary=summary,
+            returns=loaded.returns,
+            provenance=loaded.provenance,
+        )
+
+
+class _MutableRowText(str):
+    def __new__(cls, wire):
+        item = super().__new__(cls, wire)
+        item.claim = wire
+        return item
+
+    def __eq__(self, other):
+        return self.claim == other
+
+    def __ne__(self, other):
+        return self.claim != other
+
+    __hash__ = str.__hash__
+
+
+class _NativeWireTextAlias(str):
+    def __str__(self):
+        raise AssertionError("alias conversion must not run")
+
+
+def _direct_native_candidate_parts():
+    return {
+        "schema_version": "lean_candidate_result_v10",
+        "symbols": ["SYNTH"],
+        "by_symbol": [
+            {
+                "symbol": "SYNTH",
+                "symbol_index": 0,
+                "strategies": [
+                    {"name": "control", "return_key": "k", "metrics": {"n_periods": 1}}
+                ],
+            }
+        ],
+        "evaluation": {"expected_periods": 1},
+    }
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "schema",
+        "row-symbol",
+        "symbol-roster",
+        "strategy-name",
+        "return-key",
+        "provenance",
+        "summary-key",
+        "provenance-key",
+        "returns-key",
+    ],
+)
+def test_direct_candidate_rejects_text_aliases_before_ownership(tmp_path, location):
+    summary = _direct_native_candidate_parts()
+    returns = {"k": np.array([0.0])}
+    provenance = {"source": {"name": "wire"}}
+    native = LoadedCandidateRun(
+        root=tmp_path, summary=summary, returns=returns, provenance=provenance
     )
-    assert type(direct.summary["schema_version"]) is _ForgedResultSchema
-    assert not direct.has_verified_full_evaluation_coverage
+    assert native.has_verified_full_evaluation_coverage
+    native_digest = native.artifact_digest
+    alias = _MutableRowText("WRONG")
+    if location == "schema":
+        summary["schema_version"] = _NativeWireTextAlias("lean_candidate_result_v10")
+    elif location == "row-symbol":
+        summary["by_symbol"][0]["symbol"] = alias
+    elif location == "symbol-roster":
+        summary["symbols"][0] = _NativeWireTextAlias("SYNTH")
+    elif location == "strategy-name":
+        summary["by_symbol"][0]["strategies"][0]["name"] = _NativeWireTextAlias(
+            "control"
+        )
+    elif location == "return-key":
+        summary["by_symbol"][0]["strategies"][0]["return_key"] = _NativeWireTextAlias(
+            "k"
+        )
+    elif location == "provenance":
+        provenance["source"]["name"] = _NativeWireTextAlias("wire")
+    elif location == "summary-key":
+        summary[_NativeWireTextAlias("extra")] = "native"
+    elif location == "provenance-key":
+        provenance["source"] = {_NativeWireTextAlias("name"): "wire"}
+    else:
+        returns = {_NativeWireTextAlias("k"): np.array([0.0])}
+    with pytest.raises(ValueError, match="native strings"):
+        LoadedCandidateRun(
+            root=tmp_path, summary=summary, returns=returns, provenance=provenance
+        )
+    # The independent valid owner is still detached from source edits.
+    assert type(native.summary["schema_version"]) is str
+    assert type(native.summary["by_symbol"][0]["symbol"]) is str
+    assert native.summary["by_symbol"][0]["symbol"] == "SYNTH"
+    assert type(native.provenance["source"]["name"]) is str
+    assert all(type(key) is str for key in native.returns)
+    assert native.has_verified_full_evaluation_coverage
+    assert native.artifact_digest == native_digest
+
+
+def test_direct_candidate_coverage_rejects_native_unknown_schema(tmp_path):
+    summary = _direct_native_candidate_parts()
+    summary["schema_version"] = "lean_candidate_result_v11"
+    run = LoadedCandidateRun(
+        root=tmp_path,
+        summary=summary,
+        returns={"k": np.array([0.0])},
+        provenance={},
+    )
+    assert type(run.summary["schema_version"]) is str
+    assert not run.has_verified_full_evaluation_coverage

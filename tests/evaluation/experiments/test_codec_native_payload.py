@@ -509,3 +509,30 @@ def test_decoded_deep_evidence_has_integrity_error(reader, kind):
             ).analysis_digest
             == valid_binding["analysis_digest"]
         )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [float("nan"), float("inf"), float("-inf"), "\ud800", {"\udfff": "value"}],
+)
+def test_analysis_binding_rejects_unserializable_native_json(bad):
+    payload = _binding_payload()
+    payload["analysis"]["nested"] = {"values": [bad]}
+    original_digests = (
+        payload["analysis_digest"],
+        payload["analysis"]["analysis_digest"],
+    )
+    with pytest.raises(
+        ArtifactIntegrityError, match="analysis binding contains invalid canonical JSON"
+    ) as caught:
+        codec._analysis_binding_from_payload(
+            payload, expected_evidence_fingerprint="a" * 64
+        )
+    expected = ValueError if type(bad) is float else UnicodeEncodeError
+    assert type(caught.value.__cause__) is expected
+    # A failed read must not rewrite the caller's binding or digest.
+    assert payload["analysis"]["nested"]["values"][0] is bad
+    assert (
+        payload["analysis_digest"],
+        payload["analysis"]["analysis_digest"],
+    ) == original_digests

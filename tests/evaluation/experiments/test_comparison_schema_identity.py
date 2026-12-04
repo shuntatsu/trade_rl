@@ -494,13 +494,15 @@ def test_native_dataclass_and_mapping_proxy_preserve_identity() -> None:
     assert _comparison_from_payload(comparison.to_payload()).digest == comparison.digest
 
 
-@pytest.mark.parametrize("bad", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude00"])
 @pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("reader", [False, True])
-def test_comparison_rejects_invalid_utf8_factor_effect(bad, as_key, reader):
+def test_comparison_rejects_invalid_utf8_factor_effect(bad, as_key, nested, reader):
     comparison = _comparison()
-    nested = {bad: "value"} if as_key else {"value": bad}
-    effect = {"nested": [nested], "analysis_digest": comparison.factor_effect_digest}
+    invalid = {bad: "value"} if as_key else {"value": bad}
+    body = {"nested": [invalid]} if nested else invalid
+    effect = {**body, "analysis_digest": comparison.factor_effect_digest}
     if reader:
         payload = comparison.to_payload()
         payload["factor_effect"] = effect
@@ -508,24 +510,62 @@ def test_comparison_rejects_invalid_utf8_factor_effect(bad, as_key, reader):
             ArtifactIntegrityError, match="comparison.json violates"
         ) as error:
             _comparison_from_payload(payload)
-        assert isinstance(error.value.__cause__, ContractViolationError)
+        cause = error.value.__cause__
+        assert type(cause) is ContractViolationError
+        assert str(cause) == "factor_effect must be valid UTF-8"
+        assert type(cause.__cause__) is UnicodeEncodeError
     else:
         with pytest.raises(
             ContractViolationError, match="factor_effect must be valid UTF-8"
-        ):
+        ) as error:
             replace(comparison, factor_effect=effect)
+        assert type(error.value.__cause__) is UnicodeEncodeError
 
 
-def test_comparison_unicode_factor_effect_preserves_identity():
-    body = {"日本語": ["e\u0301", "\U0001f680", ""]}
+@pytest.mark.parametrize("wrap", [MappingProxyType, _FactorContainer])
+@pytest.mark.parametrize("as_key", [False, True])
+def test_direct_comparison_rejects_invalid_utf8_in_canonical_container(wrap, as_key):
+    comparison = _comparison()
+    invalid = {"\ud800": "value"} if as_key else {"value": "\udfff"}
+    effect = {
+        "nested": wrap(invalid),
+        "analysis_digest": comparison.factor_effect_digest,
+    }
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must be valid UTF-8"
+    ) as error:
+        replace(comparison, factor_effect=effect)
+    assert type(error.value.__cause__) is UnicodeEncodeError
+
+
+def test_comparison_unicode_factor_effect_preserves_identity(tmp_path):
+    body = {"日本語": ["é", "e\u0301", "\U0001f680", ""]}
     expected = json.dumps(
-        body, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
+        body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     digest = sha256(expected).hexdigest()
-    result = replace(
-        _comparison(),
-        factor_effect_digest=digest,
-        factor_effect={**body, "analysis_digest": digest},
+    comparison = _comparison()
+    effect = {**body, "analysis_digest": digest}
+    expected_payload = {
+        **comparison.to_payload(),
+        "factor_effect_digest": digest,
+        "factor_effect": effect,
+    }
+    expected_wire = json.dumps(
+        expected_payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    result = replace(comparison, factor_effect_digest=digest, factor_effect=effect)
+    assert result.to_payload() == expected_payload
+    assert result.digest == sha256(expected_wire).hexdigest()
+    wire_path = tmp_path / "comparison.json"
+    wire_path.write_bytes(expected_wire)
+    restored = _comparison_from_payload(
+        json.loads(wire_path.read_text(encoding="utf-8"))
     )
-    assert _comparison_from_payload(result.to_payload()).digest == result.digest
-    assert result.factor_effect_digest == digest
+    assert restored.to_payload() == expected_payload
+    assert restored.digest == result.digest
+    assert restored.factor_effect_digest == result.factor_effect_digest == digest

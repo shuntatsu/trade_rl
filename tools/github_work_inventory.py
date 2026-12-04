@@ -259,6 +259,16 @@ class GitHubWorkApi:
         payload = _mapping(
             self._reader._request_json("GET", f"compare/{head}...{main}"), "compare"
         )
+        url = payload.get("url")
+        expected_url = (
+            f"https://api.github.com/repos/{self.repository}/compare/{head}...{main}"
+        )
+        if (
+            type(url) is not str
+            or not url.isascii()
+            or url.casefold() != expected_url.casefold()
+        ):
+            raise ValueError("compare URL differs from requested repository and SHAs")
         relation = classify_ancestry(payload)
         base = _sha(
             _mapping(payload.get("base_commit"), "compare base commit").get("sha"),

@@ -130,6 +130,7 @@ def test_live_adapter_compare_uses_head_to_main_direction(
             "behind_by": 13,
             "base_commit": {"sha": "c" * 40},
             "merge_base_commit": {"sha": "a" * 40},
+            "url": f"https://api.github.com/repos/owner/repo/{suffix}",
         }
 
     monkeypatch.setattr(api._reader, "_request_json", fake_request)
@@ -971,6 +972,7 @@ def test_inventory_rejects_foreign_url_identity_before_request(
                 "behind_by": 1,
                 "base_commit": {"sha": "a" * 40},
                 "merge_base_commit": {"sha": "b" * 40},
+                "url": f"https://api.github.com/repos/owner/repo/{suffix}",
             }
         return []
 
@@ -1650,6 +1652,7 @@ def test_compare_adapter_rejects_unbound_or_inconsistent_response(
         "status": status,
         "ahead_by": ahead,
         "behind_by": behind,
+        "url": f"https://api.github.com/repos/owner/repo/compare/{head * 40}...{main * 40}",
     }
     if base is not None:
         payload["base_commit"] = {"sha": base * 40}
@@ -1686,6 +1689,55 @@ def test_compare_adapter_accepts_bound_consistent_response(
         "behind_by": behind,
         "base_commit": {"sha": head * 40},
         "merge_base_commit": {"sha": merge_base * 40},
+        "url": f"https://api.github.com/repos/Owner/Repo/compare/{head * 40}...{main * 40}",
     }
     monkeypatch.setattr(api._reader, "_request_json", lambda *_: payload)
     assert api.compare_head_to_main(head * 40, main * 40) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "ahead", "behind", "merge_base"),
+    [("ahead", 2, 0, "a"), ("diverged", 2, 3, "d")],
+)
+@pytest.mark.parametrize("wrong_url", [None, "wrong_main", "wrong_repo"])
+def test_compare_adapter_rejects_wrong_comparison_url(
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    ahead: int,
+    behind: int,
+    merge_base: str,
+    wrong_url: str | None,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    payload = {
+        "status": status,
+        "ahead_by": ahead,
+        "behind_by": behind,
+        "base_commit": {"sha": "a" * 40},
+        "merge_base_commit": {"sha": merge_base * 40},
+        "url": {
+            None: None,
+            "wrong_main": f"https://api.github.com/repos/owner/repo/compare/{'a' * 40}...{'c' * 40}",
+            "wrong_repo": f"https://api.github.com/repos/other/repo/compare/{'a' * 40}...{'b' * 40}",
+        }[wrong_url],
+    }
+    monkeypatch.setattr(api._reader, "_request_json", lambda *_: payload)
+    with pytest.raises(ValueError, match="compare URL differs"):
+        api.compare_head_to_main("a" * 40, "b" * 40)
+
+
+def test_compare_adapter_independently_rejects_wrong_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    payload = {
+        "status": "ahead",
+        "ahead_by": 2,
+        "behind_by": 0,
+        "base_commit": {"sha": "c" * 40},
+        "merge_base_commit": {"sha": "a" * 40},
+        "url": f"https://api.github.com/repos/owner/repo/compare/{'a' * 40}...{'b' * 40}",
+    }
+    monkeypatch.setattr(api._reader, "_request_json", lambda *_: payload)
+    with pytest.raises(ValueError, match="compare base differs"):
+        api.compare_head_to_main("a" * 40, "b" * 40)

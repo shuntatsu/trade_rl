@@ -114,18 +114,33 @@ def to_json_value(
     raise TypeError(f"unsupported canonical JSON value: {type(value).__name__}")
 
 
-def freeze_json_value(value: object) -> object:
-    """Canonicalize one JSON-compatible value into deep read-only containers."""
+def freeze_json_value(value: object, *, require_native_text: bool = False) -> object:
+    """Canonicalize one JSON-compatible value into deep read-only containers.
 
-    normalized = to_json_value(value)
+    Text leaves are detached from genuine string subclasses. Strict text
+    owners instead reject such leaves and non-native mapping keys before a
+    frozen value can hide the original text type. Numeric scalar behavior
+    and the generic conversion API are unchanged.
+    """
+
+    normalized = to_json_value(value, require_native_keys=require_native_text)
 
     def freeze_item(item: JsonValue) -> object:
+        if type(item) is str:
+            return item
+        if issubclass(type(item), str):
+            if require_native_text:
+                raise ValueError("canonical JSON text leaves must be native strings")
+            # The base descriptor extracts actual wire text without alias hooks.
+            return str.__str__(item)
         if isinstance(item, dict):
             return MappingProxyType(
                 {key: freeze_item(child) for key, child in item.items()}
             )
         if isinstance(item, list):
             return tuple(freeze_item(child) for child in item)
+        if require_native_text and isinstance(item, str):
+            raise ValueError("canonical JSON text leaves must be native strings")
         return item
 
     return freeze_item(normalized)

@@ -96,7 +96,11 @@ class ExperimentComparison:
         _require_native_scalars(payload)
         body = dict(payload)
         body.pop("analysis_digest", None)
-        if content_digest(body) != self.factor_effect_digest:
+        try:
+            actual_digest = content_digest(body)
+        except UnicodeEncodeError as error:
+            raise ContractViolationError("factor_effect must be valid UTF-8") from error
+        if actual_digest != self.factor_effect_digest:
             raise ContractViolationError("factor_effect content digest mismatch")
         object.__setattr__(self, "factor_effect", freeze_json_value(payload))
         object.__setattr__(self, "schema_version", schema_version)

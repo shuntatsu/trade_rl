@@ -274,8 +274,13 @@ class _Status:
 
 
 def _is_regenerable(entry: str) -> bool:
-    name = entry.strip().strip('"').rstrip("/").rsplit("/", 1)[-1]
-    return name in REGENERABLE_DIR_NAMES or name.endswith(".pyc")
+    # Porcelain marks ignored directories with a trailing slash (inside
+    # optional C-style quotes). A cache directory name on a file, or a
+    # bytecode suffix on a directory, is not a regenerable cache.
+    path = entry[1:-1] if entry.startswith('"') and entry.endswith('"') else entry
+    is_directory = path.endswith("/")
+    name = path.removesuffix("/").rsplit("/", 1)[-1]
+    return name in REGENERABLE_DIR_NAMES if is_directory else name.endswith(".pyc")
 
 
 def _status(worktree: Path) -> _Status:

@@ -391,3 +391,53 @@ def test_direct_candidate_coverage_rejects_native_unknown_schema(tmp_path):
     )
     assert type(run.summary["schema_version"]) is str
     assert not run.has_verified_full_evaluation_coverage
+
+
+@pytest.mark.parametrize("kind", ["int", "float"])
+@pytest.mark.parametrize(
+    "location", ["row-symbol", "n-periods", "expected-periods", "provenance"]
+)
+def test_direct_candidate_rejects_numeric_alias_before_ownership(
+    tmp_path, kind, location
+):
+    base = int if kind == "int" else float
+
+    class MutableNumber(base):
+        def __new__(cls):
+            obj = super().__new__(cls, 7 if kind == "int" else 0.25)
+            obj.claim = "WRONG"
+            return obj
+
+        def __eq__(self, other):
+            return self.claim == other
+
+        def __ne__(self, other):
+            return self.claim != other
+
+        __hash__ = base.__hash__
+
+    alias = MutableNumber()
+    summary = _direct_native_candidate_parts()
+    provenance = {"source": {"number": 1}}
+    native = LoadedCandidateRun(
+        root=tmp_path,
+        summary=summary,
+        returns={"k": np.array([0.0])},
+        provenance=provenance,
+    )
+    assert native.has_verified_full_evaluation_coverage
+    if location == "row-symbol":
+        summary["by_symbol"][0]["symbol"] = alias
+    elif location == "n-periods":
+        summary["by_symbol"][0]["strategies"][0]["metrics"]["n_periods"] = alias
+    elif location == "expected-periods":
+        summary["evaluation"]["expected_periods"] = alias
+    else:
+        provenance["source"]["number"] = alias
+    with pytest.raises(ValueError, match="native numbers"):
+        LoadedCandidateRun(
+            root=tmp_path,
+            summary=summary,
+            returns={"k": np.array([0.0])},
+            provenance=provenance,
+        )

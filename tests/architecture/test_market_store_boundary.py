@@ -209,7 +209,7 @@ def test_the_market_store_job_gates_pr_software_verification() -> None:
     gate = workflow.split("  pr-software-verification:\n", 1)[1].split(
         "  independent-review:\n", 1
     )[0]
-    assert "needs: [core, ppo-runtime, guide, market-store]" in gate
+    assert "needs: [core, ppo-runtime, market-store]" in gate
     assert "MARKET_STORE_RESULT: ${{ needs.market-store.result }}" in gate
     assert 'test "$MARKET_STORE_RESULT" = "success"' in gate
 

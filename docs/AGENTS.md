@@ -27,7 +27,6 @@
 
 ```bash
 python -m tools.agent_docs_context --topic core
-python -m tools.agent_docs_context --topic core guide
 python -m tools.agent_docs_context --topic core claude
 python -m tools.agent_docs_context --topic core tooling coordination
 python -m tools.agent_docs_context --topic core eval
@@ -35,33 +34,9 @@ python -m tools.agent_docs_context --topic all
 python -m tools.agent_docs_context --check
 ```
 
-`core` は共通の変更・Git/PR/研究認可・検証・保持規則を含む。`guide` はHuman Guide、`claude` はClaude Code host、`tooling` はRepository inspection、`coordination` は複数AgentのTask/Lease、`eval` はAgent UX評価の詳細である。複数topicを同時選択でき、専門topicだけの指定でも必ず`core`を含める。未知/重複/欠落した第2レベル見出し、未閉鎖コードフェンス、未閉鎖HTMLコメントはfail-closedで拒否し、HTMLコメント内の見出しは節の登録数に含めない。原文を自動修正しない。これはこの文書のATX `##` 見出しを対象とする節抽出であり、汎用Markdownレンダラーではない。
+`core` は共通の変更・Git/PR/研究認可・検証・保持規則を含む。`claude` はClaude Code host、`tooling` はRepository inspection、`coordination` は複数AgentのTask/Lease、`eval` はAgent UX評価の詳細である。複数topicを同時選択でき、専門topicだけの指定でも必ず`core`を含める。未知/重複/欠落した第2レベル見出し、未閉鎖コードフェンス、未閉鎖HTMLコメントはfail-closedで拒否し、HTMLコメント内の見出しは節の登録数に含めない。原文を自動修正しない。これはこの文書のATX `##` 見出しを対象とする節抽出であり、汎用Markdownレンダラーではない。
 
 CLIが利用できない場合は本文の対象節（必要なら全文）を直接読む。抽出結果やローカルHookからcurrent GitHub main、PR、review、CI、実験・sealed/unusedデータ、実売買の認可を推定しない。Agent指示を更新するときは `--check` と近傍testを実行し、見出しを追加したらtopic分類を明示的に更新する。
-
-## Human Guide update contract
-
-Root `guide/` は人間向けの**非正本**説明層であり、技術仕様・研究状態のauthorityにはしない。画面ではMarkdown本文・静的flow・表を主役にし、実identifier・型・file pathは記事末尾の実装参照で副表示する。人間向け本文は `guide/content/pages/*.md`、machine metadata / source fingerprint / CodeReferenceは `guide/content/meta/*.json` に置き、UI componentへ研究固有の真実を直接埋め込まない。
-
-Guide manifestは `document-guide-v2` とし、navigation groupとdefault `reading_order`を明示する。`overview` / `status` は `code_references=[]` を必須にし、`reference` はcode referenceを1件以上持つ。replay/PPOの主要処理順は初期DOMのMarkdownだけで読める状態を維持し、interactive step selectionを理解の前提にしない。MDX、raw HTML実行、custom Markdown UI directiveを導入しない。
-
-正本Markdownとの対応はsection fingerprintで、Python実装との対応はAST由来の `guide/.generated/code-symbols.json` でfail-closedに検証する。browser用 `.generated/code-symbols-runtime.json` はreview済み `content/meta/*.json` の参照symbolだけへ射影する。生成indexはproduction moduleをimport/executeせず、current treeへcommitしない。
-
-Guideがbindしている `docs/architecture/*` または `docs/research/current-status.md` のsectionを変更した場合、対応pageの説明が新しい正本と一致することを人間が確認してから、対象topicだけを明示的にrefreshする。Guideが参照するPython symbolを変更した場合も、日本語説明・variables・関連testを読み直してから対象topicだけ `--refresh-code` する。refreshを単なるCI通過手段として実行しない。
-
-```bash
-python3 guide/tools/content_contract.py --refresh-code <topic-id>
-python3 guide/tools/content_contract.py --refresh <topic-id>
-python3 guide/tools/content_contract.py --check
-npm --prefix guide run check
-npm --prefix guide run e2e
-```
-
-`--refresh-code` は検証済みCodeReferenceのsource digestだけを更新し、説明を自動生成しない。`--refresh` はMarkdown section fingerprintだけを更新する。正本sectionやsourceが変わっていない通常のGuide UI変更ではfingerprintを更新しない。
-
-Guide source linkはfloating `main` ではなくbuildした**exact revision**へ固定する。CIはPR head SHA、Pages build/smokeはverified `workflow_run.head_sha` を `GUIDE_SOURCE_REV` として渡す。production JavaScript chunkは500,000 bytes以下をhard budgetとし、Markdown renderer追加を理由にwarning thresholdを上げない。
-
-Guide側の説明と正本が食い違う場合は、正本をGuideへ合わせず、現行source・contract test・正本docsから契約を再確認してGuideを修正する。
 
 ## Claude Code host preflight (#1158)
 
@@ -131,7 +106,7 @@ GitHub Actionsの単一runをread-onlyで追加確認する場合は `uv run pyt
 
 `tools.github_coordination_disposable_e2e` は、既存の `compare_and_swap_registry_plan` を**明示的な使い捨てrepositoryで実行するためだけ**の実GitHub HTTPS transport/CLIであり、本番Coordinatorではない。固定 `https://api.github.com/graphql` へのtoken認証POSTは、transport自身もdisposable repository・coordination ref・expected actor・before/after OIDへ束縛する。GraphQL documentは既存のexact `CoordinationRefState` queryと `UpdateCoordinationRef` mutationのみ許可し、document自体とread queryのowner/name/ref、mutationのrepository ID・single ref・OID・`force=false`を送信予定JSON bytesの独立snapshotでHTTP前に照合する。重複JSON keyを拒否し、送信documentと同一のsnapshotで応答も分類する。caller側の独自比較・可変入力・重複key解釈の相違から通信許可やmutationを昇格させない。mutationは既定で無効、認証済みactor/repository/refの事前readback後に限り1回だけ許可し、応答が不明でも同一transportから再送しない。固定 `https://api.github.com/repos/` を使う使い捨てrepository専用・GET限定のredirect拒否REST transportを介して既存 `GitHubRegistryObjectReader` のGET commit→tree→blobを行う。一般の `GitHubApi` はRESTのredirect先へAuthorizationを転送する可能性があるため、このtest-only実行器では直接使用しない。最初に既存のtest-only target guardで `shuntatsu/trade_rl`、suffix不一致、非coordination ref、不正40-hex SHA、no-op、mutation opt-inなしを**通信前に拒否**する。CLIは `--allow-disposable-mutation` か `--inspect-interrupted-mutation` を排他的に明示し、`GH_TOKEN`/`GITHUB_TOKEN`、`--repository OWNER/NAME-coordination-disposable`、`--ref-name refs/heads/coordination/task-registry`、`--registry-path coordination/registry.json`、`--expected-oid <exact40OID>`、`--after-oid <exact40OID>`、`--expected-coordinator-login <GitHub login>` を要求する。実行者が準備した変更前・後の**不変Git commit**上のcanonical registry payloadから削除なしの厳密な1-Task遷移だけを再構成し、GraphQL `updateRefs(beforeOid/afterOid, force=false)` のreadbackとpost-CAS canonical bytesを検証する。ゼロOIDは初回ref不在の前提条件としてのみ使用でき、after_oidの削除は許さない。token/response bodyはエラー表示しない・HTTP redirect/retryは拒否する。失敗後はremote mutationが済んだ可能性があり、**自動再試行もrollbackも行わない**。`--inspect-interrupted-mutation` はrefとactor/repositoryの二重readbackを行うだけで、`AFTER_OBSERVED_UNATTRIBUTED` / `BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED` / `CONFLICTING_OID_OBSERVED` のいずれも自分の書込みや安全なretryの証明としない。すべての観測は `authoritative_registry_established=false`、`task_registry_complete=false`、`cleanup_authorized=false` 等の非権威契約を維持する。実際のdisposable repositoryの準備・外部protected ref・production single writer・全roster・並行/中断GitHub E2Eは本実装だけでは未成立であり、test fakeの成功をE2E実行済みと誤記しない。branch削除は行わない。
 
-Fast Pushの`Coordination disposable CAS smoke`では `uv run pytest -q` により `tests/tools/test_github_coordination_ref_cas.py`、`tests/tools/test_github_coordination_registry_cas_payload.py`、`tests/tools/test_github_coordination_disposable_e2e.py`、`tests/tools/test_github_coordination_disposable_http.py`、`tests/tools/test_github_coordination_enrollment_audit.py`、`tests/tools/test_github_coordination_enrollment_transaction.py`、`tests/tools/test_github_coordination_cas_native_boundary.py` のfake/no-network回帰テストを実行する。これは従来のRuff/Format/Mypyに**追加**する短い早期失敗検知であり、通常pull_requestの全Core/PPO/Guide/PostgreSQL Full CIとreview-eventのGeneric review checkや実disposable GitHub並行CAS・中断E2Eに代わるものではない。Fast成功だけでPR統合、Coordinator権限、roster完全性、cleanupや研究・取引権限を認めない。
+Fast Pushの`Coordination disposable CAS smoke`では `uv run pytest -q` により `tests/tools/test_github_coordination_ref_cas.py`、`tests/tools/test_github_coordination_registry_cas_payload.py`、`tests/tools/test_github_coordination_disposable_e2e.py`、`tests/tools/test_github_coordination_disposable_http.py`、`tests/tools/test_github_coordination_enrollment_audit.py`、`tests/tools/test_github_coordination_enrollment_transaction.py`、`tests/tools/test_github_coordination_cas_native_boundary.py` のfake/no-network回帰テストを実行する。これは従来のRuff/Format/Mypyに**追加**する短い早期失敗検知であり、通常pull_requestの全Core/PPO/PostgreSQL Full CIとreview-eventのGeneric review checkや実disposable GitHub並行CAS・中断E2Eに代わるものではない。Fast成功だけでPR統合、Coordinator権限、roster完全性、cleanupや研究・取引権限を認めない。
 
 `tools.github_coordination_registry_reader.GitHubRegistryObjectReader` は将来のdisposable test統合のための **read-only Git object adapter** で、明示されたrepositoryとexact commit SHAからGitHub RESTの GET commit → GET recursive tree → GET blob を辿る。配置pathはcallerが指定し、NUL・UTF-8で表現できないsurrogate・空/`.`/`..` component・backslash・空白を含むpathは通信前に拒否する。recursive treeの観測pathはNUL・surrogate・空/`.`/`..` componentを拒否し、全entryのexact path重複と、観測済みの厳密な祖先entryがnative `type=tree` / `mode=040000` でない矛盾をentry順序に依存せずblob GET前に拒否する。無関係な正当な空白・backslash・Unicode名および別pathの同一blobは維持する。欠落祖先やtreeのraw-object完全性を証明する検査ではない。取得objectはnative dict/native文字列key、tree rowsはnative list、参照するidentity文字列はnative strに限定し、型検証前に外部objectのlookup・比較・列挙hookを呼ばない。nontruncated tree内に普通の `100644` blobが一意であること、commit/tree/blobの返却OIDが要求値と一致すること、blob sizeとstrict Base64 decode後bytesのGit SHA-1一致、canonical registry parseとrepository一致をfail-closedで確認する。APIに対してはGET以外を呼ばない。API object自体の認証済みrepository binding・commit/treeのraw-object暗号学的証明はこのadapter単独では成立せず、許可信頼できるCoordinator・protected ref・remote CAS・GitHub実E2E・complete roster・cleanup authorityの代替ではない。canonical payloadへの実readbackに使用できても `authoritative_registry_established=false`、`task_registry_complete=false`、`cleanup_authorized=false` を維持する。
 
@@ -218,13 +193,13 @@ Integration invariant: tested PR head contains current `main`. PRの成功証拠
 
 Branch protection / rulesetはGit treeとは別のGitHub設定である。保護を導入・変更した場合は、GitHubから設定をread-backし、required check、force-push/deletion、PR requirement、maintainer/admin bypass挙動を確認してから有効化済みと報告する。設定変更surfaceが利用できない場合は、proseやarchitecture testを代替にせず**未設定/未検証**と報告する。
 
-統合後の `main` push は実際に反映された commit SHA で Fast Push・全Core shard/aggregate・PPO・Guide・PostgreSQL を再検証し、`Main Integrated Software Verification` がすべての success を要求する。PR以外の作業branch pushはFastのみ、通常pull_requestは一回のFull software verification、pull_request_reviewはreview-only checkとする。main上のpushにはPR review receiptを捏造・流用しない。新mainによる旧runのcancelは旧commitの成功証明ではない。実際のmerge treeが検証済みPR treeと異なれば、事後の成功もpremergeの祖先条件を遡及的に充足させない。GitHubのexpected-head指定は対象branchのCASではなく、真の並行merge防止には外部の単一Integratorまたはmerge queue/保護が必要である。追加のmain Fullによるrunner負荷とGuide deploy開始の遅延は、実統合treeの検証を優先する明示的なtrade-offである。
+統合後の `main` push は実際に反映された commit SHA で Fast Push・全Core shard/aggregate・PPO・PostgreSQL を再検証し、`Main Integrated Software Verification` がすべての success を要求する。PR以外の作業branch pushはFastのみ、通常pull_requestは一回のFull software verification、pull_request_reviewはreview-only checkとする。main上のpushにはPR review receiptを捏造・流用しない。新mainによる旧runのcancelは旧commitの成功証明ではない。実際のmerge treeが検証済みPR treeと異なれば、事後の成功もpremergeの祖先条件を遡及的に充足させない。GitHubのexpected-head指定は対象branchのCASではなく、真の並行merge防止には外部の単一Integratorまたはmerge queue/保護が必要である。追加のmain Fullによるrunner負荷は、実統合treeの検証を優先する明示的なtrade-offである。
 
-通常のCI workflowの`concurrency.group = ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}` は、通常`pull_request` Fullと軽量な`pull_request_review` checkを別groupに保つ。`cancel-in-progress: true`とし、同じevent群では最新runを優先する。review投稿・編集・dismissは全Core/PPO/Guide/PostgreSQLを再実行せず、exact HEADのreview receiptのみを再評価する。通常PRのFullは`PR Software Verification`が全4必須laneのsuccessを要求し、Lean Coreの全8shard/receipt検証も維持する。統合時は同じexact final HEADのFast、成功した通常Full（`PR Software Verification`）、成功したreview-eventの`Generic Independent Research Review`、最新review APIによるreceipt有効性・unresolved blocking 0、最新main祖先関係を確認する。別runでも同一HEADであればよく、レビューイベント起点の二重Fullは要求しない。eventとjobの実際のsuccessを確認し、skippedを合格とみなさない。旧HEAD・取消run・Fastだけ・reviewだけ・一部job Greenでは統合しない。移行前のworkflowでは同じ4必須laneとGeneric review gateの成功を含むexact HEADのFull（通常PRまたはreview-eventのいずれか一つ）と最新review API evidenceを同等の証拠としてよい。研究/経済G0–G5の検証は変更しない。
+通常のCI workflowの`concurrency.group = ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}` は、通常`pull_request` Fullと軽量な`pull_request_review` checkを別groupに保つ。`cancel-in-progress: true`とし、同じevent群では最新runを優先する。review投稿・編集・dismissは全Core/PPO/PostgreSQLを再実行せず、exact HEADのreview receiptのみを再評価する。通常PRのFullは`PR Software Verification`が全3必須laneのsuccessを要求し、Lean Coreの全8shard/receipt検証も維持する。統合時は同じexact final HEADのFast、成功した通常Full（`PR Software Verification`）、成功したreview-eventの`Generic Independent Research Review`、最新review APIによるreceipt有効性・unresolved blocking 0、最新main祖先関係を確認する。別runでも同一HEADであればよく、レビューイベント起点の二重Fullは要求しない。eventとjobの実際のsuccessを確認し、skippedを合格とみなさない。旧HEAD・取消run・Fastだけ・reviewだけ・一部job Greenでは統合しない。歴史的なworkflowでは当該revisionが要求した必須lane（旧説明UIの検証を含む場合はそれも含む）とGeneric review gateの成功を含むexact HEADのFull（通常PRまたはreview-eventのいずれか一つ）と最新review API evidenceを同等の証拠としてよい。研究/経済G0–G5の検証は変更しない。
 
 ### Independent Research Review / PR lifecycle
 
-現行coreの `Generic Independent Research Review` はreview-eventでexact HEADのreview API evidenceのみを評価する。別の通常PR Fullにおける`PR Software Verification`がLean Core・PPO Runtime・Human Guide・Market Store PostgreSQLの4ジョブすべての`success`を要求し、`skipped`・空値・未定義・失敗を許容しない。統合には同じHEADの両checkが必要であり、reviewだけでは統合不可。旧4h PPO専用研究review/triggerの実装は固定履歴に退役し、Generic gateは旧 `research/ppo-4h-indicator-smoke` refをBLOCKEDにする。専用研究認可をGenericへ移管せず、再開には別途承認済みの研究gateを要する。
+現行coreの `Generic Independent Research Review` はreview-eventでexact HEADのreview API evidenceのみを評価する。別の通常PR Fullにおける`PR Software Verification`がLean Core・PPO Runtime・Market Store PostgreSQLの3ジョブすべての`success`を要求し、`skipped`・空値・未定義・失敗を許容しない。統合には同じHEADの両checkが必要であり、reviewだけでは統合不可。旧4h PPO専用研究review/triggerの実装は固定履歴に退役し、Generic gateは旧 `research/ppo-4h-indicator-smoke` refをBLOCKEDにする。専用研究認可をGenericへ移管せず、再開には別途承認済みの研究gateを要する。
 
 1. **レビューゲート待機 (PENDING)**: Full software CIとexact HEADのsource reviewを並行して進める。reviewの未完了・不正・dismissedはPENDING/BLOCKEDとなり、他方のCI成功だけで統合しない。
 2. **software model reviewの実行**: Generic software PRでは、PR exact HEADの差分・関連source/tests/contractsをAI reviewerがread-onlyで監査する。`software_source_review_v2`では実装担当と同じconfigured model（例: `gpt-5.6-sol`）を許容し、fresh contextや別providerは必須にしない。これはsoftware source reviewであり、model independence・provider実行・研究result-blind independenceの証明ではない。歴史的4h PPO専用reviewの独立性要件は保存し、現行のG0–G5/economic reviewをGenericで代替しない。
@@ -248,10 +223,8 @@ Generic gateはGitHub review APIのauthenticated actorとexact `commit_id`へbin
 | economic hypothesis、causal story、capital/observation/action/reward/risk/execution/accounting semantics | `architecture/research-assurance.md`, G0-G2 counterexample / independent-oracle tests |
 | 候補strategy/control、fit scope、evaluation scope | `research/current-status.md`, candidate/strategy tests |
 | M1/M2/M3状態、development/final/stress手順 | `research/current-status.md` |
-| Guideがbindする正本section / Python symbol | 対応する `guide/content/pages/*.md` と `guide/content/meta/*.json`, `--refresh` / `--refresh-code`, `guide/tools/content_contract.py --check` |
-| Guide Pages deployment / public URL | `.github/workflows/deploy-guide.yml`, `guide/README.md`, Pages state read-back |
 | docsの入口・保持ルール | `docs/README.md`, `docs/AGENTS.md`, root `AGENTS.md` |
-| Markdownの相対リンク・導線 | `python -m tools.markdown_links --check`（全追跡Markdown、外部URL/fragmentは対象外）、各文書の正本・Guide content contract |
+| Markdownの相対リンク・導線 | `python -m tools.markdown_links --check`（全追跡Markdown、外部URL/fragmentは対象外）、各文書の正本・source契約 |
 | license/provenance/third party | `LICENSE`, `LICENSES/`, package metadata。通常cleanupとは分離する |
 
 ## フォルダと保持ルール
@@ -298,7 +271,7 @@ uv run mypy tools/independent_research_review.py tools/docs_source_consistency.p
 uv run pytest -q tests
 ```
 
-さらに `uv build`、tracked production Python sourceとsdist/direct wheel/sdist再build wheelのpath・bytes一致、checkout外での非editable installとpublic import/CLI smoke、package identity、関連architecture/contract test、GitHub Actionsの**同一final HEAD**の結果を確認する。 Full PR CIは`Lean Core`・`PPO Runtime`・`Human Guide`・`Market Store PostgreSQL`の4ジョブを要求し、Market Storeでは実PostgreSQL serviceによるintegration test（skipなし）とmigrate/status smokeも確認する。古い3ジョブのみのGreenは現行Full gateの代替としない。PPO/SB3境界を含む変更では、PR-only `PPO Runtime` jobで`train-sb3` extraの実Stable-Baselines3/Torchを導入し、environment API・実rollout・interleaved fit・model save/loadをsmokeする。旧Learning Labのcore runnerと専用テストは固定履歴へ退役した。研究側でのLearning Labの変更は、研究repoのlocked runtime実importと合成agent学習・checkpoint保存/読込・評価・real-data拒否を含む独立した実行検証を要し、core CIは代替しない。Core側のoptional skipだけで実runtime検証を代替しない。fake/mockだけをintegration oracleにしない。古いHEADのGreenを現在HEADの証拠にしない。merge直前は同時に、tested PR head contains current `main` を満たすことを再確認する。
+さらに `uv build`、tracked production Python sourceとsdist/direct wheel/sdist再build wheelのpath・bytes一致、checkout外での非editable installとpublic import/CLI smoke、package identity、関連architecture/contract test、GitHub Actionsの**同一final HEAD**の結果を確認する。 Full PR CIは`Lean Core`・`PPO Runtime`・`Market Store PostgreSQL`の3ジョブを要求し、Market Storeでは実PostgreSQL serviceによるintegration test（skipなし）とmigrate/status smokeも確認する。過去のrevisionのGreenや一部laneの成功は現行Full gateの代替としない。PPO/SB3境界を含む変更では、PR-only `PPO Runtime` jobで`train-sb3` extraの実Stable-Baselines3/Torchを導入し、environment API・実rollout・interleaved fit・model save/loadをsmokeする。旧Learning Labのcore runnerと専用テストは固定履歴へ退役した。研究側でのLearning Labの変更は、研究repoのlocked runtime実importと合成agent学習・checkpoint保存/読込・評価・real-data拒否を含む独立した実行検証を要し、core CIは代替しない。Core側のoptional skipだけで実runtime検証を代替しない。fake/mockだけをintegration oracleにしない。古いHEADのGreenを現在HEADの証拠にしない。merge直前は同時に、tested PR head contains current `main` を満たすことを再確認する。
 
 Hosted Full CIの `Lean Core tests` は全 `tests` を各runnerで収集し、pytest node IDの安定SHA-256で8分割する（実測の高負荷・fixture再利用に基づく現行2 moduleだけは `tools/ci_test_shard.py` の明示的な配置に従い、同一shardでfixtureを再利用する）。各shardの成功時だけ同一HEAD・同一workflow attemptに紐付く `ci_test_shard_v2` receiptを発行し、完了node ID一覧・全収集件数/digestに加えて全nodeのsetup/call/teardownの結果（passed/skipped/xfailed/xpassed）とskip/xfail理由、収集段階のskip node ID/理由を保存する。完了はpassを意味しない。各nodeのphase rosterと独立全収集のcollection skip rosterも完全一致を要求し、旧v1 receiptを現行v2の証跡として受理しない。旧履歴は当時のsourceとreceiptのまま保全し、失われた旧skip詳細や別runtimeでのpassを推定しない。 各nodeのfinish通知だけでは完了とせず、setup/call/teardownの実行reportまたは正当なsetup skipとteardownを照合する。setup-only/setup-plan等の非実行modeを拒否し、従来のskip/xfailは維持する。`Lean Core` は全8shardの成功、重複・漏れのない完了一覧と全収集digestおよび独立した通常pytest全収集との一致を必須とし、その後も従来の静的検査・配布物・installed smokeを行う。失敗・中断・artifact欠落・異なる収集roster・異なるHEADは拒否する。部分rerunの旧attempt receiptは再利用せず、必要なら全jobsをrerunする。通常のローカル `uv run pytest -q tests` は分割しない。退役した専用PPO研究認可は復活させず、現行の必須CI/レビュー条件は維持する。各shardで遅い25件とskip理由を記録し、実際のhosted wall time・待ち時間・runner minutesで改善を評価する。
 

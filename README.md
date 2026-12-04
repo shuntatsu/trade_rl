@@ -11,10 +11,9 @@ Use the [documentation index](docs/README.md) to find the authoritative contract
 - [Repository separation plan](docs/plans/repository-split.md) — core/research boundary and staged migration. New individual studies belong in [trade_rl_research](https://github.com/shuntatsu/trade_rl_research); the research repository tracks the pending migration, not execution authorization or completed core cleanup.
 - [Current research decisions](docs/research/current-status.md) — recorded evidence, limitations and next gates.
 - [Final-data authorization](docs/architecture/final-evaluation-authorization.md) — sealed/unused evaluation boundary.
-- [Human Guide](https://shuntatsu.github.io/trade_rl/) ([maintenance](guide/README.md)) — readable but **non-authoritative**.
 - [Agent entry](AGENTS.md) and [canonical agent contract](docs/AGENTS.md) — change/review instructions.
 
-For Markdown changes, run `python -m tools.markdown_links --check` (local paths in **all tracked** `.md` files) and the applicable source/Guide/architecture checks. It does not validate remote URLs or heading fragments.
+For Markdown changes, run `python -m tools.markdown_links --check` (local paths in **all tracked** `.md` files) and the applicable source/architecture checks. It does not validate remote URLs or heading fragments.
 
 Agents must confirm current source, tests, `main`, open PRs, and the applicable canonical instructions before changing code. Integration needs a final PR HEAD containing current `main`, exact-HEAD Full CI, and the required review evidence. A `software_source_review_v2` receipt is publisher-attested **software-only** evidence; neither that receipt nor a passing CI authorizes economic experiments, unused/final-data access, live orders, or automatic merging.
 

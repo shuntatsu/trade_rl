@@ -18,11 +18,11 @@ def _write(root: Path, relative: str, content: str) -> None:
 
 def test_inline_and_reference_links_resolve_without_network(tmp_path: Path) -> None:
     _write(tmp_path, "docs/README.md", "# Source\n")
-    _write(tmp_path, "guide/content/page.md", "# Guide\n")
+    _write(tmp_path, "deploy/example/page.md", "# Deployment\n")
     _write(
         tmp_path,
         "docs/start.md",
-        "[Source](README.md#section) ![image](../guide/content/page.md)\n"
+        "[Source](README.md#section) ![image](../deploy/example/page.md)\n"
         '[reference]: <README.md> "description"\n'
         "[Web](https://example.invalid/path) [Mail](mailto:x@example.invalid)\n",
     )
@@ -31,9 +31,9 @@ def test_inline_and_reference_links_resolve_without_network(tmp_path: Path) -> N
     assert problems == []
 
 
-def test_broken_link_in_guide_is_checked(tmp_path: Path) -> None:
-    _write(tmp_path, "guide/content/page.md", "[Missing](../../docs/missing.md)\n")
-    count, errors = check_links(tmp_path, (Path("guide/content/page.md"),))
+def test_broken_link_outside_docs_is_checked(tmp_path: Path) -> None:
+    _write(tmp_path, "deploy/example/page.md", "[Missing](../../docs/missing.md)\n")
+    count, errors = check_links(tmp_path, (Path("deploy/example/page.md"),))
     assert count == 1
     assert len(errors) == 1
     assert errors[0].reason == "missing local target"
@@ -63,11 +63,11 @@ def test_nested_parentheses_and_escaped_parens_in_path(tmp_path: Path) -> None:
 def test_traversal_and_unsafe_schemes_fail_closed(tmp_path: Path) -> None:
     _write(
         tmp_path,
-        "guide/content/page.md",
+        "deploy/example/page.md",
         "[Escape](../../../outside.md) [Absolute](/etc/passwd) "
         "[Script](javascript:alert(1))\n",
     )
-    count, errors = check_links(tmp_path, (Path("guide/content/page.md"),))
+    count, errors = check_links(tmp_path, (Path("deploy/example/page.md"),))
     assert count == 2
     assert [error.reason for error in errors] == [
         "path escapes checkout",
@@ -88,22 +88,22 @@ def test_markdown_source_outside_checkout_is_never_read(tmp_path: Path) -> None:
     assert problems[0].reason == "source escapes checkout"
 
 
-def test_tracked_files_include_guide_and_active_specs_without_untracked(
+def test_tracked_files_include_external_docs_and_active_specs_without_untracked(
     tmp_path: Path,
 ) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    for path in ("README.md", "guide/content/page.md", "docs/specs/current.md"):
+    for path in ("README.md", "deploy/example/page.md", "docs/specs/current.md"):
         _write(tmp_path, path, "# Test\n")
     _write(tmp_path, "docs/untracked.md", "# Untracked\n")
     subprocess.run(
-        ["git", "add", "README.md", "guide", "docs/specs"],
+        ["git", "add", "README.md", "deploy", "docs/specs"],
         cwd=tmp_path,
         check=True,
     )
     assert tracked_markdown(tmp_path) == (
         Path("README.md"),
+        Path("deploy/example/page.md"),
         Path("docs/specs/current.md"),
-        Path("guide/content/page.md"),
     )
     assert main(["--root", str(tmp_path), "--check"]) == 0
 

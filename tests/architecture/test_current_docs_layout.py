@@ -182,7 +182,6 @@ def test_only_permanent_workflows_remain() -> None:
     assert files == {
         "retire-merged-pr-branches.yml",
         "ci.yml",
-        "deploy-guide.yml",
         "m1-optional-platform-coverage.yml",
         "ci-uv-advisory-audit.yml",
         "uv-lock-proposals.yml",
@@ -545,16 +544,10 @@ def test_final_evaluation_authorization_is_durable_current_architecture() -> Non
     assert "ppo_holding_duration_v1" in research
     assert "ppo_shared_cash_holding_duration_v2" in research
     assert "one 100,000 USDT account shared" in research
+    assert "results rather than averaging symbol accounts" in research
     assert "StudyResearchContext" in research
     assert "既存artifactは当時の意味を維持" in research
-
-    guide_status = (
-        ROOT / "guide" / "content" / "pages" / "research-status.md"
-    ).read_text(encoding="utf-8")
-    assert "ppo_shared_cash_holding_duration_v2" in guide_status
-    assert "100,000 USDT" in guide_status
-    assert "個別銘柄リターンの平均ではなく" in guide_status
-    assert "G0-G2" in guide_status
+    assert "G0-G2" in research
 
 
 def test_research_assurance_is_durable_current_architecture() -> None:

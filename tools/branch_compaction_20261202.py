@@ -246,7 +246,6 @@ def _live_gate(api: GitHubApi, head: str, entries: Mapping[str, str]) -> None:
         "Fast Push",
         "Lean Core",
         "PPO Runtime",
-        "Human Guide",
         "Market Store PostgreSQL",
         "Main Integrated Software Verification",
     }

@@ -56,6 +56,13 @@ def count_local_branches(raw: bytes) -> int:
         for ref in refs
     ):
         raise BudgetError("invalid or duplicate local branch")
+    names = set(refs)
+    for ref in refs:
+        parent = ref.rpartition(b"/")[0]
+        while parent.startswith(prefix):
+            if parent in names:
+                raise BudgetError("conflicting local branch namespace")
+            parent = parent.rpartition(b"/")[0]
     return len(refs)
 
 

@@ -472,3 +472,74 @@ def test_loose_branch_drift_with_real_git_is_not_success(
     output = capsys.readouterr()
     assert not output.out
     assert "loose local branches changed during observation" in output.err
+
+
+@pytest.mark.parametrize("packed_parent", [True, False])
+@pytest.mark.parametrize("child", ["task/child", "task/sub/child"])
+def test_conflicting_parent_child_branch_roster_is_not_success(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    packed_parent: bool,
+    child: str,
+) -> None:
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "files")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    git(repo, "branch", "task")
+    # A punctuation sibling sorts between the parent and child; checking
+    # only adjacent sorted refs would miss the conflict.
+    git(repo, "branch", "task-extra")
+    for valid in ("feat/a", "feat/b", "feat/sub/c"):
+        git(repo, "branch", valid)
+    git(repo, "pack-refs", "--all", "--prune")
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 6
+    # Git's normal writer rejects this file/directory namespace collision.
+    result = subprocess.run(
+        ["git", "-C", str(repo), "branch", child],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    if not packed_parent:
+        # Re-create the existing packed parent as a loose ref, then drop its
+        # packed copy to exercise a cross-storage conflict.
+        git(repo, "branch", "-D", "task")
+        git(repo, "branch", "task")
+    oid = git(repo, "rev-parse", "HEAD").strip()
+    packed = repo / ".git" / "packed-refs"
+    # Fault injection into a disposable repository only.
+    with packed.open("ab") as stream:
+        stream.write(oid + b" refs/heads/" + child.encode("ascii") + b"\n")
+    result = subprocess.run(
+        ["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/heads"],
+        capture_output=True,
+        check=True,
+    )
+    assert not result.stderr
+    assert set(result.stdout.splitlines()) == {
+        b"refs/heads/main",
+        b"refs/heads/task",
+        b"refs/heads/task-extra",
+        b"refs/heads/" + child.encode("ascii"),
+        b"refs/heads/feat/a",
+        b"refs/heads/feat/b",
+        b"refs/heads/feat/sub/c",
+    }
+    assert main([], cwd=repo) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "conflicting local branch" in output.err

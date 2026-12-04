@@ -1,0 +1,872 @@
+"""Owner-authorized production rollover; an observed HOLD is never a grant.
+
+The trusted owner must separately approve exact reconciled historical evidence
+and reviewed source. The archive and review statements remain owner-attested,
+not machine proofs of deleted history or provider independence. Only the
+fixed production transport can execute the public mutation entry point.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import asdict
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Protocol
+
+from tools import github_coordination_rollover_transaction as tx
+from tools.agent_repo.coordination.leases import lease_branch_name
+from tools.github_coordination_cooperative_bootstrap import (
+    OWNER_ID,
+    OWNER_LOGIN,
+    REGISTRY_REF,
+    REPOSITORY,
+    REPOSITORY_ID,
+    REPOSITORY_NODE_ID,
+)
+from tools.github_coordination_cooperative_projection import _open_journal_directory
+from tools.github_coordination_disposable_e2e import (
+    _reject_duplicate_keys,
+    _reject_nonfinite_json_constant,
+)
+from tools.github_coordination_expired_rollover import (
+    ExpiredRolloverPreview,
+    inspect_expired_rollover,
+    preview_expired_rollover,
+    verify_expired_rollover_candidate,
+)
+from tools.github_coordination_lease_history import observe_retained_lease_history
+from tools.github_coordination_rollover_source import RolloverSourceProof, TreeEntry
+from tools.github_lease_reconciliation import _sha
+
+_SCHEMA = "cooperative_expired_rollover_intent_v1"
+_EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v1"
+_MAX_EVIDENCE_BYTES = 64 * 1024
+_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+_ARCHIVE_SCOPES = frozenset(
+    (
+        "task-roster",
+        "issue-pr-history",
+        "workflow-attempt-job-history",
+        "artifact-history",
+    )
+)
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_OWNER_STATEMENT = (
+    "I authorize exactly this same-owner expired-epoch rollover. "
+    "I have reconciled the complete Task roster and historical Issue/PR/workflow/artifact evidence "
+    "including missing or expired records, accepted the exact candidate source review and implementation review/CI, "
+    "reviewed the exact candidate workflow effects and permissions, "
+    "and quiesced other writers for the transaction. No unresolved historical or source conflict remains. "
+    "This does not authorize deletion, economic execution, automatic retry or rollback."
+)
+_FLAGS = {
+    **tx._FLAGS,
+    "disposable_test_only": False,
+    "worker_execution_authorized": False,
+}
+
+
+class _ProductionTransport(tx._RolloverTransport, Protocol):
+    def source_proof(self, preview: ExpiredRolloverPreview) -> RolloverSourceProof: ...
+    def workflow_histories(self, affected: dict[str, str]) -> list[dict[str, Any]]: ...
+    def historical_prs(self, branches: tuple[str, ...]) -> list[dict[str, Any]]: ...
+    def require_owner_acceptance(self, comment_id: int, body: str) -> None: ...
+    def require_reviewed_implementation(
+        self, main: str, evidence: dict[str, Any]
+    ) -> None: ...
+    def require_expected_new_ci(
+        self,
+        preview: ExpiredRolloverPreview,
+        *,
+        active_observed: bool = False,
+        before_creation: bool = False,
+    ) -> None: ...
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(tx._canonical_record({"value": value})).hexdigest()
+
+
+def _digest_pin(value: object, label: str) -> str:
+    if type(value) is not str or not _DIGEST.fullmatch(value) or value == "0" * 64:
+        raise ValueError(f"{label} must be an exact nonzero SHA-256")
+    return value
+
+
+def _positive(value: object, label: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{label} must be a positive native integer")
+    return value
+
+
+def _text(value: object, label: str) -> str:
+    if type(value) is not str or not value.strip() or len(value) > 4096:
+        raise ValueError(f"{label} requires bounded native text")
+    value.encode("utf-8", errors="strict")
+    return value
+
+
+def _mapping(value: object, keys: set[str], label: str) -> dict[str, Any]:
+    if (
+        type(value) is not dict
+        or any(type(k) is not str for k in value)
+        or set(value) != keys
+    ):
+        raise ValueError(f"{label} fields differ")
+    return value
+
+
+def _target(preview: ExpiredRolloverPreview, candidate_oid: str) -> str:
+    if (
+        type(preview) is not ExpiredRolloverPreview
+        or preview.repository != REPOSITORY
+        or type(preview.repository_id) is not int
+        or preview.repository_id != REPOSITORY_ID
+        or preview.repository_node_id != REPOSITORY_NODE_ID
+        or type(preview.publisher_id) is not int
+        or preview.publisher_id != OWNER_ID
+        or preview.registry_ref != REGISTRY_REF
+    ):
+        raise ValueError(
+            "production rollover target must be exact trusted owner repository"
+        )
+    _sha(preview.expected_registry_root_oid, "registry root")
+    old, new = preview.before_projection.status, preview.after_projection.status
+    if (
+        old.owner != OWNER_LOGIN
+        or new.owner != OWNER_LOGIN
+        or old.lease_epoch is None
+        or new.lease_epoch != old.lease_epoch + 1
+        or new.task_id != old.task_id
+        or new.task_revision != old.task_revision + 1
+        or old.lease_branch
+        != lease_branch_name(old.task_id, old.lease_epoch, OWNER_LOGIN)
+        or new.lease_branch
+        != lease_branch_name(old.task_id, new.lease_epoch, OWNER_LOGIN)
+        or preview.before_projection.repository != REPOSITORY
+        or preview.after_projection.repository != REPOSITORY
+    ):
+        raise ValueError("production rollover same-owner epoch fence differs")
+    tx._ref_update_variables(preview, candidate_oid)
+    return _sha(candidate_oid, "production registry candidate")
+
+
+def _base_intent(preview: ExpiredRolloverPreview, candidate_oid: str) -> dict[str, Any]:
+    _target(preview, candidate_oid)
+    return tx._transaction_intent(preview, candidate_oid, schema=_SCHEMA)
+
+
+def render_owner_rollover_authorization(
+    preview: ExpiredRolloverPreview, candidate_oid: str, evidence_sha256: str
+) -> str:
+    """Render the proposed exact approval text, NOT an approval or publisher."""
+    intent = _base_intent(preview, candidate_oid)
+    data = {
+        "schema": _EVIDENCE_SCHEMA,
+        "repository": REPOSITORY,
+        "task_id": preview.old_packet.task_id,
+        "before_oid": preview.before_oid,
+        "candidate_oid": candidate_oid,
+        "main_sha": preview.new_packet.base_sha,
+        "candidate_head_sha": preview.candidate_head_sha,
+        "intent_sha256": _digest(intent),
+        "evidence_sha256": _digest_pin(evidence_sha256, "owner evidence digest"),
+    }
+    return (
+        "<!-- cooperative-rollover-owner-authorization-v1 -->\n"
+        + _OWNER_STATEMENT
+        + "\n\n```json\n"
+        + tx._canonical_record(data).decode("utf-8")
+        + "\n```\n"
+    )
+
+
+def _decode_manifest(
+    raw: bytes,
+    *,
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+) -> tuple[dict[str, Any], set[str]]:
+    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_EVIDENCE_BYTES:
+        raise ValueError(
+            "production rollover requires bounded canonical owner evidence"
+        )
+    try:
+        evidence = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError("owner evidence must be strict JSON") from None
+    evidence = _mapping(
+        evidence,
+        {
+            "schema",
+            "binding",
+            "archive",
+            "conflict_review",
+            "implementation",
+            "unresolved",
+            "owner_statement",
+        },
+        "owner evidence",
+    )
+    if (
+        tx._canonical_record(evidence) != raw
+        or evidence["schema"] != _EVIDENCE_SCHEMA
+        or evidence["owner_statement"] != _OWNER_STATEMENT
+    ):
+        raise ValueError("owner evidence canonical bytes or statement differs")
+    if type(evidence["unresolved"]) is not list or evidence["unresolved"]:
+        raise ValueError("unresolved historical evidence prevents rollover")
+    binding = _mapping(
+        evidence["binding"],
+        {
+            "intent_sha256",
+            "source_proof_sha256",
+            "inventory_sha256",
+            "registry_history_sha256",
+            "workflow_history_sha256",
+            "historical_pr_sha256",
+        },
+        "evidence binding",
+    )
+    for k, v in binding.items():
+        _digest_pin(v, k)
+    if binding["intent_sha256"] != _digest(_base_intent(preview, candidate_oid)):
+        raise ValueError("owner evidence is for a different exact rollover intent")
+    archive = evidence["archive"]
+    if type(archive) is not list or not 4 <= len(archive) <= 64:
+        raise ValueError("owner historical archive roster differs")
+    scopes = set()
+    digests = set()
+    references = set()
+    for item in archive:
+        row = _mapping(
+            item,
+            {"scope", "reference", "sha256", "resolution"},
+            "historical archive record",
+        )
+        scope = row["scope"]
+        if type(scope) is not str or scope not in _ARCHIVE_SCOPES:
+            raise ValueError("unrecognized historical archive scope")
+        scopes.add(scope)
+        ref = _text(row["reference"], "historical evidence reference")
+        digest = _digest_pin(row["sha256"], "historical evidence digest")
+        _text(row["resolution"], "historical reconciliation basis")
+        if (scope, ref) in references:
+            raise ValueError("duplicate historical archive reference")
+        references.add((scope, ref))
+        digests.add(digest)
+    if scopes != _ARCHIVE_SCOPES:
+        raise ValueError("owner archive must cover every historical scope")
+    review = _mapping(
+        evidence["conflict_review"],
+        {
+            "candidate_head_sha",
+            "candidate_tree",
+            "reviewer",
+            "reference",
+            "sha256",
+            "result",
+            "blocking_findings",
+        },
+        "conflict review",
+    )
+    if (
+        _sha(review["candidate_head_sha"], "reviewed candidate")
+        != preview.candidate_head_sha
+        or review["result"] != "PASS"
+        or type(review["blocking_findings"]) is not int
+        or review["blocking_findings"] != 0
+    ):
+        raise ValueError("candidate conflict review is not exact and passing")
+    _sha(review["candidate_tree"], "reviewed tree")
+    _text(review["reviewer"], "conflict reviewer")
+    _text(review["reference"], "conflict review reference")
+    digests.add(_digest_pin(review["sha256"], "conflict review evidence digest"))
+    implementation = _mapping(
+        evidence["implementation"],
+        {
+            "pr_number",
+            "pr_head_sha",
+            "merge_sha",
+            "fast_run_id",
+            "full_run_id",
+            "review_run_id",
+            "integrated_run_id",
+        },
+        "implementation review and CI",
+    )
+    _sha(implementation["pr_head_sha"], "implementation PR HEAD")
+    _sha(implementation["merge_sha"], "implementation merge")
+    for key in (
+        "pr_number",
+        "fast_run_id",
+        "full_run_id",
+        "review_run_id",
+        "integrated_run_id",
+    ):
+        _positive(implementation[key], key)
+    if (
+        len(
+            {
+                implementation[k]
+                for k in (
+                    "fast_run_id",
+                    "full_run_id",
+                    "review_run_id",
+                    "integrated_run_id",
+                )
+            }
+        )
+        != 4
+    ):
+        raise ValueError("implementation CI identities must be distinct")
+    return evidence, digests
+
+
+def _decode_evidence(
+    raw: bytes,
+    files: Mapping[str, bytes],
+    *,
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+) -> dict[str, Any]:
+    evidence, digests = _decode_manifest(
+        raw, preview=preview, candidate_oid=candidate_oid
+    )
+    if (
+        type(files) is not dict
+        or any(
+            type(k) is not str or type(v) is not bytes or not v
+            for k, v in files.items()
+        )
+        or set(files) != digests
+    ):
+        raise ValueError("exact archive and review evidence files required")
+    if sum(len(v) for v in files.values()) > _MAX_ARCHIVE_BYTES:
+        raise ValueError("archive evidence exceeds bound")
+    if any(hashlib.sha256(v).hexdigest() != k for k, v in files.items()):
+        raise ValueError("archive or review evidence bytes differ")
+    return evidence
+
+
+def _affected_history(
+    api: _ProductionTransport,
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+    *,
+    after: bool,
+) -> tuple[dict[str, str], Any]:
+    oid = candidate_oid if after else preview.before_oid
+    history = observe_retained_lease_history(
+        api,
+        snapshot=tx._snapshot(preview, oid, after=after),
+        expected_root_oid=_sha(preview.expected_registry_root_oid, "registry root"),
+    )
+    old = preview.before_projection.status
+    assert old.lease_branch is not None
+    affected = {old.lease_branch: _sha(old.head_sha, "old HEAD")}
+    for epoch in history.retained:
+        status = epoch.projection.status
+        if status.owner != OWNER_LOGIN or status.lease_branch is None:
+            raise ValueError("retained production owner fence differs")
+        head = _sha(status.head_sha, "retained HEAD")
+        if status.lease_branch in affected and affected[status.lease_branch] != head:
+            raise ValueError("retained production ref collides")
+        affected[status.lease_branch] = head
+    return affected, history
+
+
+def _validate_histories(
+    histories: Any, affected: dict[str, str]
+) -> list[dict[str, Any]]:
+    if type(histories) is not list or len(histories) != len(affected):
+        raise ValueError("all affected epoch workflow histories required")
+    observed = {}
+    seen_runs = set()
+    seen_jobs = set()
+    seen_artifacts = set()
+    seen_nodes = set()
+    for row in histories:
+        if type(row) is not dict:
+            raise ValueError("native workflow history required")
+        branch = row.get("branch")
+        if (
+            type(branch) is not str
+            or branch not in affected
+            or branch in observed
+            or row.get("schema") != "fenced_visible_workflow_history_v1"
+            or row.get("repository") != REPOSITORY
+            or row.get("repository_id") != REPOSITORY_ID
+            or row.get("repository_node_id") != REPOSITORY_NODE_ID
+            or row.get("head_sha") != affected[branch]
+            or row.get("visible_census_double_read") is not True
+        ):
+            raise ValueError("production workflow history identity differs")
+        for key in (
+            "historical_roster_complete",
+            "artifact_history_complete",
+            "artifact_bytes_verified",
+            "lease_reassignment_authorized",
+            "cleanup_authorized",
+        ):
+            if row.get(key) is not False:
+                raise ValueError("workflow census may not assert authority")
+        runs = row.get("runs")
+        if type(runs) is not list:
+            raise ValueError("workflow run roster malformed")
+        for run in runs:
+            rid = _positive(run["run_id"], "run id")
+            if rid in seen_runs:
+                raise ValueError("duplicate run across epoch histories")
+            seen_runs.add(rid)
+            for attempt in run["attempts"]:
+                for job in attempt["jobs"]:
+                    jid = _positive(job["id"], "job id")
+                    if jid in seen_jobs:
+                        raise ValueError("duplicate job across epoch histories")
+                    seen_jobs.add(jid)
+            for artifact in run["artifacts"]:
+                aid = _positive(artifact["id"], "artifact id")
+                node = _text(artifact["node_id"], "artifact node")
+                if aid in seen_artifacts or node in seen_nodes:
+                    raise ValueError("duplicate artifact across epoch histories")
+                seen_artifacts.add(aid)
+                seen_nodes.add(node)
+        observed[branch] = row
+    return [observed[name] for name in sorted(affected)]
+
+
+def _observe_before(
+    api: _ProductionTransport,
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+) -> tuple[dict[str, str], RolloverSourceProof]:
+    api.require_identity(preview)
+    expected = tx._expected_refs(preview, candidate_oid, after=False)
+    if tx._read_refs(api, preview) != expected:
+        raise ValueError("production rollover exact before refs differ")
+    verify_expired_rollover_candidate(preview, candidate_oid=candidate_oid, api=api)
+    proof = api.source_proof(preview)
+    if (
+        type(proof) is not RolloverSourceProof
+        or proof.task_contract_digest != preview.old_packet.contract_digest()
+    ):
+        raise ValueError("production local source proof differs")
+    affected, history = _affected_history(api, preview, candidate_oid, after=False)
+    histories = _validate_histories(api.workflow_histories(affected), affected)
+    prs = api.historical_prs(tuple(sorted(affected)))
+    inventory = api.inventory()
+    old_branch = preview.before_projection.status.lease_branch
+    current = next(row for row in histories if row["branch"] == old_branch)
+    fresh = preview_expired_rollover(
+        tx._snapshot(preview, preview.before_oid, after=False),
+        tx._expired_lease(preview),
+        inventory,
+        previous_packet=preview.old_packet,
+        expected_main_sha=preview.new_packet.base_sha,
+        candidate_head_sha=preview.candidate_head_sha,
+        attempts=current["latest_attempts"],
+        artifacts=current["artifact_observations"],
+        now=tx._EPOCH + timedelta(microseconds=preview.observed_at_us),
+        expected_projection_publisher_id=OWNER_ID,
+        api=api,
+        expected_registry_root_oid=preview.expected_registry_root_oid,
+    )
+    if fresh != preview:
+        raise ValueError("production fresh reconciliation differs from exact proposal")
+    if (
+        _validate_histories(api.workflow_histories(affected), affected) != histories
+        or api.historical_prs(tuple(sorted(affected))) != prs
+    ):
+        raise ValueError("production history changed during inventory")
+    new_branch = preview.after_projection.status.lease_branch
+    if new_branch is None or api.historical_prs((new_branch,)):
+        raise ValueError("prospective epoch has prior PR history")
+    api.require_expected_new_ci(preview, before_creation=True)
+    api.require_identity(preview)
+    if tx._read_refs(api, preview) != expected:
+        raise ValueError("production refs changed during before observation")
+    binding = {
+        "intent_sha256": _digest(_base_intent(preview, candidate_oid)),
+        "source_proof_sha256": _digest(asdict(proof)),
+        "inventory_sha256": _digest(inventory),
+        "registry_history_sha256": _digest(asdict(history)),
+        "workflow_history_sha256": _digest(histories),
+        "historical_pr_sha256": _digest(prs),
+    }
+    return binding, proof
+
+
+def _execute(
+    preview: ExpiredRolloverPreview,
+    *,
+    candidate_oid: str,
+    api: _ProductionTransport,
+    evidence_bytes: bytes,
+    evidence_files: dict[str, bytes],
+    expected_evidence_sha256: str,
+    owner_comment_id: int,
+    journal_directory: Path,
+    apply: bool = False,
+) -> dict[str, object]:
+    """Private mechanism; public entry fixes the authenticated HTTP transport."""
+    if apply is not True:
+        raise ValueError("production rollover requires explicit owner apply=True")
+    candidate = _target(preview, candidate_oid)
+    digest = _digest_pin(expected_evidence_sha256, "expected owner evidence")
+    if (
+        type(evidence_bytes) is not bytes
+        or hashlib.sha256(evidence_bytes).hexdigest() != digest
+    ):
+        raise ValueError("expected owner evidence SHA-256 differs")
+    evidence = _decode_evidence(
+        evidence_bytes, evidence_files, preview=preview, candidate_oid=candidate
+    )
+    comment = _positive(owner_comment_id, "owner approval comment")
+    body = render_owner_rollover_authorization(preview, candidate, digest)
+    authorization = {
+        "evidence_sha256": digest,
+        "owner_comment_id": comment,
+        "owner_body_sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "binding": evidence["binding"],
+        "implementation": evidence["implementation"],
+        "archive_digests": sorted(evidence_files),
+        "evidence_manifest": evidence,
+    }
+    intent = {**_base_intent(preview, candidate), "owner_authorization": authorization}
+
+    def approve() -> None:
+        api.require_owner_acceptance(comment, body)
+        api.require_reviewed_implementation(
+            preview.new_packet.base_sha, evidence["implementation"]
+        )
+        api.require_owner_acceptance(comment, body)
+
+    def before() -> None:
+        approve()
+        binding, proof = _observe_before(api, preview, candidate)
+        if (
+            binding != evidence["binding"]
+            or proof.candidate_tree != evidence["conflict_review"]["candidate_tree"]
+        ):
+            raise ValueError(
+                "fresh production observations differ from owner-approved evidence"
+            )
+        api.require_owner_acceptance(comment, body)
+        if tx._read_refs(api, preview) != tx._expected_refs(
+            preview, candidate, after=False
+        ):
+            raise ValueError("production ref fence changed after owner approval")
+
+    def after(published: bool) -> None:
+        api.require_identity(preview)
+        expected = tx._expected_refs(preview, candidate, after=True)
+        if tx._read_refs(api, preview) != expected:
+            raise ValueError("production rollover after refs differ")
+        observed = inspect_expired_rollover(preview, candidate_oid=candidate, api=api)
+        state = (
+            "AFTER_OBSERVED_UNATTRIBUTED"
+            if published
+            else "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+        )
+        if observed["state"] != state:
+            raise ValueError("production rollover projection state differs")
+        inventory, names = tx._observe_visible_after(
+            api,
+            preview,
+            candidate,
+            projection_published=published,
+            allow_new_active=True,
+        )
+        affected, _ = _affected_history(api, preview, candidate, after=True)
+        # Newly created source ref may trigger the expected Fast CI. Workflow metadata alone is not permission proof.
+        # This is not approval of that CI or permission to start worker tasks.
+        expected_names = set(affected) | {preview.after_projection.status.lease_branch}
+        if set(names) != expected_names:
+            raise ValueError("production after affected history roster differs")
+        histories = _validate_histories(api.workflow_histories(affected), affected)
+        if (
+            _digest(histories) != evidence["binding"]["workflow_history_sha256"]
+            or _digest(api.historical_prs(tuple(sorted(affected))))
+            != evidence["binding"]["historical_pr_sha256"]
+        ):
+            raise ValueError("old production epoch history changed after CAS")
+        new_branch = preview.after_projection.status.lease_branch
+        if new_branch is None or api.historical_prs((new_branch,)):
+            raise ValueError("new epoch has unexpected PR history")
+        api.require_expected_new_ci(
+            preview,
+            active_observed=preview.after_projection.status.lease_branch
+            in inventory["unfinished_workflow_branches"],
+        )
+        api.require_owner_acceptance(comment, body)
+        api.require_identity(preview)
+        if tx._read_refs(api, preview) != expected:
+            raise ValueError("production rollover after fence changed")
+
+    return tx._execute_journaled_rollover(
+        preview,
+        candidate,
+        api=api,
+        journal_directory=journal_directory,
+        intent=intent,
+        require_before=before,
+        require_after=after,
+        schema=_SCHEMA,
+        receipt_schema="cooperative_expired_rollover_observation_v1",
+        flags={
+            **_FLAGS,
+            "owner_authorization_observed": True,
+            "historical_roster_machine_verified": False,
+            "external_writers_excluded": False,
+        },
+    )
+
+
+def _recover(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    api: _ProductionTransport,
+    journal_directory: Path,
+) -> dict[str, object]:
+    before = _sha(expected_before_oid, "recovery before")
+    candidate = _sha(expected_candidate_oid, "recovery candidate")
+    digest = _digest_pin(expected_evidence_sha256, "recovery owner evidence")
+    directory = _open_journal_directory(journal_directory, exclusive=False)
+    name = f"rollover-{before}.jsonl"
+    try:
+        first = tx._read_journal(directory, name, expected=None, schema=_SCHEMA)
+        identity = tx._directory_identity(os.fstat(directory))
+        intent = first[0][0]["intent"]
+        if (
+            intent.get("repository") != REPOSITORY
+            or intent.get("candidate_oid") != candidate
+        ):
+            raise ValueError("production recovery target differs")
+        auth = _mapping(
+            intent.get("owner_authorization"),
+            {
+                "evidence_sha256",
+                "owner_comment_id",
+                "owner_body_sha256",
+                "binding",
+                "implementation",
+                "archive_digests",
+                "evidence_manifest",
+            },
+            "recovery owner authorization",
+        )
+        if auth["evidence_sha256"] != digest:
+            raise ValueError("production recovery evidence pin differs")
+        preview = tx._restore_preview_from_intent(api, intent, before, candidate)
+        _target(preview, candidate)
+        manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
+        manifest, digests = _decode_manifest(
+            manifest_bytes, preview=preview, candidate_oid=candidate
+        )
+        if (
+            hashlib.sha256(manifest_bytes).hexdigest() != digest
+            or auth["binding"] != manifest["binding"]
+            or auth["implementation"] != manifest["implementation"]
+            or auth["archive_digests"] != sorted(digests)
+        ):
+            raise ValueError(
+                "production recovery evidence manifest differs from approved digest"
+            )
+        _positive(auth["owner_comment_id"], "journal owner approval comment")
+        if tx._canonical_record(intent) != tx._canonical_record(
+            {**_base_intent(preview, candidate), "owner_authorization": auth}
+        ):
+            raise ValueError(
+                "production journal intent differs from immutable candidate"
+            )
+        body = render_owner_rollover_authorization(preview, candidate, digest)
+        if hashlib.sha256(body.encode()).hexdigest() != auth[
+            "owner_body_sha256"
+        ] or auth["binding"]["intent_sha256"] != _digest(
+            _base_intent(preview, candidate)
+        ):
+            raise ValueError("production journal approval binding differs")
+        api.require_identity(preview)
+        refs = tx._read_refs(api, preview)
+        if refs == tx._expected_refs(preview, candidate, after=False):
+            result = verify_expired_rollover_candidate(
+                preview, candidate_oid=candidate, api=api
+            )
+            _affected_history(api, preview, candidate, after=False)
+            state = result["state"]
+        elif refs == tx._expected_refs(preview, candidate, after=True):
+            result = inspect_expired_rollover(preview, candidate_oid=candidate, api=api)
+            _affected_history(api, preview, candidate, after=True)
+            state = result["state"]
+        else:
+            state = "CONFLICTING_REFS_HOLD"
+        api.require_identity(preview)
+        if (
+            tx._read_refs(api, preview) != refs
+            or tx._read_journal(directory, name, expected=intent, schema=_SCHEMA)
+            != first
+            or tx._directory_identity(journal_directory.lstat()) != identity
+        ):
+            raise ValueError("production recovery observation changed")
+        return {
+            "schema": "cooperative_expired_rollover_recovery_v1",
+            "state": state,
+            "journal_stage": first[0][-1]["stage"],
+            "journal_sha256": first[1],
+            "before_oid": before,
+            "candidate_oid": candidate,
+            "observed_registry_oid": refs.registry,
+            "observed_new_branch_oid": refs.new,
+            "proposal_reconstructed_from_journal": True,
+            "write_attribution_verified": False,
+            **_FLAGS,
+        }
+    finally:
+        os.close(directory)
+
+
+def observe_cooperative_rollover_binding(
+    token: str,
+    preview: ExpiredRolloverPreview,
+    *,
+    candidate_oid: str,
+    source_repository: Path,
+    resolutions: dict[str, TreeEntry | None],
+) -> dict[str, Any]:
+    """Read-only exact binding for owner review; both candidate objects must exist remotely."""
+    from tools.github_coordination_cooperative_rollover_http import _WriterApi
+
+    candidate = _target(preview, candidate_oid)
+    old = preview.before_projection.status
+    assert old.lease_epoch is not None
+    api = _WriterApi(
+        token,
+        task_id=old.task_id,
+        epoch=old.lease_epoch,
+        preview=preview,
+        candidate_oid=candidate,
+        source_repository=source_repository,
+        resolutions=resolutions,
+    )
+    binding, proof = _observe_before(api, preview, candidate)
+    return {
+        "schema": "cooperative_expired_rollover_binding_v1",
+        "decision": "HOLD",
+        "binding": binding,
+        "source_proof": asdict(proof),
+        **_FLAGS,
+    }
+
+
+def execute_cooperative_rollover(
+    token: str,
+    preview: ExpiredRolloverPreview,
+    *,
+    candidate_oid: str,
+    source_repository: Path,
+    resolutions: dict[str, TreeEntry | None],
+    evidence_bytes: bytes,
+    evidence_files: dict[str, bytes],
+    expected_evidence_sha256: str,
+    owner_comment_id: int,
+    journal_directory: Path,
+    apply: bool = False,
+) -> dict[str, object]:
+    """One reviewed, owner-authorized production transaction, not a generic writer.
+
+    Candidates must already be remotely readable immutable objects. The trusted
+    owner's exact acceptance on Issue #1057 must bind separately reconciled
+    historical evidence and the reviewed candidate. All other writers must
+    remain quiescent. Never replay uncertain intents or delete retained refs.
+    """
+    if apply is not True:
+        raise ValueError("production rollover requires explicit owner apply=True")
+    from tools.github_coordination_cooperative_rollover_http import _WriterApi
+
+    candidate = _target(preview, candidate_oid)
+    if type(evidence_bytes) is not bytes or hashlib.sha256(
+        evidence_bytes
+    ).hexdigest() != _digest_pin(expected_evidence_sha256, "expected owner evidence"):
+        raise ValueError("owner evidence digest differs")
+    if type(source_repository) is not type(Path()) or type(resolutions) is not dict:
+        raise ValueError(
+            "production source proof requires native local repository and pins"
+        )
+    evidence = _decode_evidence(
+        evidence_bytes, evidence_files, preview=preview, candidate_oid=candidate
+    )
+    comment = _positive(owner_comment_id, "owner approval comment")
+    body = render_owner_rollover_authorization(
+        preview, candidate, expected_evidence_sha256
+    )
+    old = preview.before_projection.status
+    assert old.lease_epoch is not None
+    api = _WriterApi(
+        token,
+        task_id=old.task_id,
+        epoch=old.lease_epoch,
+        preview=preview,
+        candidate_oid=candidate,
+        source_repository=source_repository,
+        resolutions=resolutions,
+        owner_comment_id=comment,
+        implementation=evidence["implementation"],
+        authorization_body=body,
+        enabled=True,
+    )
+    return _execute(
+        preview,
+        candidate_oid=candidate,
+        api=api,
+        evidence_bytes=evidence_bytes,
+        evidence_files=evidence_files,
+        expected_evidence_sha256=expected_evidence_sha256,
+        owner_comment_id=comment,
+        journal_directory=journal_directory,
+        apply=True,
+    )
+
+
+def recover_cooperative_rollover(
+    token: str,
+    *,
+    task_id: str,
+    epoch: int,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    journal_directory: Path,
+) -> dict[str, object]:
+    """Read-only independent recovery; no owner mutation opt-in, even after expiry."""
+    from tools.github_coordination_cooperative_rollover_http import _WriterApi
+
+    api = _WriterApi(
+        token, task_id=task_id, epoch=epoch, candidate_oid=expected_candidate_oid
+    )
+    return _recover(
+        expected_before_oid=expected_before_oid,
+        expected_candidate_oid=expected_candidate_oid,
+        expected_evidence_sha256=expected_evidence_sha256,
+        api=api,
+        journal_directory=journal_directory,
+    )
+
+
+__all__ = [
+    "observe_cooperative_rollover_binding",
+    "render_owner_rollover_authorization",
+    "execute_cooperative_rollover",
+    "recover_cooperative_rollover",
+]

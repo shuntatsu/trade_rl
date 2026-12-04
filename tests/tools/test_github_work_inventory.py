@@ -124,7 +124,13 @@ def test_live_adapter_compare_uses_head_to_main_direction(
 
     def fake_request(method: str, suffix: str) -> dict[str, object]:
         requested.append((method, suffix))
-        return {"status": "behind", "ahead_by": 0, "behind_by": 13}
+        return {
+            "status": "behind",
+            "ahead_by": 0,
+            "behind_by": 13,
+            "base_commit": {"sha": "c" * 40},
+            "merge_base_commit": {"sha": "a" * 40},
+        }
 
     monkeypatch.setattr(api._reader, "_request_json", fake_request)
     head_sha = "c" * 40
@@ -959,7 +965,13 @@ def test_inventory_rejects_foreign_url_identity_before_request(
     def fake_request(method: str, suffix: str, **kwargs: object) -> object:
         requested.append(suffix)
         if suffix.startswith("compare/"):
-            return {"status": "behind", "ahead_by": 0, "behind_by": 1}
+            return {
+                "status": "behind",
+                "ahead_by": 0,
+                "behind_by": 1,
+                "base_commit": {"sha": "a" * 40},
+                "merge_base_commit": {"sha": "b" * 40},
+            }
         return []
 
     monkeypatch.setattr(api._reader, "_request_json", fake_request)
@@ -1605,3 +1617,75 @@ def test_default_scope_does_not_call_all_issue_api() -> None:
     assert report["task_scope"] == "open_issue_comments_only"
     assert "closed_issue_count" not in report
     assert "task_projections" not in report
+
+
+@pytest.mark.parametrize(
+    ("head", "main", "status", "ahead", "behind", "base", "merge_base"),
+    [
+        ("a", "b", "ahead", 2, 0, "c", "c"),
+        ("a", "b", "ahead", 2, 0, "a", "b"),
+        ("a", "b", "behind", 0, 2, "a", "a"),
+        ("a", "b", "diverged", 2, 3, "a", "a"),
+        ("a", "b", "diverged", 2, 3, "a", "b"),
+        ("a", "b", "identical", 0, 0, "a", "a"),
+        ("a", "a", "ahead", 2, 0, "a", "a"),
+        ("a", "a", "identical", 0, 0, "a", "c"),
+        ("a", "b", "ahead", 2, 0, None, "a"),
+        ("a", "b", "ahead", 2, 0, "a", None),
+        ("a", "b", "ahead", 2, 0, "a", "0"),
+    ],
+)
+def test_compare_adapter_rejects_unbound_or_inconsistent_response(
+    monkeypatch: pytest.MonkeyPatch,
+    head: str,
+    main: str,
+    status: str,
+    ahead: int,
+    behind: int,
+    base: str | None,
+    merge_base: str | None,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    payload: dict[str, object] = {
+        "status": status,
+        "ahead_by": ahead,
+        "behind_by": behind,
+    }
+    if base is not None:
+        payload["base_commit"] = {"sha": base * 40}
+    if merge_base is not None:
+        payload["merge_base_commit"] = {"sha": merge_base * 40}
+    monkeypatch.setattr(api._reader, "_request_json", lambda *_: payload)
+    with pytest.raises(ValueError, match="compare"):
+        api.compare_head_to_main(head * 40, main * 40)
+
+
+@pytest.mark.parametrize(
+    ("head", "main", "status", "ahead", "behind", "merge_base", "expected"),
+    [
+        ("a", "b", "ahead", 2, 0, "a", "head_in_main"),
+        ("a", "b", "behind", 0, 2, "b", "main_in_head"),
+        ("a", "b", "diverged", 2, 3, "c", "diverged"),
+        ("a", "a", "identical", 0, 0, "a", "identical"),
+    ],
+)
+def test_compare_adapter_accepts_bound_consistent_response(
+    monkeypatch: pytest.MonkeyPatch,
+    head: str,
+    main: str,
+    status: str,
+    ahead: int,
+    behind: int,
+    merge_base: str,
+    expected: str,
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    payload = {
+        "status": status,
+        "ahead_by": ahead,
+        "behind_by": behind,
+        "base_commit": {"sha": head * 40},
+        "merge_base_commit": {"sha": merge_base * 40},
+    }
+    monkeypatch.setattr(api._reader, "_request_json", lambda *_: payload)
+    assert api.compare_head_to_main(head * 40, main * 40) == expected

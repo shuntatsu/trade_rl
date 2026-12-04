@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Sequence
 
 import pytest
 
@@ -246,3 +247,93 @@ def test_bare_repository_is_one_registration(
     assert report["worktrees"] == 1
     assert report["local_branches"] == 0
     assert report["cleanup_authorized"] is False
+
+
+def test_bare_with_linked_registration_counts_both(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "bare"
+    repo.mkdir()
+    git(repo, "init", "--bare", "-b", "main")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git(seed, "init", "-b", "main")
+    git(
+        seed,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    git(seed, "push", str(repo), "main")
+    linked = tmp_path / "linked"
+    git(repo, "worktree", "add", "--detach", str(linked), "main")
+    for cwd in (repo, linked):
+        assert main([], cwd=cwd) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["worktrees"] == 2
+        assert report["local_branches"] == 1
+        assert report["cleanup_authorized"] is False
+
+
+def test_dangling_registration_symlink_cannot_pass_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    registrations = repo / ".git" / "worktrees"
+    registrations.mkdir()
+    try:
+        (registrations / "dangling").symlink_to(
+            registrations / "absent", target_is_directory=True
+        )
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable")
+    assert main([], cwd=repo) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "symlinked worktree registration" in output.err
+
+
+def test_registration_drift_with_real_git_is_not_success(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools import local_workspace_budget as budget
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    original_read = budget._read
+    added = False
+
+    def read(args: Sequence[str], cwd: Path) -> bytes:
+        nonlocal added
+        if args == budget.WORKTREES and not added:
+            git(repo, "worktree", "add", "--detach", str(tmp_path / "linked"))
+            added = True
+        return original_read(args, cwd)
+
+    monkeypatch.setattr(budget, "_read", read)
+    assert main([], cwd=repo) == 2
+    assert added
+    output = capsys.readouterr()
+    assert not output.out
+    assert "worktree registrations changed during observation" in output.err

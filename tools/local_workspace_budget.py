@@ -1,4 +1,4 @@
-"""Observe local Git workspace counts, never authorize or perform cleanup."""
+"""Observe Git workspace counts for files-backed refs; never authorize cleanup."""
 
 from __future__ import annotations
 
@@ -117,10 +117,7 @@ def _registration_names(common_dir: Path) -> frozenset[str]:
         raise BudgetError("could not observe worktree registration directory") from exc
 
 
-def _read_worktrees(cwd: Path) -> bytes:
-    # Git can silently omit an administrative directory with a missing or
-    # empty gitdir file. The primary worktree plus every linked registration
-    # must be accounted for, even when Git reports success without diagnostics.
+def _common_dir(cwd: Path) -> Path:
     raw = _read(("rev-parse", "--path-format=absolute", "--git-common-dir"), cwd)
     if not raw.endswith(b"\n"):
         raise BudgetError("invalid Git common directory")
@@ -131,12 +128,67 @@ def _read_worktrees(cwd: Path) -> bytes:
         raise BudgetError("could not observe Git common directory") from exc
     if not valid:
         raise BudgetError("invalid Git common directory")
+    return common_dir
+
+
+def _read_worktrees(cwd: Path) -> bytes:
+    # Git can silently omit an administrative directory with a missing or
+    # empty gitdir file. The primary worktree plus every linked registration
+    # must be accounted for, even when Git reports success without diagnostics.
+    common_dir = _common_dir(cwd)
     before = _registration_names(common_dir)
     roster = _read(WORKTREES, cwd)
     if before != _registration_names(common_dir):
         raise BudgetError("worktree registrations changed during observation")
     if count_worktrees(roster) != 1 + len(before):
         raise BudgetError("incomplete worktree registration roster")
+    return roster
+
+
+def _loose_branch_names(common_dir: Path) -> frozenset[bytes]:
+    directory = common_dir / "refs" / "heads"
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            return frozenset()
+        if not stat.S_ISDIR(mode):
+            raise BudgetError("invalid loose local branch directory")
+        names = set()
+        pending = [directory]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif not entry.name.endswith(".lock"):
+                        names.add(
+                            b"refs/heads/"
+                            + os.fsencode(path.relative_to(directory).as_posix())
+                        )
+        return frozenset(names)
+    except OSError as exc:
+        raise BudgetError("could not observe loose local branch directory") from exc
+
+
+def _read_branches(cwd: Path) -> bytes:
+    # for-each-ref silently omits dangling symbolic refs. For the files
+    # backend, every loose ref must appear in the roster (packed refs may
+    # add entries). Other storage backends lack this independent check.
+    storage = _read(
+        ("config", "--local", "--default", "files", "--get", "extensions.refStorage"),
+        cwd,
+    )
+    if storage != b"files\n":
+        raise BudgetError("unsupported local Git ref storage")
+    common_dir = _common_dir(cwd)
+    before = _loose_branch_names(common_dir)
+    roster = _read(BRANCHES, cwd)
+    if before != _loose_branch_names(common_dir):
+        raise BudgetError("loose local branches changed during observation")
+    if not before.issubset(roster.split(b"\n")):
+        raise BudgetError("incomplete loose local branch roster")
     return roster
 
 
@@ -153,7 +205,7 @@ def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
             raise BudgetError("Git repository environment overrides are not supported")
         report = observe(
             lambda args: (
-                _read_worktrees(start) if args == WORKTREES else _read(args, start)
+                _read_worktrees(start) if args == WORKTREES else _read_branches(start)
             )
         )
     except BudgetError as exc:

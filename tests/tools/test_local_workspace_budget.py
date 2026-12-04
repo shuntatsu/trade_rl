@@ -337,3 +337,89 @@ def test_registration_drift_with_real_git_is_not_success(
     output = capsys.readouterr()
     assert not output.out
     assert "worktree registrations changed during observation" in output.err
+
+
+def test_dangling_symbolic_branch_cannot_pass_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    for i in range(9):
+        git(repo, "branch", f"task-{i}")
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 10
+    git(repo, "symbolic-ref", "refs/heads/dangling", "refs/heads/absent")
+    result = subprocess.run(
+        ["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/heads"],
+        capture_output=True,
+        check=True,
+    )
+    assert not result.stderr
+    assert count_local_branches(result.stdout) == 10
+    assert (repo / ".git" / "refs" / "heads" / "dangling").is_file()
+    assert main([], cwd=repo) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "incomplete loose local branch roster" in output.err
+
+
+def test_packed_and_symbolic_branches_count_normally(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    git(repo, "branch", "nested/packed")
+    git(repo, "pack-refs", "--all", "--prune")
+    git(repo, "symbolic-ref", "refs/heads/nested/alias", "refs/heads/main")
+    assert main([], cwd=repo) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["local_branches"] == 3
+    assert report["cleanup_authorized"] is False
+
+
+def test_unverified_ref_storage_is_not_success(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools import local_workspace_budget as budget
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    original_read = budget._read
+
+    def read(args: Sequence[str], cwd: Path) -> bytes:
+        if args[0] == "config":
+            return b"reftable\n"
+        return original_read(args, cwd)
+
+    monkeypatch.setattr(budget, "_read", read)
+    assert main([], cwd=repo) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "unsupported local Git ref storage" in output.err

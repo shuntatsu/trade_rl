@@ -100,6 +100,12 @@ def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
     parser.parse_args(argv)
     start = Path.cwd() if cwd is None else cwd
     try:
+        # The counts must describe the repository selected by cwd, not an
+        # unrelated Git directory or worktree selected by inherited variables.
+        if any(
+            key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+        ):
+            raise BudgetError("Git repository environment overrides are not supported")
         report = observe(lambda args: _read(args, start))
     except BudgetError as exc:
         print(f"local_workspace_budget: {exc}", file=sys.stderr)

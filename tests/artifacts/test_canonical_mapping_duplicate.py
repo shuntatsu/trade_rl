@@ -75,3 +75,46 @@ def test_generic_unique_mapping_preserves_wire_identity():
     assert canonical_json_bytes(value) == expected
     assert content_digest(value) == sha256(expected).hexdigest()
     assert canonical_json_bytes(freeze_json_value(value)) == expected
+
+
+class WireAlias(str):
+    def __hash__(self):
+        return hash("same") ^ 1
+
+    def __eq__(self, other):
+        return False
+
+    def __str__(self):
+        return "not-the-wire-name"
+
+
+@pytest.mark.parametrize(
+    "convert", [to_json_value, canonical_json_bytes, freeze_json_value, content_digest]
+)
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("generic", [False, True])
+def test_string_subclass_wire_alias_rejected(convert, nested, generic):
+    entries = [("same", 1), (WireAlias("same"), 2)]
+    mapping = GenericMembers(entries) if generic else dict(entries)
+    value = {"nested": [mapping]} if nested else mapping
+    with pytest.raises(ValueError, match="duplicate JSON member"):
+        convert(value)
+
+
+class WireOrder(str):
+    def __lt__(self, other):
+        raise AssertionError("custom ordering must not run")
+
+    def __str__(self):
+        raise AssertionError("custom conversion must not run")
+
+
+def test_string_subclass_unique_names_are_canonical():
+    value = GenericMembers([(WireOrder("z"), 2), (WireOrder("a"), 1)])
+    expected = b'{"a":1,"z":2}'
+    converted = to_json_value(value)
+    assert isinstance(converted, dict)
+    assert all(type(key) is str for key in converted)
+    assert canonical_json_bytes(value) == expected
+    assert content_digest(value) == sha256(expected).hexdigest()
+    assert canonical_json_bytes(freeze_json_value(value)) == expected

@@ -155,3 +155,37 @@ def test_broken_ref_warning_is_not_a_complete_roster(
 def test_newline_in_worktree_path_counts_as_one_registration() -> None:
     raw = b"worktree /repo/new\nline\0HEAD " + b"a" * 40 + b"\0detached\0\0"
     assert count_worktrees(raw) == 1
+
+
+@pytest.mark.parametrize("selector", ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"])
+def test_repository_override_cannot_report_another_budget(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+) -> None:
+    repo = tmp_path / "repo"
+    other = tmp_path / "other"
+    for directory in (repo, other):
+        directory.mkdir()
+        git(directory, "init", "-b", "main")
+        git(
+            directory,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        )
+    for i in range(10):
+        git(repo, "branch", f"task-{i}")
+    assert main([], cwd=repo) == 1
+    capsys.readouterr()
+    monkeypatch.setenv(
+        selector, str(other if selector == "GIT_WORK_TREE" else other / ".git")
+    )
+    assert main([], cwd=repo) == 2
+    assert not capsys.readouterr().out

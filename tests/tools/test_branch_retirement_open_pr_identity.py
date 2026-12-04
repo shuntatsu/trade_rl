@@ -409,7 +409,7 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
         assert apply() == (_BRANCH,)
         assert deletion_calls == [(BranchInfo(_BRANCH, _SOURCE, False),)]
         assert branches == [BranchInfo("main", _MAIN, False)]
-        assert requests.count(("branches", None, 1)) == 2
+        assert requests.count(("branches", None, 1)) == 3
     else:
         expected = {
             "local-head": "PR/workflow/protection changed before retirement",

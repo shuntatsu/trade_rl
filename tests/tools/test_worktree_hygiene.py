@@ -1038,3 +1038,44 @@ def test_ignored_data_short_circuits_before_tree_walk(
 
     monkeypatch.setattr(wh, "_scan_tree", forbidden)
     assert reasons(plan(env, capsys))["data"] == "ignored-data"
+
+
+@pytest.mark.parametrize(
+    "name,is_directory", [(".pytest_cache", False), ("archive.pyc", True)]
+)
+def test_ignored_cache_name_requires_matching_entry_type(
+    env: Env, capsys: pytest.CaptureFixture[str], name: str, is_directory: bool
+) -> None:
+    wt = env.add("misnamed-cache")
+    exclude = env.repo / ".git" / "info" / "exclude"
+    with exclude.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n{name}\n")
+    entry = wt / name
+    if is_directory:
+        entry.mkdir()
+        entry = entry / "precious.txt"
+    entry.write_bytes(b"irreplaceable test data")
+    env.age(wt)
+    status = git(
+        wt, "status", "--porcelain", "--ignored=matching", "--untracked-files=all"
+    )
+    assert status == f"!! {name}" + ("/" if is_directory else "")
+    reason = reasons(plan(env, capsys))["misnamed-cache"]
+    assert env.run("--apply") == 0
+    assert entry.is_file(), "non-cache data was removed"
+    assert entry.read_bytes() == b"irreplaceable test data"
+    assert reason == "ignored-data"
+
+
+def test_regular_ignored_bytecode_file_is_still_removable(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt = env.add("bytecode")
+    exclude = env.repo / ".git" / "info" / "exclude"
+    with exclude.open("a", encoding="utf-8") as stream:
+        stream.write("\n*.pyc\n")
+    (wt / "module.pyc").write_bytes(b"\0")
+    env.age(wt)
+    assert reasons(plan(env, capsys))["bytecode"] == "removable"
+    assert env.run("--apply") == 0
+    assert not wt.exists()

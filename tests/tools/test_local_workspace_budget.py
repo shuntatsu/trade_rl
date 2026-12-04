@@ -475,9 +475,15 @@ def test_loose_branch_drift_with_real_git_is_not_success(
 
 
 @pytest.mark.parametrize("packed_parent", [True, False])
+@pytest.mark.parametrize("child", ["task/child", "task/sub/child"])
 def test_conflicting_parent_child_branch_roster_is_not_success(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], packed_parent: bool
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    packed_parent: bool,
+    child: str,
 ) -> None:
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "files")
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -496,12 +502,14 @@ def test_conflicting_parent_child_branch_roster_is_not_success(
     # A punctuation sibling sorts between the parent and child; checking
     # only adjacent sorted refs would miss the conflict.
     git(repo, "branch", "task-extra")
+    for valid in ("feat/a", "feat/b", "feat/sub/c"):
+        git(repo, "branch", valid)
     git(repo, "pack-refs", "--all", "--prune")
     assert main([], cwd=repo) == 0
-    assert json.loads(capsys.readouterr().out)["local_branches"] == 3
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 6
     # Git's normal writer rejects this file/directory namespace collision.
     result = subprocess.run(
-        ["git", "-C", str(repo), "branch", "task/child"],
+        ["git", "-C", str(repo), "branch", child],
         capture_output=True,
         check=False,
     )
@@ -515,7 +523,7 @@ def test_conflicting_parent_child_branch_roster_is_not_success(
     packed = repo / ".git" / "packed-refs"
     # Fault injection into a disposable repository only.
     with packed.open("ab") as stream:
-        stream.write(oid + b" refs/heads/task/child\n")
+        stream.write(oid + b" refs/heads/" + child.encode("ascii") + b"\n")
     result = subprocess.run(
         ["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/heads"],
         capture_output=True,
@@ -526,7 +534,10 @@ def test_conflicting_parent_child_branch_roster_is_not_success(
         b"refs/heads/main",
         b"refs/heads/task",
         b"refs/heads/task-extra",
-        b"refs/heads/task/child",
+        b"refs/heads/" + child.encode("ascii"),
+        b"refs/heads/feat/a",
+        b"refs/heads/feat/b",
+        b"refs/heads/feat/sub/c",
     }
     assert main([], cwd=repo) == 2
     output = capsys.readouterr()

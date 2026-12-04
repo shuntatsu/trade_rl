@@ -12,7 +12,7 @@ from fractions import Fraction
 
 from trade_rl._validation import require_sha256
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.simulation.orders.model import OrderIntent
+from trade_rl.simulation.orders.model import OrderIntent, TimeInForce
 from trade_rl.simulation.product_accounts._values import (
     ONE,
     ZERO,
@@ -27,6 +27,9 @@ from trade_rl.simulation.product_accounts._values import (
 )
 from trade_rl.simulation.product_accounts.binance_interest import (
     HOUR_NS,
+    PRORATED_FROM_NS,
+    SECOND_NS,
+    BinanceFillInterest,
     first_interest_charge,
     interest_profile_digest,
     periodic_charges,
@@ -72,10 +75,15 @@ class CreditEventPolicy:
 
     rules: tuple[CreditLiquidationRule, ...]
     binance_hourly_interest: bool = False
+    binance_order_execution: bool = False
 
     def __post_init__(self) -> None:
         if type(self.binance_hourly_interest) is not bool:
             raise ValueError("Binance hourly interest flag must be native bool")
+        if type(self.binance_order_execution) is not bool or (
+            self.binance_order_execution and not self.binance_hourly_interest
+        ):
+            raise ValueError("Binance order execution requires explicit hourly policy")
         roster(self.rules, CreditLiquidationRule, field="credit event rules")
         first = self.rules[0]
         if len({r.asset for r in self.rules}) != len(self.rules) or any(
@@ -104,6 +112,12 @@ class CreditEventPolicy:
                 ordering="mark_periodic_interest_maintenance_explicit_borrow_after_event",
                 interest_profile_digest=interest_profile_digest(),
             )
+        if self.binance_order_execution:
+            payload.update(
+                schema="local_credit_binance_order_event_policy_v1",
+                ordering="mark_periodic_interest_maintenance_ioc_fills_with_first_charge_recheck",
+                order_interest="observed_full_hour_reservation_actual_first_charge_on_borrow",
+            )
         return payload
 
     @property
@@ -112,15 +126,20 @@ class CreditEventPolicy:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> CreditEventPolicy:
-        hourly = (
-            type(value) is dict
-            and type(value.get("schema")) is str
-            and value["schema"] == "local_credit_binance_hourly_event_policy_v1"
+        schema = value.get("schema") if type(value) is dict else None
+        orders = (
+            type(schema) is str
+            and schema == "local_credit_binance_order_event_policy_v1"
+        )
+        hourly = orders or (
+            type(schema) is str
+            and schema == "local_credit_binance_hourly_event_policy_v1"
         )
         p = record(
             value,
             {"schema", "rules", "interest_clock", "ordering", "liquidation_priority"}
-            | ({"interest_profile_digest"} if hourly else set()),
+            | ({"interest_profile_digest"} if hourly else set())
+            | ({"order_interest"} if orders else set()),
             field="credit event policy",
         )
         policy = cls(
@@ -129,6 +148,7 @@ class CreditEventPolicy:
                 for r in rows(p["rules"], field="credit event rules")
             ),
             binance_hourly_interest=hourly,
+            binance_order_execution=orders,
         )
         require_payload(policy.payload(), value, expected_digest)
         return policy
@@ -149,13 +169,21 @@ class CreditEventPolicy:
             raise ValueError(
                 "credit event policy differs from account roster, time or limits"
             )
-        if self.binance_hourly_interest and (
-            account.order_book.active_orders or account.reservations
+        if (
+            self.binance_hourly_interest
+            and not self.binance_order_execution
+            and (account.order_book.active_orders or account.reservations)
         ):
             raise ValueError(
                 "Binance hourly mode requires explicit operations without ordinary pending orders"
             )
         for order in account.order_book.active_orders:
+            if self.binance_order_execution and (
+                order.intent.time_in_force is not TimeInForce.IOC
+                or order.intent.submit_index != account.mark_index
+                or order.intent.eligible_index != account.mark_index + 1
+            ):
+                raise ValueError("Binance order mode requires next-event IOC")
             lot = self.rules[order.intent.symbol_index].lot_size
             if (_remaining(order) / lot).denominator != 1 or (
                 exact_quantity(order.intent.requested_quantity) / lot
@@ -411,6 +439,13 @@ class CreditEventState:
             raise ValueError("credit event policy digest mismatch")
         return cls(account, policy, timestamp_ns, annual_rates, hourly_interest_rates)
 
+    def hourly_clock_features(self) -> tuple[Fraction, int]:
+        if self.hourly_interest_rates is None:
+            raise ValueError("hourly clock features require observed hourly rates")
+        return Fraction(3600 - self.timestamp_ns // SECOND_NS % 3600), int(
+            self.timestamp_ns >= PRORATED_FROM_NS
+        )
+
     def reserve(
         self,
         intent: OrderIntent,
@@ -420,9 +455,23 @@ class CreditEventState:
         auto_borrow: bool = False,
         auto_repay: bool = False,
     ) -> CreditEventState:
-        if self.policy.binance_hourly_interest:
+        if (
+            self.policy.binance_hourly_interest
+            and not self.policy.binance_order_execution
+        ):
             raise ValueError("Binance hourly mode refuses ordinary orders")
         self.account._validate_intent(intent)
+        fill_interest = None
+        if self.policy.binance_order_execution:
+            if (
+                intent.time_in_force is not TimeInForce.IOC
+                or intent.eligible_index != self.account.mark_index + 1
+            ):
+                raise ValueError("Binance order mode requires next-event IOC")
+            assert self.hourly_interest_rates is not None
+            fill_interest = BinanceFillInterest(
+                self.timestamp_ns, self.hourly_interest_rates
+            )
         if (
             exact_quantity(intent.requested_quantity)
             / self.policy.rules[intent.symbol_index].lot_size
@@ -436,6 +485,7 @@ class CreditEventState:
                 fee_rate_ceiling=fee_rate_ceiling,
                 auto_borrow=auto_borrow,
                 auto_repay=auto_repay,
+                fill_interest=fill_interest,
             ),
         )
 
@@ -566,6 +616,8 @@ class CreditEventResult:
                 if self.after.timestamp_ns % HOUR_NS == 0
                 else "NONE",
             )
+        if self.after.policy.binance_order_execution:
+            payload["schema"] = "local_credit_binance_order_event_receipt_v1"
         return payload
 
     @property
@@ -640,7 +692,7 @@ def advance_credit_event(
     hourly = before.policy.binance_hourly_interest
     if hourly != (event.hourly_interest_rates is not None):
         raise ValueError("credit event hourly interest mode differs from policy")
-    if hourly and fill_limits is not None:
+    if hourly and not before.policy.binance_order_execution and fill_limits is not None:
         raise ValueError("Binance hourly mode refuses ordinary fill risk path")
     charges: list[Fraction] = []
     if event.hourly_interest_rates is not None:
@@ -686,6 +738,12 @@ def advance_credit_event(
                 )
             )
             state = state.accrue(b.asset, rate, elapsed, processing_index=event.index)
+    fill_interest = None
+    if before.policy.binance_order_execution:
+        assert event.hourly_interest_rates is not None
+        fill_interest = BinanceFillInterest(
+            event.timestamp_ns, event.hourly_interest_rates
+        )
     capacity = [r.executable_quantity for r in event.rows]
     fills = []
     threshold = before.policy.rules[0]
@@ -708,6 +766,7 @@ def advance_credit_event(
             max_executable_quantity=capacity[i],
             processing_index=event.index,
             fill_limits=fill_limits,
+            fill_interest=fill_interest,
         )
         fills.append(fill)
         capacity[i] -= abs(fill.filled_quantity)
@@ -818,6 +877,8 @@ def borrow_binance_credit(
         raise ValueError("explicit borrow requires Binance hourly credit mode")
     rates = event.hourly_interest_rates
     native = before.account
+    if native.order_book.active_orders or native.reservations:
+        raise ValueError("Binance explicit borrow refuses pending orders")
     a = native.credit.account
     if (
         rates is None

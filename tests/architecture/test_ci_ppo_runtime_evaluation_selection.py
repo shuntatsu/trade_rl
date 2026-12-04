@@ -62,6 +62,19 @@ def test_ppo_runtime_requires_credit_bundle_actual_training():
     assert '("skipped", "failure", "error")' in job
 
 
+def test_ppo_runtime_requires_binance_hourly_credit_actual_training():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    assert "tests/strategies/rl/" in job
+    assert '"test_binance_credit_runtime"' in job
+    assert (
+        '"test_real_binance_hourly_credit_bundle_fit_and_verified_later_replay"' in job
+    )
+    assert "assert len(binance_credit) == 1" in job
+    assert "binance_credit[0].find(tag)" in job
+    assert '("skipped", "failure", "error")' in job
+
+
 def test_ppo_runtime_requires_published_credit_raw_and_feature_fit():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]

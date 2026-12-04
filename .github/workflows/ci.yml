@@ -405,6 +405,10 @@ jobs:
           assert len(credit_bundle) == 1, "credit PPO bundle test missing"
           assert not any(credit_bundle[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit PPO bundle test did not pass"
           print("Credit PPO bundle: passed, no skips")
+          binance_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_binance_credit_runtime" and case.attrib.get("name") == "test_real_binance_hourly_credit_bundle_fit_and_verified_later_replay"]
+          assert len(binance_credit) == 1, "Binance hourly credit actual PPO test missing"
+          assert not any(binance_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "Binance hourly credit PPO test did not pass"
+          print("Binance hourly credit PPO bundle and replay: passed, no skips")
           published_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_published_comparison" and case.attrib.get("name") in {"test_real_published_credit_feature_fit_comparison_and_verify", "test_published_raw_mode_real_bundle_comparison"}]
           assert len(published_credit) == 2 and len({case.attrib["name"] for case in published_credit}) == 2, "credit published PPO test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in published_credit), "credit published PPO tests did not all pass"

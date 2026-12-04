@@ -174,6 +174,12 @@ class CreditTargetStep:
             "settlement_complete": self.settlement_complete,
             "objective_endpoint_valid": self.objective_endpoint_valid,
         }
+        if self.after.policy.binance_order_execution:
+            payload["schema"] = (
+                "local_credit_binance_target_step_v1"
+                if self.weight_decision is None
+                else "local_credit_binance_weight_step_v1"
+            )
         if self.weight_decision is not None:
             payload["weight_decision"] = self.weight_decision.payload()
             payload["peak_equity"] = str(self.peak_equity)
@@ -204,9 +210,21 @@ class CreditTargetSession:
             or type(config) is not CreditTargetSessionConfig
         ):
             raise ValueError("credit target session requires native tape and config")
-        if type(policy) is CreditEventPolicy and policy.binance_hourly_interest:
+        if (
+            type(policy) is CreditEventPolicy
+            and policy.binance_hourly_interest
+            and not policy.binance_order_execution
+        ):
             raise ValueError(
                 "Binance hourly interest requires explicit borrow/repay path, not target session"
+            )
+        if (
+            type(policy) is CreditEventPolicy
+            and policy.binance_order_execution
+            and published_dataset_artifact_digest is not None
+        ):
+            raise ValueError(
+                "Binance order mode requires raw hourly tape, not annual Dataset"
             )
         if config.terminal_reserve_events >= len(tape.events) - 1:
             raise ValueError("credit target session has no actor window")
@@ -230,7 +248,7 @@ class CreditTargetSession:
         self._session_digest = content_digest(self.context_payload())
 
     def context_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_target_session_v1"
             if self._config.risk_config is None
             else "local_credit_weight_session_v1",
@@ -240,6 +258,13 @@ class CreditTargetSession:
             "config": self._config.payload(),
             "published_dataset_artifact_digest": self._published_dataset_artifact_digest,
         }
+        if self._state.policy.binance_order_execution:
+            payload["schema"] = (
+                "local_credit_binance_target_session_v1"
+                if self._config.risk_config is None
+                else "local_credit_binance_weight_session_v1"
+            )
+        return payload
 
     def _require_context(self) -> None:
         if (
@@ -272,6 +297,7 @@ class CreditTargetSession:
             or self._state.account.mark_index != event.index
             or self._state.timestamp_ns != event.timestamp_ns
             or self._state.annual_rates != event.next_annual_rates
+            or self._state.hourly_interest_rates != event.hourly_interest_rates
             or tuple(
                 b.mark_price_quote
                 for b in self._state.account.credit.account.balances[1:]

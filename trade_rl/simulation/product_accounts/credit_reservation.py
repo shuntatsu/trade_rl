@@ -33,6 +33,11 @@ from trade_rl.simulation.product_accounts._values import (
     roster,
     rows,
 )
+from trade_rl.simulation.product_accounts.binance_interest import (
+    INTEREST_QUANTUM,
+    BinanceFillInterest,
+    rounded_interest,
+)
 from trade_rl.simulation.product_accounts.credit_borrowing import (
     CreditBorrowingObservation,
 )
@@ -172,6 +177,9 @@ class CreditCapacityFillResult:
     outcome: Literal["filled", "no_capacity", "unaffordable"]
     after: CreditOrderAccount
     fill_limits: CreditFillLimits | None = None
+    fill_interest: BinanceFillInterest | None = None
+    borrowed_units: tuple[Fraction, ...] = ()
+    on_borrow_interest_units: tuple[Fraction, ...] = ()
 
     def payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -192,6 +200,17 @@ class CreditCapacityFillResult:
         }
         if self.fill_limits is not None:
             payload["fill_limits"] = self.fill_limits.payload()
+        if self.fill_interest is not None:
+            payload.update(
+                schema="local_credit_binance_capacity_risk_fill_v1"
+                if self.fill_limits is not None
+                else "local_credit_binance_capacity_fill_v1",
+                fill_interest=self.fill_interest.payload(),
+                borrowed_units=[str(q) for q in self.borrowed_units],
+                on_borrow_interest_units=[
+                    str(q) for q in self.on_borrow_interest_units
+                ],
+            )
         return payload
 
     @property
@@ -359,7 +378,18 @@ class CreditOrderAccount:
 
     @property
     def snapshot(self) -> CreditReservationSnapshot:
+        return self._snapshot()
+
+    def _snapshot(
+        self, fill_interest: BinanceFillInterest | None = None
+    ) -> CreditReservationSnapshot:
         balances = self.credit.account.balances
+        if fill_interest is not None and (
+            type(fill_interest) is not BinanceFillInterest
+            or len(fill_interest.hourly_rates) != len(balances)
+        ):
+            raise ValueError("credit reservation interest roster differs")
+        borrow_counts = [0 for _ in balances]
         required = [ZERO for _ in balances]
         cash_only = [ZERO for _ in balances]
         loss = ZERO
@@ -387,15 +417,42 @@ class CreditOrderAccount:
                 cash_only[debit_index] = amount(
                     cash_only[debit_index] + debit, "cash-only reserve"
                 )
+            else:
+                borrow_counts[debit_index] += 1
             # Never count an anticipated positive execution gain or repayment.
             loss = amount(loss + max(ZERO, worst_loss), "reserved equity loss")
         prospective = tuple(
             amount(max(ZERO, units - balance.free), "prospective borrowing")
             for units, balance in zip(required, balances, strict=True)
         )
+        # A full hour at the current observed rate bounds any individual
+        # prorated charge at that rate. Multiple independently rounded
+        # fills may add up to count-1 quanta beyond one aggregate ceiling.
+        # Future rate changes are NOT predicted; actual fills re-admit.
+        charges = (ZERO,) * len(balances)
+        if fill_interest is not None:
+            charges = tuple(
+                rounded_interest(extra, rate) + max(0, count - 1) * INTEREST_QUANTUM
+                if extra and rate
+                else ZERO
+                for extra, rate, count in zip(
+                    prospective, fill_interest.hourly_rates, borrow_counts, strict=True
+                )
+            )
+            loss = amount(
+                loss
+                + sum(
+                    (
+                        charge * b.mark_price_quote
+                        for charge, b in zip(charges, balances, strict=True)
+                    ),
+                    ZERO,
+                ),
+                "reserved interest and execution loss",
+            )
         debts = tuple(
-            amount(b.debt + extra, "projected credit debt")
-            for b, extra in zip(balances, prospective, strict=True)
+            amount(b.debt + extra + charge, "projected credit debt")
+            for b, extra, charge in zip(balances, prospective, charges, strict=True)
         )
         equity = amount(
             self.credit.account.equity_quote - loss, "reserved worst equity"
@@ -425,9 +482,12 @@ class CreditOrderAccount:
             and (
                 self.credit.borrowing is None
                 or all(
-                    extra <= cap
-                    for extra, cap in zip(
-                        prospective, self.credit.borrow_headroom_units, strict=True
+                    extra + charge <= cap
+                    for extra, charge, cap in zip(
+                        prospective,
+                        charges,
+                        self.credit.borrow_headroom_units,
+                        strict=True,
                     )
                 )
             )
@@ -442,8 +502,10 @@ class CreditOrderAccount:
             admitted,
         )
 
-    def _require_reservations(self) -> CreditOrderAccount:
-        if self.reservations and not self.snapshot.can_admit:
+    def _require_reservations(
+        self, fill_interest: BinanceFillInterest | None = None
+    ) -> CreditOrderAccount:
+        if self.reservations and not self._snapshot(fill_interest).can_admit:
             raise CreditAdmissionError(
                 "insufficient credit limits or assets including pending reservations"
             )
@@ -457,6 +519,7 @@ class CreditOrderAccount:
         fee_rate_ceiling: Fraction,
         auto_borrow: bool = False,
         auto_repay: bool = False,
+        fill_interest: BinanceFillInterest | None = None,
     ) -> CreditOrderAccount:
         if self.liquidation_attempted:
             raise ValueError("credit liquidation already attempted at this mark")
@@ -477,7 +540,7 @@ class CreditOrderAccount:
             self,
             order_book=self.order_book.add(PendingOrder.from_intent(intent)),
             reservations=(*self.reservations, reservation),
-        )._require_reservations()
+        )._require_reservations(fill_interest)
 
     def _active(self, order_id: str) -> tuple[PendingOrder, CreditReservation]:
         if type(order_id) is not str:
@@ -608,6 +671,7 @@ class CreditOrderAccount:
         price: Fraction,
         fee_quote: Fraction,
         processing_index: int,
+        fill_interest: BinanceFillInterest | None = None,
     ) -> CreditOrderAccount:
         self._current(processing_index)
         amount(quantity, "credit fill quantity")
@@ -654,8 +718,9 @@ class CreditOrderAccount:
             fee_quote,
             auto_borrow=reserve.auto_borrow,
             auto_repay=reserve.auto_repay,
+            fill_interest=fill_interest,
         )
-        return self._replace_order(updated, credit)._require_reservations()
+        return self._replace_order(updated, credit)._require_reservations(fill_interest)
 
     def fill_available(
         self,
@@ -667,6 +732,7 @@ class CreditOrderAccount:
         max_executable_quantity: Fraction,
         processing_index: int,
         fill_limits: CreditFillLimits | None = None,
+        fill_interest: BinanceFillInterest | None = None,
     ) -> CreditCapacityFillResult:
         """Choose the largest admitted whole-lot fill under explicit capacity.
 
@@ -678,6 +744,11 @@ class CreditOrderAccount:
         """
         if fill_limits is not None and type(fill_limits) is not CreditFillLimits:
             raise ValueError("credit fill risk limits must be native")
+        if fill_interest is not None and (
+            type(fill_interest) is not BinanceFillInterest
+            or len(fill_interest.hourly_rates) != len(self.credit.account.balances)
+        ):
+            raise ValueError("credit fill interest roster differs")
         self._current(processing_index)
         amount(price, "credit executable price", positive=True)
         amount(fee_rate, "credit executable fee rate", nonnegative=True)
@@ -710,11 +781,40 @@ class CreditOrderAccount:
                     price=price,
                     fee_quote=fee,
                     processing_index=processing_index,
+                    fill_interest=fill_interest,
                 )
                 if fill_limits is not None:
                     fill_limits.require(self, after, order.intent.symbol_index)
             except CreditAdmissionError:
                 continue
+            borrowed = (
+                self.credit._fill_financing(
+                    self.credit.account.balances[order.intent.symbol_index + 1].asset,
+                    quantity,
+                    price,
+                    fee,
+                )
+                if fill_interest is not None
+                else ()
+            )
+            charges = (
+                fill_interest.charges(borrowed) if fill_interest is not None else ()
+            )
+            if fill_interest is not None:
+                ledger = self.credit.account
+                mark = ledger.balances[order.intent.symbol_index + 1].mark_price_quote
+                marked_interest = sum(
+                    (
+                        q * b.mark_price_quote
+                        for q, b in zip(charges, ledger.balances, strict=True)
+                    ),
+                    ZERO,
+                )
+                if (
+                    after.credit.account.equity_quote - ledger.equity_quote
+                    != quantity * (mark - price) - fee - marked_interest
+                ):
+                    raise ValueError("Binance actual fill equity does not reconcile")
             return CreditCapacityFillResult(
                 self.digest,
                 order_id,
@@ -728,6 +828,9 @@ class CreditOrderAccount:
                 "filled",
                 after,
                 fill_limits,
+                fill_interest,
+                borrowed,
+                charges,
             )
         outcome: Literal["no_capacity", "unaffordable"] = (
             "unaffordable" if lots else "no_capacity"
@@ -750,6 +853,13 @@ class CreditOrderAccount:
             outcome,
             after,
             fill_limits,
+            fill_interest,
+            (ZERO,) * len(self.credit.account.balances)
+            if fill_interest is not None
+            else (),
+            (ZERO,) * len(self.credit.account.balances)
+            if fill_interest is not None
+            else (),
         )
 
     def payload(self) -> dict[str, object]:
@@ -876,6 +986,7 @@ def verify_credit_capacity_fill(
     *,
     expected_digest: str,
     fill_limits: CreditFillLimits | None = None,
+    fill_interest: BinanceFillInterest | None = None,
 ) -> CreditCapacityFillResult:
     """Recompute the exact capacity transition from a pinned prior account."""
     p = record(
@@ -894,7 +1005,12 @@ def verify_credit_capacity_fill(
             "fee_quote",
             "outcome",
         }
-        | ({"fill_limits"} if fill_limits is not None else set()),
+        | ({"fill_limits"} if fill_limits is not None else set())
+        | (
+            {"fill_interest", "borrowed_units", "on_borrow_interest_units"}
+            if fill_interest is not None
+            else set()
+        ),
         field="credit capacity fill",
     )
     if type(before) is not CreditOrderAccount or p["before_digest"] != before.digest:
@@ -907,6 +1023,7 @@ def verify_credit_capacity_fill(
         max_executable_quantity=fraction(p["max_executable_quantity"], "capacity"),
         processing_index=revision(p["processing_index"]),
         fill_limits=fill_limits,
+        fill_interest=fill_interest,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

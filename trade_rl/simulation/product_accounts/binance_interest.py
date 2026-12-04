@@ -7,6 +7,7 @@ BNB conversion, portfolio margin and per-loan rounding allocation are excluded.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
 
 from trade_rl.artifacts.hashing import content_digest
@@ -105,3 +106,39 @@ def periodic_charges(
         rounded_interest(p, r) if current_ns % HOUR_NS == 0 else ZERO
         for p, r in zip(principal, hourly_rates, strict=True)
     )
+
+
+@dataclass(frozen=True, slots=True)
+class BinanceFillInterest:
+    """Observed rates/time for one fill; reservation uses a full-hour bound."""
+
+    timestamp_ns: int
+    hourly_rates: tuple[Fraction, ...]
+
+    def __post_init__(self) -> None:
+        revision(self.timestamp_ns)
+        if (
+            type(self.hourly_rates) is not tuple
+            or not 2 <= len(self.hourly_rates) <= 1024
+        ):
+            raise ValueError("Binance fill interest requires native quote-first rates")
+        for rate in self.hourly_rates:
+            amount(rate, "hourly fill interest rate", nonnegative=True)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_binance_fill_interest_v1",
+            "interest_profile_digest": interest_profile_digest(),
+            "timestamp_ns": self.timestamp_ns,
+            "hourly_rates": [str(r) for r in self.hourly_rates],
+        }
+
+    def charges(self, borrowed: tuple[Fraction, ...]) -> tuple[Fraction, ...]:
+        if type(borrowed) is not tuple or len(borrowed) != len(self.hourly_rates):
+            raise ValueError("Binance fill interest roster differs")
+        for q in borrowed:
+            amount(q, "fill borrowed units", nonnegative=True)
+        return tuple(
+            first_interest_charge(q, rate, self.timestamp_ns) if q else ZERO
+            for q, rate in zip(borrowed, self.hourly_rates, strict=True)
+        )

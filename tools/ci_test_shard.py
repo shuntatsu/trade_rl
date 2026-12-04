@@ -357,6 +357,9 @@ def _reject_collection_filters(config: pytest.Config) -> None:
             "stepwise",
             "stepwise_skip",
             "stepwise_reset",
+            "inifilename",
+            "noconftest",
+            "confcutdir",
         )
     ):
         raise pytest.UsageError("CI shard collection cannot use selection filters")

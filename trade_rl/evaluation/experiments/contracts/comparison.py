@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import cast
 
-from trade_rl.artifacts.canonical import JsonValue, freeze_json_value, to_json_value
+from trade_rl.artifacts.canonical import (
+    JsonValue,
+    NonNativeMappingKeyError,
+    freeze_json_value,
+    to_json_value,
+)
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.evaluation.experiments.contracts._common import contract_sha256
 from trade_rl.evaluation.experiments.errors import ContractViolationError
@@ -21,7 +26,11 @@ def _require_native_scalars(value: JsonValue) -> None:
                 "factor_effect must contain native JSON strings"
             )
     elif isinstance(value, (int, float)):
-        if type(value) not in (bool, int, float):
+        if (
+            type(value) is not bool
+            and type(value) is not int
+            and type(value) is not float
+        ):
             raise ContractViolationError(
                 "factor_effect must contain native JSON numbers"
             )
@@ -68,7 +77,20 @@ class ExperimentComparison:
         schema_version = self.schema_version
         if type(schema_version) is not str or schema_version != _COMPARISON_SCHEMA:
             raise ContractViolationError("unsupported ExperimentComparison schema")
-        payload = to_json_value(self.factor_effect)
+        try:
+            payload = to_json_value(self.factor_effect, require_native_keys=True)
+        except NonNativeMappingKeyError as error:
+            if error.root:
+                raise ContractViolationError(
+                    "factor_effect digest reference mismatch"
+                ) from error
+            raise ContractViolationError(
+                "factor_effect must contain native JSON strings"
+            ) from error
+        except ValueError as error:
+            raise ContractViolationError(
+                "factor_effect contains invalid canonical JSON"
+            ) from error
         if not isinstance(payload, dict):
             raise ContractViolationError("factor_effect must be a JSON object")
         if any(type(key) is not str for key in payload):
@@ -82,7 +104,15 @@ class ExperimentComparison:
         _require_native_scalars(payload)
         body = dict(payload)
         body.pop("analysis_digest", None)
-        if content_digest(body) != self.factor_effect_digest:
+        try:
+            actual_digest = content_digest(body)
+        except UnicodeEncodeError as error:
+            raise ContractViolationError("factor_effect must be valid UTF-8") from error
+        except ValueError as error:
+            raise ContractViolationError(
+                "factor_effect contains invalid canonical JSON"
+            ) from error
+        if actual_digest != self.factor_effect_digest:
             raise ContractViolationError("factor_effect content digest mismatch")
         object.__setattr__(self, "factor_effect", freeze_json_value(payload))
         object.__setattr__(self, "schema_version", schema_version)

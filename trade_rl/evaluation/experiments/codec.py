@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -238,8 +239,26 @@ def _as_datetime(value: object, *, field: str) -> datetime:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError as error:
         raise ArtifactIntegrityError(f"{field} must be an ISO datetime") from error
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
+    offset = parsed.utcoffset()
+    if parsed.tzinfo is None or offset is None:
         raise ArtifactIntegrityError(f"{field} must be timezone-aware")
+    # Python's ISO parser silently truncates fractional seconds beyond
+    # microseconds and can discard fractions on a zero-whole-second offset.
+    # Reject loss, not alternative spellings of the same exact instant.
+    precision_error = f"{field} must be losslessly representable as a datetime"
+    if any(
+        any(digit != "0" for digit in fraction[6:])
+        for fraction in re.findall(r"[.,]([0-9]+)", raw)
+    ):
+        raise ArtifactIntegrityError(precision_error)
+    offset_fraction = re.search(
+        r"[+-][0-9]{2}(?::?[0-9]{2})?(?::?[0-9]{2})?[.,]([0-9]+)\Z",
+        raw,
+    )
+    if offset_fraction is not None:
+        expected = int(offset_fraction.group(1)[:6].ljust(6, "0"))
+        if abs(offset).microseconds != expected:
+            raise ArtifactIntegrityError(precision_error)
     return parsed
 
 
@@ -1044,12 +1063,16 @@ def _analysis_binding(
 
 
 def _persisted_analysis_digest(payload: dict[str, object]) -> str:
-    """Classify recursion exhaustion while hashing a decoded analysis tree."""
+    """Classify canonical encoding failures while hashing an analysis tree."""
     try:
         return content_digest(payload)
     except RecursionError as error:
         raise ArtifactIntegrityError(
             "analysis binding exceeds canonical JSON recursion limit"
+        ) from error
+    except ValueError as error:
+        raise ArtifactIntegrityError(
+            "analysis binding contains invalid canonical JSON"
         ) from error
 
 

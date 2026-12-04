@@ -1397,8 +1397,14 @@ Collection liveness is separate from that evidence. The collector process writes
 atomic heartbeat; every exit, signal or console-close path and the external stale
 check create the same permanent failure marker exclusively, so the first cause is
 kept. A supervisor may relaunch only a child that died between cycles, inside the
-frozen 180-second gap including a launch margin, with no marker, no unacknowledged
-cycle and a bounded restart count. It never resumes an interrupted cycle, retries a
+frozen 180-second gap including the requested restart delay and a separate
+launch margin, with no marker, no unacknowledged cycle and a bounded restart
+count. It rechecks the read-only control state and actual elapsed time plus
+the launch margin after the delay and before relaunch, preserving existing
+failure/terminal/live-lock precedence. The poll, restart-delay and termination-grace OS wait
+intervals have an absolute 900-second operational input ceiling; invalid
+policies are rejected before launch. These are bounds on admission, not
+hard real-time scheduler or launch guarantees. It never resumes an interrupted cycle, retries a
 failed source request or edits the journal; a hard kill during acquisition therefore
 still ends the screen. A duplicate or restarted launch against a live collector is
 detected through the collector lock and ends as non-destructive contention (exit 4,

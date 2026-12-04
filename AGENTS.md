@@ -2,7 +2,7 @@
 
 作業前に current `main` HEAD、現在branch/worktree、open PRのhead/base、recent commitsを確認し、同目的の作業を重複させない。仕様については現行source・public API・近傍testsを優先し、docsとの不一致は同じ変更で修正する。
 
-読む順序: [docs/README.md](docs/README.md) → [docs/AGENTS.md](docs/AGENTS.md) の共通・対象節 → 関連architecture/research docs → 対象source・tests・CI。通常は `python -m tools.agent_docs_context --topic core` で原文の共通節を表示し、必要な専門節（`guide` / `claude` / `tooling` / `coordination` / `eval`）を追加する。CLIが使用できなければ正本を直接読む。全docsや旧計画を一律に読まず、必要な正本を選ぶ。
+読む順序: [docs/README.md](docs/README.md) → [docs/AGENTS.md](docs/AGENTS.md) の共通・対象節 → 関連architecture/research docs → 対象source・tests・CI。通常は `python -m tools.agent_docs_context --topic core` で原文の共通節を表示し、必要な専門節（`claude` / `tooling` / `coordination` / `eval`）を追加する。CLIが使用できなければ正本を直接読む。全docsや旧計画を一律に読まず、必要な正本を選ぶ。
 
 ## Claude Code integration
 
@@ -18,9 +18,10 @@
 - 新規の個別研究は [trade_rl_research](https://github.com/shuntatsu/trade_rl_research) で行う。基盤の修正・汎用機能はこのrepoのIssue/PRに集約し、移行中の既存実行経路は承認済みcutoverまで維持する。
 - 変更規模に応じて目的・受入条件・検証を明確にする。小規模なdocs/test/意味保存refactorは短い記録でよく、独立した設計文書や新しい経済研究packetを要求しない。大きな変更ではObjective、Acceptance Criteria、Invariants、Failure Modes、Test Oracleを定める。詳細はdocs/AGENTS.md。
 - 実装は専用branch/worktreeで行う。原則1 write Taskにつきdurable remote branchを1本とし、RED・format・smoke用のremote branchを増やさない。
+- **作業環境の通常保有上限**：repoごとにremote branch 8本、local branch 10本、登録済みlocal worktree 10件（mainを含む）を目標とする。作成前・終了時に `python -m tools.local_workspace_budget` とremote refを確認し、超過中は既存作業線の終了・再利用・保全整理を優先する。上限は強制削除の認可ではない。詳細はdocs/AGENTS.mdの「作業線の終了と変更の証拠」。
 - Bugfixでは再現→RED→修正→GREENを基本とする。新function/classは可能ならproduction投入前に小さなfake/mockで主要な入出力・失敗を確認する。fakeだけで統合/E2Eを代替しない。
 - local-firstのtargeted tests・Ruff・format・mypy、影響に応じたintegrationを確認し、final diff/status/HEADを点検してpushする。詳細の実行コマンドはdocs/AGENTS.mdとCIを正本とする。
-- `.md`を変更したときは `python -m tools.markdown_links --check` で全追跡Markdownの相対リンクを検証し、authority・Guide fingerprint・研究根拠は各専用検査で別途確認する。リンクが通ることは仕様や研究の正当性を意味しない。
+- `.md`を変更したときは `python -m tools.markdown_links --check` で全追跡Markdownの相対リンクを検証し、authority・研究根拠は各専用検査で別途確認する。リンクが通ることは仕様や研究の正当性を意味しない。
 - コード・仕様書の意味上の不一致は `python -m tools.docs_source_consistency --check` で登録済み契約を検査し、Fast/Full CIで拒否する。退役対象の再導入と現行source/spec digestの登録・照合を検査し、旧研究の固定証拠はGit履歴に保全する。登録されていない自然文すべての正しさやas-of会計・研究認可を保証しない。新しい研究規範には独立した合成テストとreviewも追加する。
 
 ## PR / integration safety

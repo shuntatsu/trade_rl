@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import replace
+import sys
+from dataclasses import dataclass, replace
 from hashlib import sha256
+from types import MappingProxyType
 
 import pytest
 
@@ -433,3 +435,205 @@ def test_factor_effect_canonical_container_conversion_is_lossless() -> None:
         _comparison_from_payload(json.loads(json.dumps(payload))).digest
         == comparison.digest
     )
+
+
+@pytest.mark.parametrize("wrap", [dict, _DictAlias, MappingProxyType])
+def test_direct_comparison_rejects_key_alias_inside_sequence(wrap) -> None:
+    body = {"nested": (wrap({_SchemaAlias("mode"): "valid"}),)}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must contain native JSON strings"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+def test_direct_comparison_rejects_nonreference_root_key_alias() -> None:
+    body = {_SchemaAlias("mode"): "valid"}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect digest reference mismatch"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+@dataclass
+class _FactorContainer:
+    nested: object
+
+
+def test_direct_comparison_rejects_key_alias_in_dataclass() -> None:
+    body = {"nested": _FactorContainer({_SchemaAlias("mode"): "valid"})}
+    digest = content_digest(body)
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must contain native JSON strings"
+    ):
+        replace(
+            _comparison(),
+            factor_effect_digest=digest,
+            factor_effect={**body, "analysis_digest": digest},
+        )
+
+
+def test_native_dataclass_and_mapping_proxy_preserve_identity() -> None:
+    body = {"nested": _FactorContainer(MappingProxyType({"mode": "valid"}))}
+    expected = b'{"nested":{"nested":{"mode":"valid"}}}'
+    digest = sha256(expected).hexdigest()
+    comparison = replace(
+        _comparison(),
+        factor_effect_digest=digest,
+        factor_effect={**body, "analysis_digest": digest},
+    )
+    assert comparison.factor_effect_digest == digest
+    assert _comparison_from_payload(comparison.to_payload()).digest == comparison.digest
+
+
+@pytest.mark.parametrize("bad", ["\ud800", "\udfff", "\ud83d\ude00"])
+@pytest.mark.parametrize("as_key", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reader", [False, True])
+def test_comparison_rejects_invalid_utf8_factor_effect(bad, as_key, nested, reader):
+    comparison = _comparison()
+    invalid = {bad: "value"} if as_key else {"value": bad}
+    body = {"nested": [invalid]} if nested else invalid
+    effect = {**body, "analysis_digest": comparison.factor_effect_digest}
+    if reader:
+        payload = comparison.to_payload()
+        payload["factor_effect"] = effect
+        with pytest.raises(
+            ArtifactIntegrityError, match="comparison.json violates"
+        ) as error:
+            _comparison_from_payload(payload)
+        cause = error.value.__cause__
+        assert type(cause) is ContractViolationError
+        assert str(cause) == "factor_effect must be valid UTF-8"
+        assert type(cause.__cause__) is UnicodeEncodeError
+    else:
+        with pytest.raises(
+            ContractViolationError, match="factor_effect must be valid UTF-8"
+        ) as error:
+            replace(comparison, factor_effect=effect)
+        assert type(error.value.__cause__) is UnicodeEncodeError
+
+
+@pytest.mark.parametrize("wrap", [MappingProxyType, _FactorContainer])
+@pytest.mark.parametrize("as_key", [False, True])
+def test_direct_comparison_rejects_invalid_utf8_in_canonical_container(wrap, as_key):
+    comparison = _comparison()
+    invalid = {"\ud800": "value"} if as_key else {"value": "\udfff"}
+    effect = {
+        "nested": wrap(invalid),
+        "analysis_digest": comparison.factor_effect_digest,
+    }
+    with pytest.raises(
+        ContractViolationError, match="factor_effect must be valid UTF-8"
+    ) as error:
+        replace(comparison, factor_effect=effect)
+    assert type(error.value.__cause__) is UnicodeEncodeError
+
+
+def test_comparison_unicode_factor_effect_preserves_identity(tmp_path):
+    body = {"日本語": ["é", "e\u0301", "\U0001f680", ""]}
+    expected = json.dumps(
+        body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = sha256(expected).hexdigest()
+    comparison = _comparison()
+    effect = {**body, "analysis_digest": digest}
+    expected_payload = {
+        **comparison.to_payload(),
+        "factor_effect_digest": digest,
+        "factor_effect": effect,
+    }
+    expected_wire = json.dumps(
+        expected_payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    result = replace(comparison, factor_effect_digest=digest, factor_effect=effect)
+    assert result.to_payload() == expected_payload
+    assert result.digest == sha256(expected_wire).hexdigest()
+    wire_path = tmp_path / "comparison.json"
+    wire_path.write_bytes(expected_wire)
+    restored = _comparison_from_payload(
+        json.loads(wire_path.read_text(encoding="utf-8"))
+    )
+    assert restored.to_payload() == expected_payload
+    assert restored.digest == result.digest
+    assert restored.factor_effect_digest == result.factor_effect_digest == digest
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reader", [False, True])
+def test_nonfinite_comparison_has_contract_error_taxonomy(bad, nested, reader):
+    comparison = _comparison()
+    effect = comparison.to_payload()["factor_effect"]
+    value = {"values": [bad]} if nested else bad
+    effect["score"] = value
+    old_digest = comparison.digest
+    if reader:
+        payload = comparison.to_payload()
+        payload["factor_effect"] = effect
+        with pytest.raises(ArtifactIntegrityError) as error:
+            _comparison_from_payload(payload)
+        assert (
+            str(error.value) == "comparison.json violates ExperimentComparison contract"
+        )
+        cause = error.value.__cause__
+        assert type(cause) is ContractViolationError
+    else:
+        with pytest.raises(ContractViolationError) as error:
+            replace(comparison, factor_effect=effect)
+        cause = error.value
+    assert str(cause) == "factor_effect contains invalid canonical JSON"
+    assert type(cause.__cause__) is ValueError
+    assert str(cause.__cause__) == "canonical JSON floats must be finite"
+    assert effect["score"] is value
+    assert comparison.digest == old_digest
+    assert _comparison_from_payload(comparison.to_payload()).digest == old_digest
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_comparison_classifies_integer_encoder_limit_after_native_conversion(reader):
+    comparison = _comparison()
+    digest = comparison.digest
+    effect = comparison.to_payload()["factor_effect"]
+    limit = sys.int_info.str_digits_check_threshold
+    bad = 10**limit
+    effect["score"] = bad
+    prior_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(limit)
+        if reader:
+            payload = comparison.to_payload()
+            payload["factor_effect"] = effect
+            with pytest.raises(ArtifactIntegrityError) as caught:
+                _comparison_from_payload(payload)
+            assert (
+                str(caught.value)
+                == "comparison.json violates ExperimentComparison contract"
+            )
+            cause = caught.value.__cause__
+            assert type(cause) is ContractViolationError
+        else:
+            with pytest.raises(ContractViolationError) as caught:
+                replace(comparison, factor_effect=effect)
+            cause = caught.value
+        assert str(cause) == "factor_effect contains invalid canonical JSON"
+        assert type(cause.__cause__) is ValueError
+        assert "digit" in str(cause.__cause__)
+        assert effect["score"] is bad
+        assert comparison.digest == digest
+        assert _comparison_from_payload(comparison.to_payload()).digest == digest
+    finally:
+        sys.set_int_max_str_digits(prior_limit)

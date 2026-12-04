@@ -25,27 +25,54 @@ def _datetime_value(value: datetime) -> str:
     return normalized.removesuffix("+00:00") + "Z"
 
 
-def _mapping_value(value: Mapping[object, object]) -> dict[str, JsonValue]:
+class NonNativeMappingKeyError(ValueError):
+    """A strict conversion encountered a string subclass as a mapping key."""
+
+    def __init__(self, *, root: bool) -> None:
+        super().__init__("canonical JSON mapping keys must be native strings")
+        self.root = root
+
+
+def _mapping_value(
+    value: Mapping[object, object], require_native_keys: bool, *, root: bool
+) -> dict[str, JsonValue]:
     converted: dict[str, JsonValue] = {}
     for key, item in value.items():
-        if not isinstance(key, str):
-            raise TypeError("canonical JSON mapping keys must be strings")
+        if type(key) is not str:
+            if not issubclass(type(key), str) or not isinstance(key, str):
+                raise TypeError("canonical JSON mapping keys must be strings")
+            if require_native_keys:
+                raise NonNativeMappingKeyError(root=root)
+            # Compare the actual JSON member name, not subclass hash/equality hooks.
+            key = str.__str__(key)
         if key in converted:
             raise ValueError("duplicate JSON member")
-        converted[key] = to_json_value(item)
+        converted[key] = to_json_value(
+            item, require_native_keys=require_native_keys, _root=False
+        )
     return converted
 
 
-def _dataclass_value(value: object) -> dict[str, JsonValue]:
+def _dataclass_value(value: object, require_native_keys: bool) -> dict[str, JsonValue]:
     dataclass_value = cast(Any, value)
     return {
-        field.name: to_json_value(getattr(dataclass_value, field.name))
+        field.name: to_json_value(
+            getattr(dataclass_value, field.name),
+            require_native_keys=require_native_keys,
+            _root=False,
+        )
         for field in fields(dataclass_value)
     }
 
 
-def to_json_value(value: object) -> JsonValue:
-    """Convert a supported object into a deterministic JSON value tree."""
+def to_json_value(
+    value: object, *, require_native_keys: bool = False, _root: bool = True
+) -> JsonValue:
+    """Convert to a deterministic tree, optionally refusing string key aliases.
+
+    Strict owners can reject aliases in the same traversal, before their
+    original type would be lost through canonical wire-name normalization.
+    """
 
     if type(value) is float:
         if not math.isfinite(value):
@@ -58,39 +85,84 @@ def to_json_value(value: object) -> JsonValue:
             raise ValueError("canonical JSON floats must be finite")
         return value
     if type(value) is dict:
-        return _mapping_value(value)
+        return _mapping_value(value, require_native_keys, root=_root)
     if type(value) is list and not isinstance(value, Mapping):
-        return [to_json_value(item) for item in value]
+        return [
+            to_json_value(item, require_native_keys=require_native_keys, _root=False)
+            for item in value
+        ]
     if isinstance(value, datetime):
         return _datetime_value(value)
     if isinstance(value, Enum):
-        return to_json_value(value.value)
+        return to_json_value(
+            value.value, require_native_keys=require_native_keys, _root=_root
+        )
     if isinstance(value, Path):
         return value.as_posix()
     if is_dataclass(value) and not isinstance(value, type):
-        return _dataclass_value(value)
+        return _dataclass_value(value, require_native_keys)
     if isinstance(value, Mapping):
-        return _mapping_value(value)
+        return _mapping_value(value, require_native_keys, root=_root)
     if isinstance(value, Sequence) and not isinstance(
         value,
         (str, bytes, bytearray),
     ):
-        return [to_json_value(item) for item in value]
+        return [
+            to_json_value(item, require_native_keys=require_native_keys, _root=False)
+            for item in value
+        ]
     raise TypeError(f"unsupported canonical JSON value: {type(value).__name__}")
 
 
-def freeze_json_value(value: object) -> object:
-    """Canonicalize one JSON-compatible value into deep read-only containers."""
+def freeze_json_value(
+    value: object,
+    *,
+    require_native_text: bool = False,
+    require_native_numbers: bool = False,
+) -> object:
+    """Canonicalize one JSON-compatible value into deep read-only containers.
 
-    normalized = to_json_value(value)
+    Genuine string and numeric subclasses are detached to their actual wire
+    values. Strict owners instead reject aliases of the selected scalar types
+    before freezing can hide those types. The generic conversion API remains
+    unchanged. This is not a sandbox for arbitrary Python objects.
+    """
+
+    normalized = to_json_value(value, require_native_keys=require_native_text)
 
     def freeze_item(item: JsonValue) -> object:
+        # Metaclasses can override class equality; native checks use identity.
+        if (
+            item is None
+            or type(item) is str
+            or type(item) is int
+            or type(item) is float
+            or type(item) is bool
+        ):
+            return item
+        if issubclass(type(item), str):
+            if require_native_text:
+                raise ValueError("canonical JSON text leaves must be native strings")
+            # The base descriptor extracts actual wire text without alias hooks.
+            return str.__str__(item)
+        if issubclass(type(item), int):
+            if require_native_numbers:
+                raise ValueError("canonical JSON numeric leaves must be native numbers")
+            return int.__int__(cast(int, item))
+        if issubclass(type(item), float):
+            if require_native_numbers:
+                raise ValueError("canonical JSON numeric leaves must be native numbers")
+            return float.__float__(cast(float, item))
         if isinstance(item, dict):
             return MappingProxyType(
                 {key: freeze_item(child) for key, child in item.items()}
             )
         if isinstance(item, list):
             return tuple(freeze_item(child) for child in item)
+        if require_native_text and isinstance(item, str):
+            raise ValueError("canonical JSON text leaves must be native strings")
+        if require_native_numbers and isinstance(item, (int, float)):
+            raise ValueError("canonical JSON numeric leaves must be native numbers")
         return item
 
     return freeze_item(normalized)
@@ -174,6 +246,7 @@ def canonical_json_bytes(value: object) -> bytes:
 __all__ = [
     "JsonScalar",
     "JsonValue",
+    "NonNativeMappingKeyError",
     "canonical_json_bytes",
     "freeze_json_value",
     "strict_json_loads",

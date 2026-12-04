@@ -93,7 +93,8 @@ jobs:
             tests/tools/test_github_coordination_cas_native_boundary.py \
             tests/tools/test_agent_docs_context.py \
             tests/tools/test_docs_source_consistency.py \
-            tests/tools/test_markdown_links.py
+            tests/tools/test_markdown_links.py \
+            tests/tools/test_local_workspace_budget.py
 
       - name: Exact archive compaction smoke
         run: uv run pytest -q tests/tools/test_branch_compaction_20261202.py tests/tools/test_branch_hygiene.py
@@ -324,10 +325,10 @@ jobs:
           enable-cache: true
 
       - name: Install PPO runtime
-        run: uv sync --extra dev --extra train-sb3 --locked
+        run: uv sync --extra dev --extra train-sb3 --extra forecast-gbm --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py tests/tools/test_m2_full_study_acceptance.py::test_real_full_study_publishes_and_reloads --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
 
       - name: Require actual dedicated PostgreSQL PPO tests
         shell: bash
@@ -367,71 +368,12 @@ jobs:
           assert len(dynamic_credit) == 1, "dynamic credit actual PPO test missing"
           assert not any(dynamic_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "dynamic credit actual PPO test did not pass"
           print("Dynamic credit PPO: passed, no skips")
+          m2 = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_m2_full_study_acceptance" and case.attrib.get("name") == "test_real_full_study_publishes_and_reloads"]
+          assert len(m2) == 1, "M2 full Study actual runtime test missing"
+          assert not any(m2[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "M2 full Study actual runtime did not pass"
+          print("M2 full Study: passed, no skips")
           PY
 
-
-  guide:
-    name: Human Guide
-    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
-    runs-on: ubuntu-24.04
-    env:
-      GUIDE_SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - name: Checkout exact head
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
-      - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: "24.21.0"
-          cache: npm
-          cache-dependency-path: guide/package-lock.json
-
-      - name: Install Guide dependencies
-        working-directory: guide
-        run: npm ci
-
-      - name: Guide source contract
-        working-directory: guide
-        run: npm run source-check
-
-      - name: Guide lint
-        working-directory: guide
-        run: npm run lint
-
-      - name: Guide typecheck
-        working-directory: guide
-        run: npm run typecheck
-
-      - name: Guide unit tests
-        working-directory: guide
-        run: npm run test
-
-      - name: Guide build
-        working-directory: guide
-        run: npm run build
-
-      - name: Install Chromium
-        working-directory: guide
-        run: npx playwright install --with-deps chromium
-
-      - name: Browser UX and accessibility
-        working-directory: guide
-        run: npm run e2e
-
-      - name: Upload Guide browser evidence
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: human-guide-browser-${{ github.run_id }}
-          path: |
-            guide/test-results/
-            guide/playwright-report/
-          if-no-files-found: ignore
-          retention-days: 14
 
   market-store:
     name: Market Store PostgreSQL
@@ -494,7 +436,7 @@ jobs:
   # reviewed PR head and final merge tree differ because the target advanced.
   main-integrated-software-verification:
     name: Main Integrated Software Verification
-    needs: [fast, core, ppo-runtime, guide, market-store]
+    needs: [fast, core, ppo-runtime, market-store]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions: {}
@@ -504,20 +446,18 @@ jobs:
           FAST_RESULT: ${{ needs.fast.result }}
           CORE_RESULT: ${{ needs.core.result }}
           PPO_RESULT: ${{ needs.ppo-runtime.result }}
-          GUIDE_RESULT: ${{ needs.guide.result }}
           MARKET_STORE_RESULT: ${{ needs.market-store.result }}
         run: |
           set -euo pipefail
           test "$FAST_RESULT" = "success"
           test "$CORE_RESULT" = "success"
           test "$PPO_RESULT" = "success"
-          test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
   # Full software checks run once per PR head, independently of review events.
   pr-software-verification:
     name: PR Software Verification
-    needs: [core, ppo-runtime, guide, market-store]
+    needs: [core, ppo-runtime, market-store]
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     permissions: {}
@@ -526,13 +466,11 @@ jobs:
         env:
           CORE_RESULT: ${{ needs.core.result }}
           PPO_RESULT: ${{ needs.ppo-runtime.result }}
-          GUIDE_RESULT: ${{ needs.guide.result }}
           MARKET_STORE_RESULT: ${{ needs.market-store.result }}
         run: |
           set -euo pipefail
           test "$CORE_RESULT" = "success"
           test "$PPO_RESULT" = "success"
-          test "$GUIDE_RESULT" = "success"
           test "$MARKET_STORE_RESULT" = "success"
 
   # Review edits and submissions refresh only the exact-head review decision.

@@ -22,7 +22,6 @@ SECTION_GROUPS: dict[str, tuple[str, ...]] = {
         "Verification contract",
         "作業線の終了と変更の証拠",
     ),
-    "guide": ("Human Guide update contract",),
     "claude": ("Claude Code host preflight (#1158)",),
     "tooling": ("Local repository tooling",),
     "coordination": ("Agent Coordination Plane",),

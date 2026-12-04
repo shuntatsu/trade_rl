@@ -182,6 +182,8 @@ class LoadedCandidateRun:
 
         immutable_returns: dict[str, np.ndarray] = {}
         for key, value in self.returns.items():
+            if type(key) is not str:
+                raise ValueError("candidate return keys must be native strings")
             raw = np.asarray(value)
             contiguous = np.ascontiguousarray(raw)
             immutable_returns[key] = np.frombuffer(
@@ -657,7 +659,11 @@ def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
 
 def _freeze_candidate_metadata(value: object, *, label: str) -> object:
     try:
-        return freeze_json_value(value)
+        # Reject scalar aliases at ownership, before detachment could promote
+        # a value that downstream native-scalar admission would otherwise refuse.
+        return freeze_json_value(
+            value, require_native_text=True, require_native_numbers=True
+        )
     except RecursionError as error:
         raise ValueError(
             f"candidate {label} exceeds canonical JSON recursion limit"
@@ -1040,7 +1046,7 @@ def _validate_replay_evidence(
                 or any(
                     isinstance(value, bool)
                     or not isinstance(value, (int, float))
-                    or not math.isfinite(float(value))
+                    or not _finite_config_number(value)
                     for value in quantities
                 )
                 or not isinstance(remainders, list)
@@ -1057,7 +1063,7 @@ def _validate_replay_evidence(
                     or not order["order_id"]
                     or isinstance(order["remaining_quantity"], bool)
                     or not isinstance(order["remaining_quantity"], (int, float))
-                    or not math.isfinite(float(order["remaining_quantity"]))
+                    or not _finite_config_number(order["remaining_quantity"])
                 ):
                     raise ValueError("candidate replay order remainder is malformed")
             for terminal_reason in terminal_reasons:
@@ -1108,7 +1114,7 @@ def _validate_replay_evidence(
                     or any(
                         isinstance(event[field], bool)
                         or not isinstance(event[field], (int, float))
-                        or not math.isfinite(float(event[field]))
+                        or not _finite_config_number(event[field])
                         for field in (
                             "position_quantity_before",
                             "position_quantity_after",
@@ -1222,7 +1228,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
         ):
             raise ValueError("candidate shared-cash metric is malformed")
     termination_count = metrics["termination_count"]
@@ -1247,7 +1253,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         or any(
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
             for value in quantities
         )
         or not isinstance(remainders, list)
@@ -1263,7 +1269,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
             or not order["order_id"]
             or isinstance(order["remaining_quantity"], bool)
             or not isinstance(order["remaining_quantity"], (int, float))
-            or not math.isfinite(float(order["remaining_quantity"]))
+            or not _finite_config_number(order["remaining_quantity"])
         ):
             raise ValueError("candidate shared-cash order remainder is malformed")
     for order in terminal_reasons:
@@ -1291,7 +1297,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
+            or not _finite_config_number(value)
         ):
             raise ValueError("candidate shared-cash final account value is malformed")
     fill_count = portfolio["fill_count"]
@@ -1311,7 +1317,7 @@ def _validate_v7_replay_evidence(summary: Mapping[str, object]) -> None:
     }
     if not isinstance(ledger, Mapping) or set(ledger) != ledger_fields:
         raise ValueError("candidate shared-cash ledger evidence is malformed")
-    if ledger["schema_version"] not in {
+    if type(ledger["schema_version"]) is not str or ledger["schema_version"] not in {
         "shared_cash_replay_ledger_v1",
         "shared_cash_replay_ledger_v2",
     }:

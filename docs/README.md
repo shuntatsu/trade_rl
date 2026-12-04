@@ -30,17 +30,18 @@
 - **実装・公開API**：まず [package boundaries](architecture/package-boundaries.md) と [lean core](architecture/lean-core.md)、次に対象source・tests。
 - **研究仮説・結果の解釈**：[research assurance](architecture/research-assurance.md) と [current status](research/current-status.md)。研究済みの判定とunused-data境界は結果を見て書き換えない。
 - **Study / freeze / final評価**：[controlled experiment](architecture/controlled-experiment-loop.md) と [final authorization](architecture/final-evaluation-authorization.md)。
-- **Agent・CI・文書の変更**：[AGENTS.md](AGENTS.md) とroot [AGENTS.md](../AGENTS.md)。Human Guideは [非正本の閲覧・開発入口](../guide/README.md) を参照。
+- **M2公開境界の専用OS主体準備**：[operator-only provisioning](../deploy/m2-publication/README.md)。使い捨て受入環境の準備に限定し、実配備の完全性や研究実行は認可しない。
+- **Agent・CI・文書の変更**：[AGENTS.md](AGENTS.md) とroot [AGENTS.md](../AGENTS.md)。
 
 ## Markdown整合性
 
-すべての**Git追跡対象** `.md`（この`docs/`だけでなくGuide、root、Agent Skill、PR template、active spec/plan、ライセンス告知を含む）の相対リンクは、読み取り専用の次の検査で確認する。
+すべての**Git追跡対象** `.md`（この`docs/`だけでなくroot、Agent Skill、PR template、active spec/plan、ライセンス告知を含む）の相対リンクは、読み取り専用の次の検査で確認する。
 
 ```bash
 python -m tools.markdown_links --check
 ```
 
-検査は存在するlocal target、Git treeの外への参照、危険なURI scheme、コード例内の誤検知を扱う。inline画像ラベル内の候補は画像として成立した場合だけ除外し、単なる未閉鎖ラベルで後続のリンクを隠さない。検査器はリポジトリの文書向けの限定的な構文scanであり、CommonMark/GFM全構文やHTMLのレンダリング等価性を保証しない。外部URLの到達性、fragment/heading anchorの正しさ、文章・研究内容の正確性は保証しない。Guideのsource fingerprint、研究の承認・実験認可、ライセンス監査も別の検査で扱う。
+検査は存在するlocal target、Git treeの外への参照、危険なURI scheme、コード例内の誤検知を扱う。inline画像ラベル内の候補は画像として成立した場合だけ除外し、単なる未閉鎖ラベルで後続のリンクを隠さない。検査器はリポジトリの文書向けの限定的な構文scanであり、CommonMark/GFM全構文やHTMLのレンダリング等価性を保証しない。外部URLの到達性、fragment/heading anchorの正しさ、文章・研究内容の正確性は保証しない。研究の承認・実験認可、ライセンス監査も別の検査で扱う。
 
 正本文書とsourceの**意味上の不一致**には、別の検査 `python -m tools.docs_source_consistency --check` をFast Push / Full CIの両方で使用する。退役対象の再導入や、現行の未登録harnessを拒否する。旧AGY/BREADTH等の実行・検証コードは固定Git履歴に保管し、研究側の新規実行認可には用いない。これが証明するのは**登録した部分的な意味契約**だけで、あらゆる文の正しさや収益・独立研究レビューは保証しない。新規の経済規範には専用のas-of・会計反例も追加する。
 
@@ -84,6 +85,6 @@ python -m tools.markdown_links --check
 
 コードの意味が変われば該当architectureとtestsを同一PRで更新する。研究の判定は結果・Dataset消費履歴を再分類せずresearch/current-status.mdを**差分更新**する。進捗履歴やTask/branch管理はGitHub Issue/PRとAgent Coordination Plane v1の責務であり、docsへ全文複製しない。
 
-[Human Guide](../guide/README.md) は非正本の説明UI。内容変更は対象pageとsource fingerprint / code referenceを照合し、必要なtopicだけrefreshする。Pages公開状態は実際のGitHub設定・deploymentで確認する。
+人間・Agentともにこの `docs/` を唯一の現行ドキュメント体系として使う。旧説明UIの履歴はGit historyに残す。独立した説明UI・公開site・生成fingerprintを現行保守対象にしない。
 
 `LICENSE`・`LICENSES/`内のライセンス、provenance、third-party noticeおよびimmutable研究artifactは通常のdocs削除対象外。

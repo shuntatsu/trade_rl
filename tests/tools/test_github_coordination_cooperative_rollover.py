@@ -355,7 +355,9 @@ class WriterWire(Wire):
             result = deepcopy(self.approval)
             if self.write_fault == "foreign-approval":
                 result["user"]["id"] += 1
-            if self.write_fault == "changed-approval":
+            if self.write_fault == "changed-approval" or (
+                self.write_fault == "revoked-after-cas" and self.new_branch in self.refs
+            ):
                 result["body"] += "changed"
             return result
         if (
@@ -761,6 +763,85 @@ def test_new_ci_identity_cannot_disappear_or_change_between_stages(env, fault):
     assert result["journal_stage"] == "PROJECTION-DISPATCH-INTENT"
     assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
     assert result["retry_authorized"] is False
+
+
+def test_production_rollover_without_new_ci_is_not_a_missing_run_error(env):
+    wire, directory = env
+    wire.new_ci = False
+    result = wire.execute(directory)
+    assert result["registry_persisted"] is result["projection_published"] is True
+    assert result["worker_execution_authorized"] is False
+    assert [x[0] for x in wire.writes] == ["refs", "projection"]
+    assert wire.recover(directory)["journal_stage"] == "VERIFIED"
+
+
+def test_production_recovery_classifies_conflicting_refs_without_mutation(env):
+    wire, directory = env
+    wire.write_fault = "ref-ack-loss"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    wire.git("update-ref", "refs/heads/" + wire.new_branch, wire.old, wire.merge)
+    wire.refs[wire.new_branch] = wire.old
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    result = wire.recover(directory)
+    assert result["state"] == "CONFLICTING_REFS_HOLD"
+    assert result["observed_new_branch_oid"] == wire.old
+    assert result["journal_stage"] == "REF-DISPATCH-INTENT"
+    assert result["retry_authorized"] is False
+    assert path.read_bytes() == original
+    assert wire.comment["body"] == wire.plan.old_comment_body
+    assert [x[0] for x in wire.writes] == ["refs"]
+
+
+def test_owner_revocation_after_cas_blocks_projection(env):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    result = wire.recover(directory)
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["journal_stage"] == "REF-ACKNOWLEDGED"
+    assert wire.comment["body"] == wire.plan.old_comment_body
+    assert result["retry_authorized"] is False
+    assert [x[0] for x in wire.writes] == ["refs"]
+
+
+def test_expired_prospective_lease_refuses_execution_and_binding(env, monkeypatch):
+    wire, directory = env
+    timing = wire.plan.after_projection.lease_timing
+    expired = tx._EPOCH + timedelta(microseconds=timing.expires_us)
+    monkeypatch.setattr(tx, "_clock", lambda: expired)
+    with pytest.raises(ValueError, match="expired"):
+        wire.execute(directory)
+    assert not list(directory.iterdir())
+    assert wire.oid("rev-parse", REGISTRY_REF) == wire.registry_oid
+    # The immutable observation timestamp reproduces the plan, but cannot
+    # justify a new authorization binding after its prospective lease expires.
+    with pytest.raises(ValueError, match="expired"):
+        core.observe_cooperative_rollover_binding(
+            TOKEN,
+            wire.plan,
+            candidate_oid=wire.candidate,
+            source_repository=wire.root,
+            resolutions={},
+        )
+    assert wire.writes == []
+
+
+def test_prospective_lease_expires_after_refs_before_projection(env, monkeypatch):
+    wire, directory = env
+    timing = wire.plan.after_projection.lease_timing
+    expired = tx._EPOCH + timedelta(microseconds=timing.expires_us)
+    monkeypatch.setattr(tx, "_clock", lambda: expired if wire.writes else NOW)
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    result = wire.recover(directory)
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["journal_stage"] == "REF-DISPATCH-INTENT"
+    assert result["retry_authorized"] is False
+    assert wire.comment["body"] == wire.plan.old_comment_body
+    assert [x[0] for x in wire.writes] == ["refs"]
 
 
 @pytest.mark.parametrize("index", [0, 1, 5])

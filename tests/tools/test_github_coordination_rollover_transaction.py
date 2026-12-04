@@ -398,3 +398,27 @@ def test_after_ref_mutation_conflicts_prevent_issue_patch(
         json.loads(line) for line in journal(git, directory).read_text().splitlines()
     ]
     assert rows[-1]["stage"] == "REF-ACKNOWLEDGED"
+
+
+def test_disposable_recovery_rejects_integer_shaped_float_identity_in_journal(
+    tmp_path, monkeypatch
+):
+    git, api, directory = fixture(tmp_path, monkeypatch)
+    api.fail = "ref-before"
+    with pytest.raises(target.RolloverReconciliationRequired):
+        execute(git, api, directory)
+    p = journal(git, directory)
+    rows = [json.loads(line) for line in p.read_text().splitlines()]
+    for row in rows:
+        ident = row["intent"]["issue_identity"]
+        ident[0] = float(ident[0])
+    p.write_bytes(b"".join(target._canonical_record(row) + b"\n" for row in rows))
+    with pytest.raises(ValueError, match="native"):
+        target.recover_disposable_rollover(
+            expected_before_oid=git.before,
+            expected_candidate_oid=git.after,
+            api=api,
+            journal_directory=directory,
+        )
+    assert api.dispatches == ["refs"]
+    assert git.oid("rev-parse", git.registry_ref) == git.before

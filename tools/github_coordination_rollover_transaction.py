@@ -34,6 +34,7 @@ from tools.github_coordination_disposable_e2e import (
 )
 from tools.github_coordination_expired_rollover import (
     ExpiredRolloverPreview,
+    _require_native_issue_identity,
     inspect_expired_rollover,
     preview_expired_rollover,
     verify_expired_rollover_candidate,
@@ -202,6 +203,7 @@ def _transaction_intent(
     *,
     schema: str = "disposable_expired_rollover_intent_v1",
 ) -> dict[str, Any]:
+    _require_native_issue_identity(preview.issue_identity)
     refs = _ref_update_variables(preview, candidate_oid)
     old, new = preview.before_projection, preview.after_projection
     if old.lease_timing is None or new.lease_timing is None:
@@ -351,7 +353,9 @@ def _require_before(
         api=api,
         expected_registry_root_oid=preview.expected_registry_root_oid,
     )
-    if fresh != preview:
+    if fresh != preview or _canonical_record(
+        _intent(fresh, candidate_oid)
+    ) != _canonical_record(_intent(preview, candidate_oid)):
         raise ValueError("fresh disposable reconciliation differs from proposal")
     _check_history(api, preview, preview.before_oid, after=False)
     api.require_identity(preview)

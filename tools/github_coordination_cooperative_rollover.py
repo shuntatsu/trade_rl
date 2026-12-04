@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from tools import github_coordination_rollover_transaction as tx
-from tools.agent_repo.coordination.leases import lease_branch_name
+from tools.agent_repo.coordination.leases import _utc_us, lease_branch_name
 from tools.github_coordination_cooperative_bootstrap import (
     OWNER_ID,
     OWNER_LOGIN,
@@ -447,11 +447,30 @@ def _validate_histories(
     return [observed[name] for name in sorted(affected)]
 
 
+def _require_prospective_clock(
+    preview: ExpiredRolloverPreview, *, minimum_us: int
+) -> int:
+    """Check current owner time independently of deterministic proposal replay."""
+    observed = _utc_us(tx._clock())
+    timing = preview.after_projection.lease_timing
+    if (
+        timing is None
+        or not max(minimum_us, preview.observed_at_us, timing.heartbeat_us)
+        <= observed
+        < timing.expires_us
+    ):
+        raise ValueError(
+            "production prospective lease expired or owner clock regressed"
+        )
+    return observed
+
+
 def _observe_before(
     api: _ProductionTransport,
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
 ) -> tuple[dict[str, str], RolloverSourceProof]:
+    started = _require_prospective_clock(preview, minimum_us=preview.observed_at_us)
     api.require_identity(preview)
     expected = tx._expected_refs(preview, candidate_oid, after=False)
     if tx._read_refs(api, preview) != expected:
@@ -499,6 +518,7 @@ def _observe_before(
     api.require_identity(preview)
     if tx._read_refs(api, preview) != expected:
         raise ValueError("production refs changed during before observation")
+    _require_prospective_clock(preview, minimum_us=started)
     binding = {
         "intent_sha256": _digest(_base_intent(preview, candidate_oid)),
         "source_proof_sha256": _digest(asdict(proof)),
@@ -556,6 +576,7 @@ def _execute(
         api.require_owner_acceptance(comment, body)
 
     def before() -> None:
+        started = _require_prospective_clock(preview, minimum_us=preview.observed_at_us)
         approve()
         binding, proof = _observe_before(api, preview, candidate)
         if (
@@ -570,6 +591,7 @@ def _execute(
             preview, candidate, after=False
         ):
             raise ValueError("production ref fence changed after owner approval")
+        _require_prospective_clock(preview, minimum_us=started)
 
     def after(published: bool) -> None:
         api.require_identity(preview)

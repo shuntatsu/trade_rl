@@ -15,6 +15,8 @@ from trade_rl.evaluation.experiments.errors import ArtifactIntegrityError
     "wire",
     [
         "2026-01-02T03:04:05.1234567Z",
+        "2026-01-02T03:04:05,1234567Z",
+        "2026-01-02T03:04:05-01:00:00.1234567",
         "2026-01-02T03:04:05+01:00:00.1234567",
         "2026-01-02T03:04:05+00:00:00.123456",
         "2026-01-02T03:04:05-00:00:00.123456",
@@ -29,6 +31,7 @@ def test_terminal_codec_rejects_lossy_fraction(owner, wire):
         reader(payload)
     error = caught.value.__cause__ or caught.value
     assert field in str(error)
+    assert "losslessly representable" in str(error)
 
 
 @pytest.mark.parametrize("owner", ["decision", "failure", "freeze"])
@@ -38,6 +41,10 @@ def test_terminal_codec_rejects_lossy_fraction(owner, wire):
         ("2026-01-02T03:04:05.123456000Z", "2026-01-02T03:04:05.123456Z"),
         ("2026-01-02T04:04:05.123456+01:00", "2026-01-02T03:04:05.123456Z"),
         ("2026-01-02T04:04:05+01:00:00.123456000", "2026-01-02T03:04:04.876544Z"),
+        ("2026-01-02T02:04:05-01:00:00.123456", "2026-01-02T03:04:05.123456Z"),
+        ("2026-01-02T03:04:05-00:00:01.123456", "2026-01-02T03:04:06.123456Z"),
+        ("2026-01-02T04:04:05+010000,123456", "2026-01-02T03:04:04.876544Z"),
+        ("2026-01-02T04:04:05+01:00:00.1", "2026-01-02T03:04:04.900000Z"),
     ],
 )
 def test_terminal_codec_preserves_representable_fraction(owner, wire, expected):

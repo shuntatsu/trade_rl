@@ -15,7 +15,7 @@ PROBABILITY_PROBE_TEST = "tests/tools/test_issue810_portfolio_probability_probe.
 
 def test_ppo_runtime_runs_four_family_actual_ppo_integration() -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
 
     assert (
         "- name: Install PPO runtime\n        run: uv sync --extra dev --extra train-sb3"
@@ -41,7 +41,7 @@ def test_ppo_runtime_runs_four_family_actual_ppo_integration() -> None:
 
 def test_ppo_runtime_requires_credit_gym_actual_learning():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/strategies/rl/" in job
     assert '--junitxml="$RUNNER_TEMP/ppo-runtime.xml"' in job
     assert '"test_credit_gym"' in job
@@ -53,7 +53,7 @@ def test_ppo_runtime_requires_credit_gym_actual_learning():
 
 def test_ppo_runtime_requires_credit_bundle_actual_training():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/strategies/rl/" in job
     assert '"test_credit_bundle"' in job
     assert '"test_real_credit_bundle_fit_and_verified_later_replay"' in job
@@ -64,7 +64,7 @@ def test_ppo_runtime_requires_credit_bundle_actual_training():
 
 def test_ppo_runtime_requires_published_credit_raw_and_feature_fit():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/evaluation/test_credit_published_comparison.py" in job
     assert '"test_credit_published_comparison"' in job
     assert '"test_real_published_credit_feature_fit_comparison_and_verify"' in job
@@ -75,7 +75,7 @@ def test_ppo_runtime_requires_published_credit_raw_and_feature_fit():
 
 def test_ppo_runtime_requires_actual_credit_seed_study():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/evaluation/experiments/test_credit_study.py" in job
     assert '"test_credit_study"' in job
     assert '"test_real_credit_seed_study_preparation_run_and_reverification"' in job
@@ -86,7 +86,7 @@ def test_ppo_runtime_requires_actual_credit_seed_study():
 
 def test_ppo_runtime_requires_actual_credit_experiment_and_failure():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/evaluation/experiments/test_credit_experiment.py" in job
     assert '"test_credit_experiment"' in job
     assert '"test_real_credit_registered_experiment_and_freeze_replayed"' in job
@@ -97,7 +97,7 @@ def test_ppo_runtime_requires_actual_credit_experiment_and_failure():
 
 def test_ppo_runtime_requires_actual_dynamic_credit_bundle():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  guide:\n", 1)[0]
+    job = workflow.split("  ppo-runtime:\n", 1)[1].split("  market-store:\n", 1)[0]
     assert "tests/evaluation/test_credit_dynamic_published.py" in job
     assert '"test_credit_dynamic_published"' in job
     assert '"test_real_dynamic_credit_published_ppo_bundle_and_replay"' in job

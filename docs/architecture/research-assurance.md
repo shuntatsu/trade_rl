@@ -499,6 +499,8 @@ authorizes economic execution or inspection by itself.
 
 ## Research-specific contract: PPO 4h indicator smoke
 
+**Historical contract — the dedicated executable review/trigger route is retired from current core.** The following requirements describe the fixed historical protocol, not current CI or authority to resume it.
+
 This contract applies only to the development-only one-seed smoke implemented
 by `trade_rl.evaluation.ppo_4h_indicator_smoke`.
 
@@ -1390,6 +1392,8 @@ uv run python tools/independent_research_review.py --render-payload-json receipt
 現行で承認可能なsoftware-only receiptはG0-G3のsource-bound machine oracle、G4 economic execution、4h PPO smokeの専用review/trigger、sealed PPO、unused/final one-shot authorization、live eligibilityを代替しない。過去のreview本文を自動でv2 formal approvalへ昇格せず、新しいexact HEADごとにreview APIへv2 receiptを投稿する。
 
 ### Separate economic reviewer authority
+
+The 4h PPO transport and its verification-job identities below describe its historical frozen protocol, not current core CI. Retiring the explanation UI does not revise historical receipts or authorize a new economic run.
 
 GitHub上のposting principalはreview transportであり、それ自体をAI reviewerの独立性authorityとしない。同じGitHub principalをauthor/transportとして使う場合、review bodyやtagに `reviewer_independence=ESTABLISHED` と自己申告しただけではG4をauthorizeしない。独立性をmachine-boundに扱う経路では、default branch上でpre-reviewed/frozenされたtrusted reviewer workflow/runnerがfresh Gemini requestを発行し、そのrunからimmutable reviewer attestationを生成する。4h PPO smoke向け `ppo_4h_gemini_reviewer_run_v2` は最低限、reviewed code SHA、annotated review-tag object SHA、trusted workflow SHA/refとworkflow/runner content digest、canonical request PR/comment/requester authority、result-blind packet digest、同じtrusted run内のCore / PPO Runtime / Human Guide verification job identity、canonical system-instruction / Gemini request digest、raw Gemini response digest、Gemini `modelVersion` / `responseId`、G0/G1/G2/dispositionをbindする。具体的なGemini model versionはprovenanceでありvalidator allow-listにはしない。
 

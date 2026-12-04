@@ -240,13 +240,6 @@ elites_memo.txt
 !trade_rl/data/build/
 !trade_rl/data/build/*.py
 
-# Interactive Human Guide generated outputs
-guide/node_modules/
-guide/dist/
-guide/coverage/
-guide/playwright-report/
-guide/test-results/
-
 # Local market-data store credentials (Issue 810); only .env.example is committed
 deploy/market-store/.env
 

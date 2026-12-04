@@ -23,11 +23,11 @@ def _fixture() -> str:
 def test_single_topic_keeps_original_section_order_and_text() -> None:
     original = _fixture()
     preamble, sections = split_sections(original)
-    selected = set(SECTION_GROUPS["core"] + SECTION_GROUPS["guide"])
+    selected = set(SECTION_GROUPS["core"] + SECTION_GROUPS["claude"])
     expected = preamble + "".join(
         chunk for heading, chunk in sections.items() if heading in selected
     )
-    assert render(original, ("guide", "core")) == expected
+    assert render(original, ("claude", "core")) == expected
     assert render(original, ("all",)) == original
     assert len(render(original, ("core",))) < len(original)
 
@@ -76,8 +76,8 @@ def test_rejects_unclosed_fence_masquerading_as_sections() -> None:
 
 def test_specialist_topic_always_includes_common_safety_rules() -> None:
     original = _fixture()
-    specialist = render(original, ("guide",))
-    assert specialist == render(original, ("core", "guide"))
+    specialist = render(original, ("claude",))
+    assert specialist == render(original, ("core", "claude"))
     assert "## Git / PR integration safety" in specialist
     assert "## Research Assurance Gate (#687)" in specialist
 
@@ -246,3 +246,8 @@ def test_nonphysical_separator_cannot_close_unclosed_fence(separator: str) -> No
     source = _fixture() + f"\n~~~markdown\nordinary text{separator}~~~\n"
     with pytest.raises(ValueError, match="unclosed Markdown code fence"):
         split_sections(source)
+
+
+def test_retired_topic_is_not_routed() -> None:
+    with pytest.raises(ValueError, match="unknown topic"):
+        render(_fixture(), ("guide",))

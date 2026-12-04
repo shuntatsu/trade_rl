@@ -182,6 +182,8 @@ class LoadedCandidateRun:
 
         immutable_returns: dict[str, np.ndarray] = {}
         for key, value in self.returns.items():
+            if type(key) is not str:
+                raise ValueError("candidate return keys must be native strings")
             raw = np.asarray(value)
             contiguous = np.ascontiguousarray(raw)
             immutable_returns[key] = np.frombuffer(
@@ -657,8 +659,9 @@ def _read_json_object(payload: bytes, *, label: str) -> dict[str, object]:
 
 def _freeze_candidate_metadata(value: object, *, label: str) -> object:
     try:
-        # Downstream coverage/analysis guards must see the original scalar type.
-        return freeze_json_value(value, preserve_text_aliases=True)
+        # Reject text aliases at ownership, before detachment could promote a
+        # value that downstream native-text admission would otherwise refuse.
+        return freeze_json_value(value, require_native_text=True)
     except RecursionError as error:
         raise ValueError(
             f"candidate {label} exceeds canonical JSON recursion limit"

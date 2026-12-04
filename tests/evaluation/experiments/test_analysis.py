@@ -435,6 +435,12 @@ class _ForgedFloatMetric(float):
             id="return-kind-alias",
         ),
         pytest.param(
+            "return_kind",
+            _ForgedReturnKind("base_bar"),
+            "candidate return kind",
+            id="valid-wire-return-kind-alias",
+        ),
+        pytest.param(
             "total_cost",
             _ForgedIntegerMetric(7),
             "candidate metric total_cost",
@@ -464,6 +470,17 @@ def test_analysis_rejects_forged_return_kind_and_metric_numbers(
     strategy = summary["by_symbol"][0]["strategies"][-1]
     assert strategy["name"] == "ppo"
     strategy["metrics"][field] = invalid
+    if field == "return_kind":
+        # Reject text aliases at the immutable owner, before normalization
+        # can make a forged kind indistinguishable from a native one.
+        with pytest.raises(ValueError, match="native strings"):
+            LoadedCandidateRun(
+                root=run.root,
+                summary=summary,
+                returns=run.returns,
+                provenance=run.provenance,
+            )
+        return
     broken = LoadedCandidateRun(
         root=run.root,
         summary=summary,

@@ -64,3 +64,39 @@ def test_frozen_text_root_and_key_detachment():
     keyed = freeze_json_value({WireText.VALUE: "value"})
     assert type(next(iter(keyed))) is str
     assert canonical_json_bytes(keyed) == b'{"wire":"value"}'
+
+
+@pytest.mark.parametrize("value", [MutableText("wire"), WireText.VALUE])
+def test_strict_freeze_rejects_root_and_nested_text_without_promotion(value):
+    for source in (value, {"x": [value]}):
+        with pytest.raises(ValueError, match="native strings"):
+            freeze_json_value(source, require_native_text=True)
+    assert to_json_value(value) is value
+
+
+def test_strict_freeze_rejects_text_alias_keys_and_accepts_native_wire():
+    class Alias(str):
+        pass
+
+    for key in (Alias("key"), WireText.VALUE):
+        with pytest.raises(ValueError, match="native strings"):
+            freeze_json_value({"nested": {key: "value"}}, require_native_text=True)
+    source = {"nested": {"key": ["日本語", "wire", -0.0, None]}}
+    expected = canonical_json_bytes(source)
+    frozen = freeze_json_value(source, require_native_text=True)
+    assert canonical_json_bytes(frozen) == expected
+    assert canonical_json_bytes(frozen) == canonical_json_bytes(
+        freeze_json_value(source)
+    )
+
+
+def test_generic_freeze_detaches_mutable_text_key():
+    class HashableText(MutableText):
+        __hash__ = str.__hash__
+
+    alias = HashableText("wire")
+    frozen = freeze_json_value({alias: "value"})
+    alias.shadow = "changed"
+    assert type(next(iter(frozen))) is str
+    assert frozen["wire"] == "value"
+    assert canonical_json_bytes(frozen) == b'{"wire":"value"}'

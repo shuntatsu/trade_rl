@@ -114,31 +114,33 @@ def to_json_value(
     raise TypeError(f"unsupported canonical JSON value: {type(value).__name__}")
 
 
-def freeze_json_value(value: object, *, preserve_text_aliases: bool = False) -> object:
+def freeze_json_value(value: object, *, require_native_text: bool = False) -> object:
     """Canonicalize one JSON-compatible value into deep read-only containers.
 
-    Legacy consumers that validate native scalar types after freezing must
-    preserve text aliases until their existing validators can reject them.
-    In that mode text subclass state is not detached.
+    Text leaves are detached from genuine string subclasses. Strict text
+    owners instead reject such leaves and non-native mapping keys before a
+    frozen value can hide the original text type. Numeric scalar behavior
+    and the generic conversion API are unchanged.
     """
 
-    normalized = to_json_value(value)
+    normalized = to_json_value(value, require_native_keys=require_native_text)
 
     def freeze_item(item: JsonValue) -> object:
+        if type(item) is str:
+            return item
+        if issubclass(type(item), str):
+            if require_native_text:
+                raise ValueError("canonical JSON text leaves must be native strings")
+            # The base descriptor extracts actual wire text without alias hooks.
+            return str.__str__(item)
         if isinstance(item, dict):
             return MappingProxyType(
                 {key: freeze_item(child) for key, child in item.items()}
             )
         if isinstance(item, list):
             return tuple(freeze_item(child) for child in item)
-        if (
-            not preserve_text_aliases
-            and type(item) is not str
-            and issubclass(type(item), str)
-            and isinstance(item, str)
-        ):
-            # Freeze the actual JSON text, not mutable subclass hooks or state.
-            return str.__str__(item)
+        if require_native_text and isinstance(item, str):
+            raise ValueError("canonical JSON text leaves must be native strings")
         return item
 
     return freeze_item(normalized)

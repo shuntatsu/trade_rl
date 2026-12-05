@@ -6,11 +6,18 @@ This adapter is separate from the disposable rollover transaction.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from tools.agent_repo.coordination.leases import lease_branch_name
@@ -52,6 +59,101 @@ _RUN = re.compile(
     r"actions/runs/([1-9][0-9]{0,19})(?:/(artifacts|attempts/([1-9][0-9]{0,2})(/jobs)?))?"
 )
 _MAX_BYTES = 16 * 1024 * 1024
+
+
+_MAX_CACHED_BYTES = 64 * 1024 * 1024
+_MAX_CACHED_ENTRIES = 512
+_ETAG = re.compile(r'(?:W/)?"[!#-~]{1,256}"')
+
+
+@dataclass
+class ConditionalReadStats:
+    requests: int = 0
+    not_modified: int = 0
+
+
+def _response_etag(response: Any) -> str | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    rows = headers.get_all("ETag")
+    if type(rows) is not list or len(rows) != 1:
+        return None
+    value = rows[0]
+    # Only one syntactically safe opaque tag; never wildcard or tag list.
+    if type(value) is not str or _ETAG.fullmatch(value) is None:
+        return None
+    return value
+
+
+class _ConditionalReadSession:
+    def __init__(self, token: str) -> None:
+        self.token_digest = hashlib.sha256(token.encode("ascii")).digest()
+        self.entries: OrderedDict[str, tuple[str, bytes]] = OrderedDict()
+        self.bytes_used = 0
+        self.stats = ConditionalReadStats()
+
+    def require_token(self, token: str) -> None:
+        if not hmac.compare_digest(
+            self.token_digest, hashlib.sha256(token.encode("ascii")).digest()
+        ):
+            raise ValueError("conditional read session token differs")
+
+    def forget(self, url: str) -> None:
+        old = self.entries.pop(url, None)
+        if old is not None:
+            self.bytes_used -= len(old[1])
+
+    def remember(self, url: str, etag: str | None, raw: bytes) -> None:
+        self.forget(url)
+        if etag is None or len(raw) > _MAX_CACHED_BYTES:
+            return
+        while self.entries and (
+            self.bytes_used + len(raw) > _MAX_CACHED_BYTES
+            or len(self.entries) >= _MAX_CACHED_ENTRIES
+        ):
+            self.forget(next(iter(self.entries)))
+        self.entries[url] = etag, raw
+        self.bytes_used += len(raw)
+
+
+_CONDITIONAL_SESSION: ContextVar[_ConditionalReadSession | None] = ContextVar(
+    "production_conditional_read_session", default=None
+)
+
+
+@contextmanager
+def production_conditional_reads(token: str) -> Iterator[ConditionalReadStats]:
+    """Opt-in, bounded in-memory server-revalidated GETs for one owner session.
+
+    No response is served without an actual authenticated HTTPS observation.
+    The normal route/identity/JSON checks and total request bound still apply.
+    Mutable authority endpoints are not conditionally read.
+    """
+    if (
+        type(token) is not str
+        or not token
+        or any(not 33 <= ord(c) <= 126 for c in token)
+    ):
+        raise ValueError("conditional read session requires native owner token")
+    if _CONDITIONAL_SESSION.get() is not None:
+        raise ValueError("nested conditional read sessions are not allowed")
+    session = _ConditionalReadSession(token)
+    binding = _CONDITIONAL_SESSION.set(session)
+    try:
+        yield session.stats
+    finally:
+        session.entries.clear()
+        session.bytes_used = 0
+        _CONDITIONAL_SESSION.reset(binding)
+
+
+def _conditional_scope(suffix: str, query: dict[str, str] | None) -> bool:
+    # Authority, exact approval/target Issue comments, workflow and refs
+    # continue to receive unconditional fresh reads.
+    return _OBJECT.fullmatch(suffix) is not None or (
+        suffix in ("issues", "issues/comments") and query is not None
+    )
 
 
 def _page(query: dict[str, str] | None, limit: int) -> bool:
@@ -125,15 +227,61 @@ class _ProductionHistoryReadApi:
                 "User-Agent": "trade-rl-production-workflow-history",
             },
         )
+        session = _CONDITIONAL_SESSION.get()
+        if session is not None:
+            session.require_token(self._token)
+        cache = (
+            session
+            if session is not None and _conditional_scope(suffix, query)
+            else None
+        )
+        previous = cache.entries.get(url) if cache is not None else None
+        if previous is not None:
+            request.add_header("If-None-Match", previous[0])
+        if cache is not None:
+            cache.stats.requests += 1
+        etag = None
+        not_modified = False
         try:
             opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}), _NoRedirect()
             )
             with opener.open(request, timeout=30) as response:
+                if cache is not None:
+                    cache.forget(url)
+                if getattr(response, "status", 200) != 200:
+                    raise ValueError("unexpected successful HTTP status")
                 raw = response.read(_MAX_BYTES + 1)
+                etag = _response_etag(response) if cache is not None else None
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code != 304:
+                    if cache is not None:
+                        cache.forget(url)
+                    raise RuntimeError("production history GET failed") from None
+                if (
+                    previous is None
+                    or cache is None
+                    or exc.geturl() != url
+                    or _response_etag(exc) != previous[0]
+                    or exc.read(1) != b""
+                ):
+                    if cache is not None:
+                        cache.forget(url)
+                    raise ValueError(
+                        "HTTP 304 does not match the exact validated request"
+                    ) from None
+                etag, raw = previous
+                not_modified = True
+            finally:
+                exc.close()
         except (urllib.error.URLError, TimeoutError, OSError):
+            if cache is not None:
+                cache.forget(url)
             raise RuntimeError("production history GET failed") from None
         if not raw or len(raw) > _MAX_BYTES:
+            if cache is not None:
+                cache.forget(url)
             raise ValueError("production history response empty or oversized")
         try:
             value = json.loads(
@@ -141,8 +289,14 @@ class _ProductionHistoryReadApi:
                 object_pairs_hook=_reject_duplicate_keys,
                 parse_constant=_reject_nonfinite_json_constant,
             )
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            if cache is not None:
+                cache.forget(url)
             raise ValueError("production history requires strict UTF-8 JSON") from None
+        if cache is not None:
+            cache.remember(url, etag, raw)
+            if not_modified:
+                cache.stats.not_modified += 1
         return value
 
     def _get(
@@ -326,4 +480,8 @@ def observe_production_workflow_history(
     }
 
 
-__all__ = ["observe_production_workflow_history"]
+__all__ = [
+    "ConditionalReadStats",
+    "observe_production_workflow_history",
+    "production_conditional_reads",
+]

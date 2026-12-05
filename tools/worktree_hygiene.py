@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -513,10 +514,14 @@ def plan_worktrees(
     allow_ignored_data: bool = False,
     now: float | None = None,
 ) -> list[WorktreeDecision]:
+    if not math.isfinite(min_idle_hours) or min_idle_hours < 0:
+        raise WorktreeHygieneError("min_idle_hours must be finite and non-negative")
     scope_dir = _validated_scope(repo_root)
     pr_by_sha = {pull.head_sha: pull for pull in open_pulls}
     pr_by_branch = {pull.branch: pull for pull in open_pulls}
     clock = time.time() if now is None else now
+    if not math.isfinite(clock):
+        raise WorktreeHygieneError("a finite observation clock is required")
     registered = list_worktrees(repo_root)
     decisions: list[WorktreeDecision] = []
     for worktree in registered:
@@ -828,8 +833,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
-    if args.min_idle_hours < 0:
-        parser.error("--min-idle-hours must be >= 0")
+    if not math.isfinite(args.min_idle_hours) or args.min_idle_hours < 0:
+        parser.error("--min-idle-hours must be finite and non-negative")
     if args.delete_local_branches and not args.apply:
         parser.error("--delete-local-branches requires --apply")
     return args

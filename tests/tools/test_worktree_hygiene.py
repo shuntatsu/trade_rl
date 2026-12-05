@@ -1346,3 +1346,44 @@ def test_scope_redirected_after_plan_is_refused(env: Env) -> None:
     assert results[0].outcome == "failed"
     assert "unsafe worktree scope" in results[0].detail
     assert (outside / wt.name / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_idle_cli_never_removes_fresh_worktree(
+    env: Env, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    wt = env.add("fresh-invalid-idle")
+    with pytest.raises(SystemExit) as caught:
+        env.run("--apply", f"--min-idle-hours={value}")
+    assert caught.value.code == 2
+    assert "finite" in capsys.readouterr().err
+    assert env.exists(wt)
+    assert (wt / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), -1.0])
+def test_plan_rejects_invalid_idle_threshold(env: Env, value: float) -> None:
+    wt = env.add("fresh-plan-idle")
+    with pytest.raises(wh.WorktreeHygieneError, match="finite.*non-negative"):
+        wh.plan_worktrees(
+            env.repo,
+            env.repo,
+            open_pulls=[],
+            origin_main_sha=wh.resolve_origin_main(env.repo),
+            min_idle_hours=value,
+        )
+    assert env.exists(wt)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_plan_rejects_nonfinite_observation_clock(env: Env, value: float) -> None:
+    wt = env.add("fresh-plan-clock")
+    with pytest.raises(wh.WorktreeHygieneError, match="finite.*clock"):
+        wh.plan_worktrees(
+            env.repo,
+            env.repo,
+            open_pulls=[],
+            origin_main_sha=wh.resolve_origin_main(env.repo),
+            now=value,
+        )
+    assert env.exists(wt)

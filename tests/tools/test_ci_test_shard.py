@@ -624,6 +624,7 @@ def test_stepwise_modes_cannot_issue_shard_receipt(tmp_path: Path, mode: str) ->
         "-o python_classes=TestKeep",
         "-o python_functions=test_keep",
         "-o norecursedirs=omitted",
+        "-o collect_imported_tests=false",
         "-c custom.ini",
         "--noconftest",
         "--confcutdir=tests",
@@ -643,7 +644,10 @@ def test_collection_ini_override_cannot_certify_partial_suite(
     (omitted / "test_bad.py").write_text(
         "class TestBad:\n    def test_bad(self): assert False\n"
     )
-    if addopts == "-c custom.ini":
+    if addopts == "-o collect_imported_tests=false":
+        (omitted / "helper.py").write_text("def test_bad(): assert False\n")
+        (omitted / "test_bad.py").write_text("from helper import test_bad\n")
+    elif addopts == "-c custom.ini":
         (tmp_path / "custom.ini").write_text("[pytest]\npython_files=test_keep.py\n")
     elif addopts in {"--noconftest", "--confcutdir=tests"}:
         (omitted / "test_bad.py").write_text("def check_test_bad(): assert False\n")

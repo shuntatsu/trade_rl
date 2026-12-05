@@ -1387,3 +1387,39 @@ def test_plan_rejects_nonfinite_observation_clock(env: Env, value: float) -> Non
             now=value,
         )
     assert env.exists(wt)
+
+
+@pytest.mark.parametrize(
+    "threshold, renewed_age, keep",
+    [(24.0, 0.0, True), (72.0, 48.0, True), (1.0, 2.0, False), (0.0, 0.0, False)],
+)
+def test_idle_window_is_rechecked_after_plan(
+    env: Env, threshold: float, renewed_age: float, keep: bool
+) -> None:
+    wt = env.add("late-cache")
+    cache = wt / "__pycache__"
+    cache.mkdir()
+    activity = cache / "m.pyc"
+    activity.write_bytes(b"old")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+        min_idle_hours=threshold,
+    )
+    assert next(d for d in decisions if d.worktree.path == wt).action == wh.REMOVABLE
+    activity.write_bytes(b"renewed")
+    stamp = time.time() - renewed_age * 3600.0
+    os.utime(activity, (stamp, stamp))
+    assert git(wt, "status", "--porcelain", "--ignored=matching") == "!! __pycache__/"
+    (result,) = wh.apply_removals(env.repo, decisions)
+    if keep:
+        assert result.outcome == "kept"
+        assert result.reason == "recheck-recently-modified"
+        assert activity.read_bytes() == b"renewed"
+        assert env.exists(wt)
+    else:
+        assert result.outcome == "removed"
+        assert not env.exists(wt)

@@ -763,7 +763,7 @@ def test_live_comment_adapter_refuses_more_than_bounded_pages(
         page = int(query["page"])
         called_pages.append(page)
         assert page <= 11
-        return [{"body": "comment"}] * (100 if page <= 10 else 1)
+        return [_ordinary_comment()] * (100 if page <= 10 else 1)
 
     monkeypatch.setattr(api._reader, "_request_json", fake_request)
     with pytest.raises(RuntimeError, match="comment.*limit|comment.*bound"):
@@ -784,7 +784,7 @@ def test_live_comment_adapter_accepts_exact_limit_with_empty_terminal_page(
         assert query is not None
         page = int(query["page"])
         called_pages.append(page)
-        return [{"body": "comment"}] * (100 if page <= 10 else 0)
+        return [_ordinary_comment()] * (100 if page <= 10 else 0)
 
     monkeypatch.setattr(api._reader, "_request_json", fake_request)
     assert len(api.issue_comments(810)) == 1000
@@ -1781,3 +1781,44 @@ def test_inventory_accepts_bound_issue_comment() -> None:
     assert report["task_projections"][0]["issue_number"] == 810
     assert report["task_registry_complete"] is False
     assert report["cleanup_authorized"] is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "https://api.github.com/repos/shuntatsu/trade_rl/issues/811",
+        "https://api.github.com/repos/other/trade_rl/issues/810",
+        "https://api.github.com/repos/ſhuntatsu/trade_rl/issues/810",
+    ],
+)
+def test_live_comment_adapter_rejects_wrong_issue_identity(
+    monkeypatch: pytest.MonkeyPatch, url: str | None
+) -> None:
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fake")
+    monkeypatch.setattr(
+        api._reader, "_request_json", lambda *args, **kwargs: [{"issue_url": url}]
+    )
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        api.issue_comments(810)
+
+
+def test_live_comment_adapter_accepts_case_varied_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fake")
+    row = {"issue_url": "https://api.github.com/repos/SHUNTATSU/TRADE_RL/issues/810"}
+    monkeypatch.setattr(api._reader, "_request_json", lambda *args, **kwargs: [row])
+    assert api.issue_comments(810) == [row]
+
+
+def test_open_issue_snapshot_rejects_unicode_casefold_collision() -> None:
+    api = FakeWorkApi()
+    api.issue_comments_by_id[810] = [
+        {
+            "body": "ordinary",
+            "issue_url": "https://api.github.com/repos/ſhuntatsu/trade_rl/issues/810",
+        }
+    ]
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        build_inventory(api)  # type: ignore[arg-type]

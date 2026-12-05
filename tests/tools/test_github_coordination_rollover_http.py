@@ -80,6 +80,9 @@ class WireServer:
         )
         self.closed_comment = dict(
             id=row["comment_id"],
+            issue_url="https://api.github.com"
+            + self.prefix
+            + f"/issues/{self.closed.issue_number}",
             user={"id": p.publisher_id},
             body=render_status_comment(self.closed.status),
             updated_at="2026-11-02T11:00:00Z",

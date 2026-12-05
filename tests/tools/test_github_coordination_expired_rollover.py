@@ -36,6 +36,7 @@ class RolloverReadApi(ReadApi):
         )
         self.comment = {
             "id": self.comment_id,
+            "issue_url": f"https://api.github.com/repos/{self.snapshot.repository}/issues/{self.entry.issue_number}",
             "user": {"id": e["expected_projection_publisher_id"]},
             "body": render_status_comment(self.entry.status),
             "updated_at": "2026-11-02T11:00:00Z",

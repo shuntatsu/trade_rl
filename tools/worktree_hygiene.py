@@ -155,18 +155,31 @@ def _norm(path: str | Path) -> str:
 
 def _is_within(child: str | Path, parent: str | Path) -> bool:
     child_norm = _norm(child)
-    parent_norm = _norm(parent).rstrip("\\/")
+    parent_norm = _norm(parent).rstrip(os.sep)
     return child_norm != parent_norm and child_norm.startswith(parent_norm + os.sep)
 
 
-def parse_worktree_list(text: str) -> list[Worktree]:
-    """Parse ``git worktree list --porcelain``; the first entry is the main one."""
+def parse_worktree_list(text: str, *, nul_terminated: bool = False) -> list[Worktree]:
+    """Parse porcelain records; the first entry is the main one."""
+    if nul_terminated:
+        if not text.endswith("\0\0"):
+            raise WorktreeHygieneError("incomplete NUL-delimited worktree roster")
+        blocks = text[:-2].split("\0\0")
+    else:
+        blocks = re.split(r"\n\s*\n", text.strip())
     worktrees: list[Worktree] = []
-    for block in re.split(r"\n\s*\n", text.strip()):
+    for block in blocks:
         fields: dict[str, str] = {}
-        for line in block.splitlines():
+        lines = block.split("\0") if nul_terminated else block.splitlines()
+        for line in lines:
             key, _, value = line.partition(" ")
+            if nul_terminated and (not key or key in fields):
+                raise WorktreeHygieneError("malformed NUL-delimited worktree record")
             fields[key] = value
+        if nul_terminated and (
+            not fields.get("worktree") or not Path(fields["worktree"]).is_absolute()
+        ):
+            raise WorktreeHygieneError("invalid worktree path in roster")
         if "worktree" not in fields:
             continue
         branch = fields.get("branch")
@@ -189,15 +202,50 @@ def parse_worktree_list(text: str) -> list[Worktree]:
     return worktrees
 
 
+def _git_exact_text(cwd: Path, *args: str) -> str:
+    # Text-mode subprocess decoding normalizes CR/CRLF. Path identity
+    # requires preserving every byte until explicit record framing.
+    try:
+        process = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except OSError as exc:
+        raise WorktreeHygieneError(f"cannot run git: {exc}") from exc
+    if process.returncode != 0:
+        raise WorktreeHygieneError(
+            f"git {' '.join(args)} failed: {process.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    try:
+        return process.stdout.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise WorktreeHygieneError("Git path output is not valid UTF-8") from exc
+
+
 def list_worktrees(cwd: Path) -> list[Worktree]:
-    worktrees = parse_worktree_list(_git_ok(cwd, "worktree", "list", "--porcelain"))
+    text = _git_exact_text(cwd, "worktree", "list", "--porcelain", "-z")
+    worktrees = parse_worktree_list(text, nul_terminated=True)
     if not worktrees:
         raise WorktreeHygieneError("git reported no worktrees")
     return worktrees
 
 
+def _git_absolute_path(cwd: Path, *args: str) -> Path:
+    text = _git_exact_text(cwd, *args)
+    # rev-parse emits exactly one LF terminator; never strip path whitespace.
+    path = Path(text[:-1])
+    if not text.endswith("\n") or "\0" in text or not path.is_absolute():
+        raise WorktreeHygieneError("invalid absolute Git path output")
+    return path
+
+
 def current_toplevel(cwd: Path) -> Path:
-    return Path(os.path.realpath(_git_ok(cwd, "rev-parse", "--show-toplevel").strip()))
+    return Path(
+        os.path.realpath(_git_absolute_path(cwd, "rev-parse", "--show-toplevel"))
+    )
 
 
 def fetch_origin_main(repo_root: Path) -> None:
@@ -331,7 +379,7 @@ def _is_ancestor(repo_root: Path, sha: str, base_sha: str) -> bool:
 
 
 def _operation_in_progress(worktree: Path) -> str | None:
-    gitdir = Path(_git_ok(worktree, "rev-parse", "--absolute-git-dir").strip())
+    gitdir = _git_absolute_path(worktree, "rev-parse", "--absolute-git-dir")
     found = [name for name in OPERATION_MARKERS if (gitdir / name).exists()]
     return ", ".join(found) if found else None
 

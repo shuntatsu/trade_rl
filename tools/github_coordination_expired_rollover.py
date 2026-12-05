@@ -404,6 +404,7 @@ def _inspect_rollover(
     candidate_oid: str,
     api: GitObjectReadApi,
     require_staged_branch: bool,
+    expected_observed_main_sha: str | None = None,
 ) -> dict[str, object]:
     """GET-only recovery after a prospective new-epoch branch has been staged.
 
@@ -444,6 +445,15 @@ def _inspect_rollover(
     old = preview.before_projection
     old_status = old.status
     main = _sha(preview.new_packet.base_sha, "new main")
+    # A separate reconciliation observation may name a later main. Never use
+    # that later main to rederive the immutable proposal or mutation guards.
+    if expected_observed_main_sha is not None and not require_staged_branch:
+        raise ValueError("later main observation is not candidate preflight")
+    observed_main = (
+        main
+        if expected_observed_main_sha is None
+        else _sha(expected_observed_main_sha, "observed reconciliation main")
+    )
     head = _sha(preview.candidate_head_sha, "candidate merge head")
     old_head = _sha(old_status.head_sha, "expired lease head")
     new_packet, after, after_registry = _derive_successor(
@@ -477,7 +487,7 @@ def _inspect_rollover(
         if (
             state.repository != (preview.repository_id, preview.repository_node_id)
             or state.issue[2] != old.issue_node_id
-            or state.main_sha != main
+            or state.main_sha != observed_main
             or state.branch_sha != old_head
             or (
                 require_staged_branch
@@ -488,6 +498,11 @@ def _inspect_rollover(
         return state, _commit_ref(api, preview.registry_ref)
 
     first = source()
+    if expected_observed_main_sha is not None:
+        if first[1] != after_oid:
+            raise ValueError("partial rollover requires exact after registry ref")
+        if observed_main != main:
+            _main_first_parent_chain(api, base=main, current=observed_main)
     if (
         type(preview.main_first_parent_chain) is not tuple
         or tuple(_main_first_parent_chain(api, base=old_status.base_sha, current=main))

@@ -14,13 +14,13 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 from tools import github_coordination_rollover_transaction as tx
-from tools.agent_repo.coordination.leases import lease_branch_name
+from tools.agent_repo.coordination.leases import _utc_us, lease_branch_name
 from tools.github_coordination_cooperative_bootstrap import (
     OWNER_ID,
     OWNER_LOGIN,
@@ -36,6 +36,7 @@ from tools.github_coordination_disposable_e2e import (
 )
 from tools.github_coordination_expired_rollover import (
     ExpiredRolloverPreview,
+    _inspect_rollover,
     _require_native_issue_identity,
     inspect_expired_rollover,
     preview_expired_rollover,
@@ -699,6 +700,12 @@ def _execute(
     )
 
 
+@dataclass(frozen=True)
+class _PartialObservationPins:
+    main_sha: str
+    journal_sha256: str
+
+
 def _recover(
     *,
     expected_before_oid: str,
@@ -706,6 +713,7 @@ def _recover(
     expected_evidence_sha256: str,
     api: _ProductionTransport,
     journal_directory: Path,
+    partial: _PartialObservationPins | None = None,
 ) -> dict[str, object]:
     before = _sha(expected_before_oid, "recovery before")
     candidate = _sha(expected_candidate_oid, "recovery candidate")
@@ -715,6 +723,11 @@ def _recover(
     try:
         first = tx._read_journal(directory, name, expected=None, schema=_SCHEMA)
         identity = tx._directory_identity(os.fstat(directory))
+        if partial is not None and (
+            first[1] != partial.journal_sha256
+            or first[0][-1]["stage"] != "REF-ACKNOWLEDGED"
+        ):
+            raise ValueError("partial rollover journal digest or stage differs")
         intent = first[0][0]["intent"]
         if (
             intent.get("repository") != REPOSITORY
@@ -772,7 +785,30 @@ def _recover(
         api.require_identity(preview)
         refs = tx._read_refs(api, preview)
         state: object
-        if refs == tx._expected_refs(preview, candidate, after=False):
+        expired_observed_us: int | None = None
+        if partial is not None:
+            timing = preview.after_projection.lease_timing
+            expired_observed_us = _utc_us(tx._clock())
+            if timing is None or expired_observed_us < timing.expires_us:
+                raise ValueError("partial rollover requires an expired successor")
+            expected = replace(
+                tx._expected_refs(preview, candidate, after=True),
+                main=partial.main_sha,
+            )
+            if refs != expected:
+                raise ValueError("partial rollover exact ref pins differ")
+            result = _inspect_rollover(
+                preview,
+                candidate_oid=candidate,
+                api=api,
+                require_staged_branch=True,
+                expected_observed_main_sha=partial.main_sha,
+            )
+            if result["state"] != "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD":
+                raise ValueError("partial rollover requires the old Issue projection")
+            _affected_history(api, preview, candidate, after=True)
+            state = result["state"]
+        elif refs == tx._expected_refs(preview, candidate, after=False):
             if first[0][-1]["stage"] in tx._STAGES[2:]:
                 # The durable journal records a successful ref ACK. A later
                 # before-image cannot erase that observation; do not attribute
@@ -798,7 +834,7 @@ def _recover(
             or tx._directory_identity(journal_directory.lstat()) != identity
         ):
             raise ValueError("production recovery observation changed")
-        return {
+        receipt: dict[str, object] = {
             "schema": "cooperative_expired_rollover_recovery_v1",
             "state": state,
             "journal_stage": first[0][-1]["stage"],
@@ -811,6 +847,19 @@ def _recover(
             "write_attribution_verified": False,
             **_FLAGS,
         }
+        if partial is not None:
+            assert expired_observed_us is not None
+            if _utc_us(tx._clock()) < expired_observed_us:
+                raise ValueError("partial rollover observation clock regressed")
+            receipt.update(
+                schema="cooperative_partial_rollover_observation_v1",
+                proposal_main_sha=preview.new_packet.base_sha,
+                observed_main_sha=partial.main_sha,
+                proposal_main_on_observed_first_parent=True,
+                expired_at_owner_clock=True,
+                material_activity_reconciled=False,
+            )
+        return receipt
     finally:
         os.close(directory)
 
@@ -943,7 +992,46 @@ def recover_cooperative_rollover(
     )
 
 
+def observe_partial_cooperative_rollover(
+    token: str,
+    *,
+    task_id: str,
+    epoch: int,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_current_main_sha: str,
+    journal_directory: Path,
+) -> dict[str, object]:
+    """Observe an expired REF-ACKNOWLEDGED partial rollover without any writes.
+
+    Original main remains part of the immutable proposal. An explicitly pinned
+    current main may be its first-parent descendant. No fresh implementation
+    review, material activity reconciliation, resolution of the journal or
+    authority to PATCH, retry, roll back, or issue a lease is established here.
+    """
+    from tools.github_coordination_cooperative_rollover_http import _WriterApi
+
+    pins = _PartialObservationPins(
+        main_sha=_sha(expected_current_main_sha, "partial rollover current main"),
+        journal_sha256=_digest_pin(expected_journal_sha256, "partial rollover journal"),
+    )
+    api = _WriterApi(
+        token, task_id=task_id, epoch=epoch, candidate_oid=expected_candidate_oid
+    )
+    return _recover(
+        expected_before_oid=expected_before_oid,
+        expected_candidate_oid=expected_candidate_oid,
+        expected_evidence_sha256=expected_evidence_sha256,
+        api=api,
+        journal_directory=journal_directory,
+        partial=pins,
+    )
+
+
 __all__ = [
+    "observe_partial_cooperative_rollover",
     "observe_cooperative_rollover_binding",
     "render_owner_rollover_authorization",
     "execute_cooperative_rollover",

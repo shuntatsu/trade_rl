@@ -27,7 +27,11 @@ from tools.github_coordination_cooperative_bootstrap import (
     REPOSITORY_ID,
     REPOSITORY_NODE_ID,
 )
-from tools.github_coordination_cooperative_rollover import _target
+from tools.github_coordination_cooperative_rollover import (
+    _IMPLEMENTATION_RUN_FIELDS,
+    _implementation_review_chain,
+    _target,
+)
 from tools.github_coordination_disposable_e2e import (
     _NoRedirect,
     _reject_duplicate_keys,
@@ -235,8 +239,23 @@ class _WriterApi(_ProductionRolloverReadApi):
         self._candidate = candidate_oid
         self._source_repository = source_repository
         self._resolutions = {} if resolutions is None else dict(resolutions)
-        self._owner_comment = owner_comment_id
-        self._implementation = {} if implementation is None else dict(implementation)
+        self._owner_comment = (
+            None
+            if owner_comment_id is None
+            else _positive(owner_comment_id, "owner approval comment")
+        )
+        if implementation is None:
+            self._implementation_bytes = None
+            self._implementation_prs: frozenset[int] = frozenset()
+            self._implementation_runs: frozenset[int] = frozenset()
+        else:
+            chain, integrated = _implementation_review_chain(implementation)
+            self._implementation_bytes = tx._canonical_record(implementation)
+            self._implementation_prs = frozenset(row["pr_number"] for row in chain)
+            self._implementation_runs = frozenset(
+                [integrated]
+                + [row[k] for row in chain for k in _IMPLEMENTATION_RUN_FIELDS]
+            )
         self._authorization_body = authorization_body
         self._enabled = enabled
         self._count = 0
@@ -277,25 +296,16 @@ class _WriterApi(_ProductionRolloverReadApi):
         if suffix == "actions/runs" and _page(query, {"branch"}, 1):
             assert query is not None
             return query["branch"] == self._new_branch
-        pr = self._implementation.get("pr_number")
-        if pr is not None and suffix == f"pulls/{pr}":
+        if any(suffix == f"pulls/{pr}" for pr in self._implementation_prs):
             return query is None
-        if pr is not None and suffix == f"pulls/{pr}/reviews":
+        if any(suffix == f"pulls/{pr}/reviews" for pr in self._implementation_prs):
             return _page(query, set(), 11)
         match = re.fullmatch(
             r"actions/runs/([1-9][0-9]*)(?:/attempts/([1-9][0-9]*)/jobs)?", suffix
         )
         if match is not None:
             rid, attempt = match.groups()
-            if int(rid) in {
-                self._implementation.get(k)
-                for k in (
-                    "fast_run_id",
-                    "full_run_id",
-                    "review_run_id",
-                    "integrated_run_id",
-                )
-            }:
+            if int(rid) in self._implementation_runs:
                 return (
                     query is None
                     if attempt is None
@@ -325,7 +335,7 @@ class _WriterApi(_ProductionRolloverReadApi):
     ) -> Any:
         if type(method) is not str or method != "GET" or type(suffix) is not str:
             raise ValueError("production writer read API is GET-only")
-        if suffix == f"pulls/{self._implementation.get('pr_number')}/reviews":
+        if any(suffix == f"pulls/{pr}/reviews" for pr in self._implementation_prs):
             rows = self._read_response(suffix, query=query)
             if type(rows) is not list or len(rows) > 100:
                 raise ValueError("implementation review page malformed")
@@ -361,11 +371,9 @@ class _WriterApi(_ProductionRolloverReadApi):
         if method == "POST" and url == f"{_API}/graphql":
             if exact({"query": _READ_REFS, "variables": self._ref_query()}):
                 pass
-            elif self._implementation.get("pr_number") is not None and exact(
-                {
-                    "query": _READ_REVIEW_THREADS,
-                    "variables": {"number": self._implementation["pr_number"]},
-                }
+            elif any(
+                exact({"query": _READ_REVIEW_THREADS, "variables": {"number": pr}})
+                for pr in self._implementation_prs
             ):
                 pass
             elif (
@@ -689,13 +697,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         if read() != first:
             raise ValueError("implementation CI run changed")
 
-    def require_reviewed_implementation(
-        self, main: str, evidence: dict[str, Any]
-    ) -> None:
-        self._implementation_observed = False
-        if evidence != self._implementation or self._source_repository is None:
-            raise ValueError("implementation approval pins differ")
+    def _require_reviewed_merge(
+        self, evidence: dict[str, Any], *, previous: str | None
+    ) -> str:
+        """Verify one exact reviewed normal merge; anchor or direct successor."""
         repo = self._source_repository
+        assert repo is not None
         pr_num = evidence["pr_number"]
         pr_head = evidence["pr_head_sha"]
         merge = evidence["merge_sha"]
@@ -728,21 +735,22 @@ class _WriterApi(_ProductionRolloverReadApi):
         parents = _git(repo, "show", "-s", "--format=%P", merge).decode("ascii").split()
         if len(parents) != 2 or parents[1] != pr_head or merge_tree != pr_tree:
             raise ValueError("implementation PR reviewed tree was not normally merged")
-        _git(repo, "merge-base", "--is-ancestor", merge, main)
-        _pinned_tree(self, repo, main)
-        # The reviewed PR must actually introduce/change this writer, not an
-        # unrelated green historical PR. Pin runtime source to integrated main.
-        changed = set(
-            _git(repo, "diff", "--name-only", parents[0], merge)
-            .decode("utf-8")
-            .splitlines()
-        )
-        if not set(_RUNTIME_WRITER_PATHS) <= changed:
-            raise ValueError(
-                "implementation review did not cover the production writer"
-            )
-        runtime = Path(__file__).resolve().parent.parent
-        _require_reviewed_runtime_sources(repo, main, merge, runtime)
+        # A review of the second parent must contain the actual first parent;
+        # otherwise a merge could introduce unreviewed conflict resolution.
+        _git(repo, "merge-base", "--is-ancestor", parents[0], pr_head)
+        if previous is None:
+            # A generic green PR alone cannot become the initial writer proof.
+            changed = set(
+                _git(repo, "diff", "--name-only", "-z", parents[0], merge)
+                .decode("utf-8", errors="strict")
+                .split("\0")
+            ) - {""}
+            if not set(_RUNTIME_WRITER_PATHS) <= changed:
+                raise ValueError(
+                    "implementation review did not cover the production writer"
+                )
+        elif parents[0] != previous:
+            raise ValueError("reviewed implementation successor is not contiguous")
         reviews = []
         for page in range(1, 12):
             rows = self._request_json(
@@ -803,13 +811,6 @@ class _WriterApi(_ProductionRolloverReadApi):
             event="pull_request_review",
             required={"Generic Independent Research Review"},
         )
-        self._ci_run(
-            evidence["integrated_run_id"],
-            head=main,
-            branch="main",
-            event="push",
-            required=full | {"Fast Push", "Main Integrated Software Verification"},
-        )
         final = pull()
         for key in (
             "id",
@@ -824,6 +825,48 @@ class _WriterApi(_ProductionRolloverReadApi):
         ):
             if final.get(key) != first.get(key):
                 raise ValueError("implementation PR changed during gate")
+        self.identity()
+        return merge
+
+    def require_reviewed_implementation(
+        self, main: str, evidence: dict[str, Any]
+    ) -> None:
+        self._implementation_observed = False
+        chain, integrated = _implementation_review_chain(evidence)
+        if (
+            self._implementation_bytes is None
+            or tx._canonical_record(evidence) != self._implementation_bytes
+            or self._source_repository is None
+            or (self._preview is not None and main != self._preview.new_packet.base_sha)
+        ):
+            raise ValueError("implementation approval pins differ")
+        repo = self._source_repository
+        main = _sha(main, "reviewed implementation main")
+        # Explicit refresh covers every normal merge between the initial
+        # writer introduction and the current main. No skipped/reordered
+        # checkpoint or merely green unrelated PR can extend the anchor.
+        if len(chain) > 1 and chain[-1]["merge_sha"] != main:
+            raise ValueError(
+                "reviewed implementation successor chain does not end at main"
+            )
+        previous = None
+        for row in chain:
+            previous = self._require_reviewed_merge(row, previous=previous)
+        assert previous is not None
+        _git(repo, "merge-base", "--is-ancestor", previous, main)
+        _pinned_tree(self, repo, main)
+        _require_reviewed_runtime_sources(
+            repo, main, previous, Path(__file__).resolve().parent.parent
+        )
+        shards = {f"Lean Core tests ({i}/8)" for i in range(8)}
+        full = shards | {"Lean Core", "PPO Runtime", "Market Store PostgreSQL"}
+        self._ci_run(
+            integrated,
+            head=main,
+            branch="main",
+            event="push",
+            required=full | {"Fast Push", "Main Integrated Software Verification"},
+        )
         self.identity()
         self._implementation_observed = True
 

@@ -339,6 +339,7 @@ def _reject_collection_filters(config: pytest.Config) -> None:
         "python_classes",
         "python_functions",
         "norecursedirs",
+        "collect_imported_tests",
     }
     overrides = config.getoption("override_ini", default=()) or ()
     if any(

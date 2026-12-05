@@ -329,6 +329,7 @@ def test_actual_all_visible_inventory_producer_roundtrip() -> None:
             return [
                 {
                     "id": 2000 + issue_number,
+                    "issue_url": f"https://api.github.com/repos/{REPOSITORY}/issues/{issue_number}",
                     "user": {"id": PUBLISHER},
                     "body": render_status_comment(entry.status),
                     "updated_at": "2026-11-02T11:50:00Z",

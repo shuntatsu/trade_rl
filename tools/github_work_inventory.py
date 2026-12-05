@@ -81,6 +81,21 @@ def _issue_identity(
     return (number, issue_id, node_id, state, count, updated_at)
 
 
+def _require_comment_issue_identity(
+    comment: dict[str, Any], repository: str, issue_number: int
+) -> None:
+    issue_url = comment.get("issue_url")
+    expected_issue_url = (
+        f"https://api.github.com/repos/{repository}/issues/{issue_number}"
+    )
+    if (
+        type(issue_url) is not str
+        or not issue_url.isascii()
+        or issue_url.casefold() != expected_issue_url.casefold()
+    ):
+        raise ValueError(f"Issue #{issue_number} comment Issue identity differs")
+
+
 def _comment_snapshot(
     api: GitHubWorkApi, issue_number: int, expected_count: int
 ) -> tuple[tuple[int, int, str, str], ...]:
@@ -93,6 +108,7 @@ def _comment_snapshot(
     seen: set[int] = set()
     for raw in comments:
         comment = _mapping(raw, "Issue comment")
+        _require_comment_issue_identity(comment, api.repository, issue_number)
         comment_id = _number(comment.get("id"), "Issue comment id")
         if comment_id in seen:
             raise RuntimeError(f"Issue #{issue_number} contains duplicate comment IDs")
@@ -245,6 +261,10 @@ class GitHubWorkApi:
                 if response:
                     raise RuntimeError("Issue comment enumeration exceeds limit")
                 return items
+            for raw in response:
+                _require_comment_issue_identity(
+                    _mapping(raw, "Issue comment"), self.repository, issue_number
+                )
             items.extend(response)
             if len(response) < 100:
                 return items
@@ -256,8 +276,47 @@ class GitHubWorkApi:
     def compare_head_to_main(self, head_sha: str, main_sha: str) -> str:
         head = _sha(head_sha, "head_sha")
         main = _sha(main_sha, "main_sha")
-        payload = self._reader._request_json("GET", f"compare/{head}...{main}")
-        return classify_ancestry(_mapping(payload, "compare"))
+        payload = _mapping(
+            self._reader._request_json("GET", f"compare/{head}...{main}"), "compare"
+        )
+        url = payload.get("url")
+        expected_url = (
+            f"https://api.github.com/repos/{self.repository}/compare/{head}...{main}"
+        )
+        if (
+            type(url) is not str
+            or not url.isascii()
+            or url.casefold() != expected_url.casefold()
+        ):
+            raise ValueError("compare URL differs from requested repository and SHAs")
+        relation = classify_ancestry(payload)
+        base = _sha(
+            _mapping(payload.get("base_commit"), "compare base commit").get("sha"),
+            "compare base SHA",
+        )
+        merge_base = _sha(
+            _mapping(payload.get("merge_base_commit"), "compare merge base").get("sha"),
+            "compare merge base SHA",
+        )
+        if base != head:
+            raise ValueError("compare base differs from requested PR HEAD")
+        # These are consistency checks on the supplied REST evidence, not
+        # independent Git ancestry proof or permission to retire a ref.
+        if head == main:
+            consistent = relation == "identical" and merge_base == head
+        elif relation == "head_in_main":
+            consistent = merge_base == head
+        elif relation == "main_in_head":
+            consistent = merge_base == main
+        elif relation == "diverged":
+            consistent = merge_base not in (head, main)
+        else:
+            consistent = False
+        if not consistent:
+            raise ValueError(
+                "compare merge base conflicts with requested SHAs or status"
+            )
+        return relation
 
 
 def _native_rows(value: Any, name: str) -> list[Any]:

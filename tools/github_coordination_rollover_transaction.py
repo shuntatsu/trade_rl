@@ -669,8 +669,31 @@ def _execute_journaled_rollover(
     schema: str,
     receipt_schema: str,
     flags: dict[str, Any],
+    read_clock: Callable[[], int] | None = None,
 ) -> dict[str, object]:
     """Shared durability mechanism, not a target or authority decision."""
+    if type(preview) is not ExpiredRolloverPreview:
+        raise ValueError("journal requires native rollover preview")
+    _sha(preview.before_oid, "journal before OID")
+    _sha(candidate, "journal candidate OID")
+    if (
+        type(intent) is not dict
+        or intent.get("schema") != schema
+        or intent.get("before_oid") != preview.before_oid
+        or intent.get("candidate_oid") != candidate
+    ):
+        raise ValueError("journal intent target differs")
+    reserved = {
+        "schema",
+        "before_oid",
+        "candidate_oid",
+        "task_id",
+        "registry_persisted",
+        "projection_published",
+        "comment_id",
+    }
+    if type(flags) is not dict or reserved.intersection(flags):
+        raise ValueError("journal receipt flags collide with fixed fields")
     directory = _open_journal_directory(journal_directory, exclusive=True)
     name = f"rollover-{preview.before_oid}.jsonl"
     try:
@@ -698,9 +721,10 @@ def _execute_journaled_rollover(
 
         def clock() -> int:
             nonlocal minimum
-            observed = _utc_us(_clock())
+            observed = _utc_us(_clock()) if read_clock is None else read_clock()
             if (
-                not minimum <= observed < timing.expires_us
+                type(observed) is not int
+                or not minimum <= observed < timing.expires_us
                 or observed < timing.heartbeat_us
             ):
                 raise ValueError(
@@ -899,6 +923,12 @@ def _restore_preview_from_intent(
         )
         if derived != new or derived_registry != after:
             raise ValueError("recovery registry differs from derived transition")
+        if (
+            type(intent["issue_identity"]) is not list
+            or type(intent["main_first_parent_chain"]) is not list
+        ):
+            raise ValueError("journal identity and ancestry require native arrays")
+        _require_native_issue_identity(tuple(intent["issue_identity"]))
         preview = ExpiredRolloverPreview(
             repository=repository,
             repository_node_id=intent["repository_node_id"],

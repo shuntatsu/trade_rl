@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from tools import github_coordination_rollover_transaction as tx
-from tools.agent_repo.coordination.leases import _utc_us, lease_branch_name
+from tools.agent_repo.coordination.leases import lease_branch_name
 from tools.github_coordination_cooperative_bootstrap import (
     OWNER_ID,
     OWNER_LOGIN,
@@ -73,6 +73,7 @@ _FLAGS = {
 
 
 class _ProductionTransport(tx._RolloverTransport, Protocol):
+    def require_prospective_clock(self, preview: ExpiredRolloverPreview) -> int: ...
     def source_proof(self, preview: ExpiredRolloverPreview) -> RolloverSourceProof: ...
     def workflow_histories(self, affected: dict[str, str]) -> list[dict[str, Any]]: ...
     def historical_prs(self, branches: tuple[str, ...]) -> list[dict[str, Any]]: ...
@@ -447,30 +448,12 @@ def _validate_histories(
     return [observed[name] for name in sorted(affected)]
 
 
-def _require_prospective_clock(
-    preview: ExpiredRolloverPreview, *, minimum_us: int
-) -> int:
-    """Check current owner time independently of deterministic proposal replay."""
-    observed = _utc_us(tx._clock())
-    timing = preview.after_projection.lease_timing
-    if (
-        timing is None
-        or not max(minimum_us, preview.observed_at_us, timing.heartbeat_us)
-        <= observed
-        < timing.expires_us
-    ):
-        raise ValueError(
-            "production prospective lease expired or owner clock regressed"
-        )
-    return observed
-
-
 def _observe_before(
     api: _ProductionTransport,
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
 ) -> tuple[dict[str, str], RolloverSourceProof]:
-    started = _require_prospective_clock(preview, minimum_us=preview.observed_at_us)
+    api.require_prospective_clock(preview)
     api.require_identity(preview)
     expected = tx._expected_refs(preview, candidate_oid, after=False)
     if tx._read_refs(api, preview) != expected:
@@ -518,7 +501,7 @@ def _observe_before(
     api.require_identity(preview)
     if tx._read_refs(api, preview) != expected:
         raise ValueError("production refs changed during before observation")
-    _require_prospective_clock(preview, minimum_us=started)
+    api.require_prospective_clock(preview)
     binding = {
         "intent_sha256": _digest(_base_intent(preview, candidate_oid)),
         "source_proof_sha256": _digest(asdict(proof)),
@@ -576,7 +559,7 @@ def _execute(
         api.require_owner_acceptance(comment, body)
 
     def before() -> None:
-        started = _require_prospective_clock(preview, minimum_us=preview.observed_at_us)
+        api.require_prospective_clock(preview)
         approve()
         binding, proof = _observe_before(api, preview, candidate)
         if (
@@ -591,7 +574,7 @@ def _execute(
             preview, candidate, after=False
         ):
             raise ValueError("production ref fence changed after owner approval")
-        _require_prospective_clock(preview, minimum_us=started)
+        api.require_prospective_clock(preview)
 
     def after(published: bool) -> None:
         api.require_identity(preview)
@@ -649,6 +632,7 @@ def _execute(
         require_after=after,
         schema=_SCHEMA,
         receipt_schema="cooperative_expired_rollover_observation_v1",
+        read_clock=lambda: api.require_prospective_clock(preview),
         flags={
             **_FLAGS,
             "owner_authorization_observed": True,
@@ -703,8 +687,10 @@ def _recover(
         )
         if (
             hashlib.sha256(manifest_bytes).hexdigest() != digest
-            or auth["binding"] != manifest["binding"]
-            or auth["implementation"] != manifest["implementation"]
+            or tx._canonical_record(auth["binding"])
+            != tx._canonical_record(manifest["binding"])
+            or tx._canonical_record(auth["implementation"])
+            != tx._canonical_record(manifest["implementation"])
             or auth["archive_digests"] != sorted(digests)
         ):
             raise ValueError(
@@ -726,12 +712,19 @@ def _recover(
             raise ValueError("production journal approval binding differs")
         api.require_identity(preview)
         refs = tx._read_refs(api, preview)
+        state: object
         if refs == tx._expected_refs(preview, candidate, after=False):
-            result = verify_expired_rollover_candidate(
-                preview, candidate_oid=candidate, api=api
-            )
-            _affected_history(api, preview, candidate, after=False)
-            state = result["state"]
+            if first[0][-1]["stage"] in tx._STAGES[2:]:
+                # The durable journal records a successful ref ACK. A later
+                # before-image cannot erase that observation; do not attribute
+                # the reversal or authorize replay.
+                state = "CONFLICTING_REFS_HOLD"
+            else:
+                result = verify_expired_rollover_candidate(
+                    preview, candidate_oid=candidate, api=api
+                )
+                _affected_history(api, preview, candidate, after=False)
+                state = result["state"]
         elif refs == tx._expected_refs(preview, candidate, after=True):
             result = inspect_expired_rollover(preview, candidate_oid=candidate, api=api)
             _affected_history(api, preview, candidate, after=True)

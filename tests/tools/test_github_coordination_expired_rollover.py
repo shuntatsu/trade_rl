@@ -36,6 +36,7 @@ class RolloverReadApi(ReadApi):
         )
         self.comment = {
             "id": self.comment_id,
+            "issue_url": f"https://api.github.com/repos/{self.snapshot.repository}/issues/{self.entry.issue_number}",
             "user": {"id": e["expected_projection_publisher_id"]},
             "body": render_status_comment(self.entry.status),
             "updated_at": "2026-11-02T11:00:00Z",
@@ -691,3 +692,30 @@ def test_native_git_readback_rejects_integer_shaped_float_issue_identity(
     git.plan = changed
     with pytest.raises(ValueError, match="native"):
         git.inspect()
+
+
+class _IntAlias(int):
+    pass
+
+
+class _StrAlias(str):
+    pass
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4, 5])
+@pytest.mark.parametrize("kind", ["subclass", "wrong-type"])
+def test_native_issue_identity_rejects_non_native_field_types(index, kind):
+    from tools.github_coordination_expired_rollover import (
+        _require_native_issue_identity,
+    )
+
+    identity = (1, 1, "I_test", "https://api.github.com/repos/test/repo", "open", 0)
+    _require_native_issue_identity(identity)
+    row = list(identity)
+    value = identity[index]
+    if kind == "subclass":
+        row[index] = _IntAlias(value) if type(value) is int else _StrAlias(value)
+    else:
+        row[index] = bool(value) if type(value) is int else value.encode()
+    with pytest.raises(ValueError, match="native"):
+        _require_native_issue_identity(tuple(row))

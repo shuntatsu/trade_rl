@@ -174,6 +174,7 @@ class Wire:
         }
         self.comment = {
             "id": 101,
+            "issue_url": f"https://api.github.com/repos/{REPOSITORY}/issues/{ISSUE}",
             "user": {"id": OWNER_ID},
             "body": render_status_comment(self.entry.status),
             "updated_at": self.issue["updated_at"],

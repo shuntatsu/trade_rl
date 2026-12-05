@@ -130,6 +130,18 @@ def _require_runtime_sources(repo: Path, main: str, runtime: Path) -> None:
         raise ValueError("production runtime tools Python source roster differs")
 
 
+def _require_reviewed_runtime_sources(
+    repo: Path, main: str, reviewed_merge: str, runtime: Path
+) -> None:
+    # No review of later tool edits is inferred from integrated CI alone.
+    # Conservatively pin the whole tools tree and the exact CI workflow.
+    if _git(
+        repo, "diff", "--name-only", "-z", reviewed_merge, main, "--", "tools", _CI_PATH
+    ):
+        raise ValueError("runtime tools or CI differ from the exact reviewed merge")
+    _require_runtime_sources(repo, main, runtime)
+
+
 def _positive(value: object, label: str) -> int:
     if type(value) is not int or value < 1:
         raise ValueError(f"{label} requires positive native integer")
@@ -730,12 +742,7 @@ class _WriterApi(_ProductionRolloverReadApi):
                 "implementation review did not cover the production writer"
             )
         runtime = Path(__file__).resolve().parent.parent
-        _require_runtime_sources(repo, main, runtime)
-        for path in _RUNTIME_WRITER_PATHS:
-            if _git(repo, "show", f"{merge}:{path}") != (runtime / path).read_bytes():
-                raise ValueError(
-                    "production writer differs from its exact reviewed merge"
-                )
+        _require_reviewed_runtime_sources(repo, main, merge, runtime)
         reviews = []
         for page in range(1, 12):
             rows = self._request_json(
@@ -884,16 +891,19 @@ class _WriterApi(_ProductionRolloverReadApi):
         self._observed_new_ci = observed
         self.identity()
 
-    def _clock(self, preview: ExpiredRolloverPreview) -> None:
+    def require_prospective_clock(self, preview: ExpiredRolloverPreview) -> int:
         now = _utc_us(tx._clock())
         timing = preview.after_projection.lease_timing
         if (
             timing is None
-            or not timing.heartbeat_us <= now < timing.expires_us
+            or not max(timing.heartbeat_us, preview.observed_at_us)
+            <= now
+            < timing.expires_us
             or (self._clock_us is not None and now < self._clock_us)
         ):
             raise ValueError("production prospective lease clock expired or regressed")
         self._clock_us = now
+        return now
 
     def dispatch_refs(self, preview: ExpiredRolloverPreview, candidate_oid: str) -> str:
         with self._lock:
@@ -917,7 +927,7 @@ class _WriterApi(_ProductionRolloverReadApi):
                 self._owner_comment is not None and self._authorization_body is not None
             )
             self.require_owner_acceptance(self._owner_comment, self._authorization_body)
-            self._clock(preview)
+            self.require_prospective_clock(preview)
             variables = tx._ref_update_variables(preview, candidate_oid)
             self._ref_attempted = True
             ack = _mapping(
@@ -962,7 +972,7 @@ class _WriterApi(_ProductionRolloverReadApi):
                 self._owner_comment is not None and self._authorization_body is not None
             )
             self.require_owner_acceptance(self._owner_comment, self._authorization_body)
-            self._clock(preview)
+            self.require_prospective_clock(preview)
             cid = preview.old_comment_id
             self._projection_attempted = True
             row = self._exchange(

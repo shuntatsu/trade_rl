@@ -413,44 +413,45 @@ class WriterWire(Wire):
                 }
         if s == "actions/runs":
             if query.get("branch") == self.new_branch:
-                rows = []
                 if self.new_branch in self.refs:
                     self.new_ci_reads += 1
-                if (
-                    self.new_branch in self.refs and self.new_ci
-                ) or self.write_fault == "prior-new-ci":
-                    row = self.ci_run(
-                        333, self.merge, self.new_branch, "push", status="in_progress"
-                    )
-                    if self.write_fault == "unexpected-new-ci":
-                        row["path"] = ".github/workflows/other.yml"
-                    if self.write_fault == "new-ci-rerun":
-                        row["run_attempt"] = 2
-                    if (
-                        self.new_ci_reads > 2
-                        and self.write_fault == "replacement-new-ci"
-                    ):
-                        row["id"] = 334
-                    rows = [row]
-                    if self.new_ci_reads > 2 and self.write_fault == "lost-new-ci":
-                        rows = []
+                row = self.new_ci_row()
+                rows = [] if row is None else [row]
                 return {"total_count": len(rows), "workflow_runs": rows}
             result = self.stable_workflow_response(path, query)
-            if (
-                self.new_branch in self.refs
-                and self.new_ci
-                and "branch" not in query
-                and query.get("status") in (None, "in_progress")
-                and not (self.write_fault == "lost-new-ci" and self.new_ci_reads >= 2)
-            ):
-                result["workflow_runs"].append(
-                    self.ci_run(
-                        333, self.merge, self.new_branch, "push", status="in_progress"
-                    )
-                )
-                result["total_count"] += 1
+            if self.new_branch in self.refs and "branch" not in query:
+                row = self.new_ci_row()
+                if row is not None and query.get("status") in (None, row["status"]):
+                    result["workflow_runs"].append(row)
+                    result["total_count"] += 1
             return result
         return self.stable_workflow_response(path, query)
+
+    def new_ci_row(self):
+        # Filtered and unfiltered listings report the same simulated run
+        # identity and status, including injected changes between reads.
+        if not (
+            (self.new_branch in self.refs and self.new_ci)
+            or self.write_fault == "prior-new-ci"
+        ):
+            return None
+        if self.new_ci_reads > 2 and self.write_fault == "lost-new-ci":
+            return None
+        status = "in_progress"
+        if self.write_fault == "new-ci-completion-mutates" or (
+            self.write_fault == "new-ci-completes" and self.new_ci_reads >= 2
+        ):
+            status = "completed"
+        row = self.ci_run(333, self.merge, self.new_branch, "push", status=status)
+        if self.write_fault == "unexpected-new-ci":
+            row["path"] = ".github/workflows/other.yml"
+        if self.write_fault == "new-ci-rerun":
+            row["run_attempt"] = 2
+        if self.new_ci_reads > 2 and self.write_fault == "replacement-new-ci":
+            row["id"] = 334
+        if self.new_ci_reads > 2 and self.write_fault == "new-ci-completion-mutates":
+            row["conclusion"] = "failure"
+        return row
 
     def setup_authorization(self):
         self.plan = self.preview().preview
@@ -879,27 +880,141 @@ def test_float_issue_identity_cannot_dispatch_even_if_synthetic_approval_matches
         ),
     )
     assert changed == wire.plan
-    # The original RED was accepted at both binding and dispatch after the
-    # synthetic caller recomputed its matching approval. Preserve the
-    # no-write oracle even if the binding were to regress again.
-    try:
-        binding = core.observe_cooperative_rollover_binding(
-            TOKEN,
-            changed,
-            candidate_oid=wire.candidate,
-            source_repository=wire.root,
-            resolutions={},
-        )
-    except ValueError:
-        assert not wire.writes and not list(directory.iterdir())
-        return
-    wire.plan = changed
+    # Deliberately build the malformed matching approval without using the
+    # rejecting public binding/approval helpers. The public executor itself
+    # must refuse this independently of those earlier checks.
+    old_intent = tx._transaction_intent(wire.plan, wire.candidate, schema=core._SCHEMA)
+    old_digest = core._digest(old_intent)
+    old_evidence_digest = wire.evidence_digest
+    old_intent["issue_identity"][0] = float(old_intent["issue_identity"][0])
+    new_digest = core._digest(old_intent)
     evidence = deepcopy(wire.evidence)
-    evidence["binding"] = binding["binding"]
-    try:
-        wire.set_evidence(evidence)
+    evidence["binding"]["intent_sha256"] = new_digest
+    wire.raw_evidence = tx._canonical_record(evidence)
+    wire.evidence_digest = hashlib.sha256(wire.raw_evidence).hexdigest()
+    wire.approval["body"] = (
+        wire.approval["body"]
+        .replace(old_digest, new_digest)
+        .replace(old_evidence_digest, wire.evidence_digest)
+    )
+    wire.plan = changed
+    with pytest.raises(ValueError, match="native"):
         wire.execute(directory)
-    except ValueError:
-        pass
     assert not wire.writes
     assert not list(directory.iterdir())
+
+
+@pytest.mark.parametrize("dispatch", ["dispatch_refs", "dispatch_projection"])
+def test_clock_regression_between_journal_and_transport_prevents_dispatch(
+    env, monkeypatch, dispatch
+):
+    wire, directory = env
+    current = NOW + timedelta(seconds=30)
+    monkeypatch.setattr(tx, "_clock", lambda: current)
+    original = getattr(http._WriterApi, dispatch)
+
+    def regressing_call(self, *args, **kwargs):
+        nonlocal current
+        if dispatch == "dispatch_projection":
+            # A later high-water mark has already been observed by the journal
+            # after the ref CAS; a value above heartbeat can still be regressed.
+            current = NOW + timedelta(seconds=40)
+        else:
+            current = NOW + timedelta(seconds=10)
+        return original(self, *args, **kwargs)
+
+    if dispatch == "dispatch_projection":
+        original_refs = http._WriterApi.dispatch_refs
+
+        def advance_after_refs(self, *args, **kwargs):
+            nonlocal current
+            result = original_refs(self, *args, **kwargs)
+            current = NOW + timedelta(seconds=60)
+            return result
+
+        monkeypatch.setattr(http._WriterApi, "dispatch_refs", advance_after_refs)
+    monkeypatch.setattr(http._WriterApi, dispatch, regressing_call)
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    expected = [] if dispatch == "dispatch_refs" else ["refs"]
+    assert [x[0] for x in wire.writes] == expected
+    result = wire.recover(directory)
+    assert result["journal_stage"] == (
+        "REF-DISPATCH-INTENT"
+        if dispatch == "dispatch_refs"
+        else "PROJECTION-DISPATCH-INTENT"
+    )
+    assert result["retry_authorized"] is False
+    assert wire.comment["body"] == wire.plan.old_comment_body
+
+
+def test_recovery_rejects_type_alias_in_redundant_implementation_pins(env):
+    wire, directory = env
+    wire.write_fault = "ref-reject"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        pin = row["intent"]["owner_authorization"]["implementation"]
+        pin["pr_number"] = float(pin["pr_number"])
+    path.write_bytes(b"".join(tx._canonical_record(row) + b"\n" for row in rows))
+    with pytest.raises(ValueError, match="evidence manifest"):
+        wire.recover(directory)
+    assert [x[0] for x in wire.writes] == ["refs"]
+
+
+def test_recovery_acknowledged_refs_reverted_to_before_is_conflict(env):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    # Simulate an independent external writer in the isolated repository.
+    wire.git("update-ref", REGISTRY_REF, wire.registry_oid, wire.candidate)
+    wire.git("update-ref", "-d", "refs/heads/" + wire.new_branch, wire.merge)
+    wire.refs[REGISTRY_REF.removeprefix("refs/heads/")] = wire.registry_oid
+    del wire.refs[wire.new_branch]
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    result = wire.recover(directory)
+    assert result["journal_stage"] == "REF-ACKNOWLEDGED"
+    assert result["state"] == "CONFLICTING_REFS_HOLD"
+    assert result["retry_authorized"] is False
+    assert path.read_bytes() == original
+    assert [x[0] for x in wire.writes] == ["refs"]
+
+
+def test_later_runtime_change_requires_new_reviewed_source_pin(env):
+    wire, _ = env
+    runtime = Path(__file__).resolve().parents[2]
+    http._require_reviewed_runtime_sources(wire.root, wire.main, wire.main, runtime)
+    files = {
+        p.relative_to(runtime).as_posix(): p.read_bytes()
+        for p in (runtime / "tools").rglob("*.py")
+    }
+    files.update({"task.py": b"base\n", "main.py": b"main change\n"})
+    files["tools/github_work_inventory.py"] += b"\n# later helper change\n"
+    later = wire.commit(wire.recursive_tree(files), "later helper change", wire.main)
+    with pytest.raises(ValueError, match="exact reviewed merge"):
+        http._require_reviewed_runtime_sources(wire.root, later, wire.main, runtime)
+
+
+def test_new_ci_may_complete_normally_between_observations(env):
+    wire, directory = env
+    wire.write_fault = "new-ci-completes"
+    result = wire.execute(directory)
+    assert result["projection_published"] is True
+    assert [x[0] for x in wire.writes] == ["refs", "projection"]
+    assert wire.recover(directory)["journal_stage"] == "VERIFIED"
+
+
+def test_observed_completed_ci_cannot_change_conclusion(env):
+    wire, directory = env
+    wire.write_fault = "new-ci-completion-mutates"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    assert [x[0] for x in wire.writes] == ["refs"]
+    result = wire.recover(directory)
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["journal_stage"] == "PROJECTION-DISPATCH-INTENT"
+    assert result["retry_authorized"] is False

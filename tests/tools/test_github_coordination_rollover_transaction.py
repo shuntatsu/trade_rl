@@ -422,3 +422,41 @@ def test_disposable_recovery_rejects_integer_shaped_float_identity_in_journal(
         )
     assert api.dispatches == ["refs"]
     assert git.oid("rev-parse", git.registry_ref) == git.before
+
+
+@pytest.mark.parametrize(
+    "problem", ["wrong-schema", "wrong-before", "wrong-candidate", "reserved-flags"]
+)
+def test_internal_journal_rejects_wrong_intent_before_creating_file(
+    tmp_path, monkeypatch, problem
+):
+    git, api, directory = fixture(tmp_path, monkeypatch)
+    intent = target._intent(git.plan, git.after)
+    flags = dict(target._FLAGS)
+    if problem == "wrong-schema":
+        intent["schema"] = "wrong"
+    elif problem == "wrong-before":
+        intent["before_oid"] = git.after
+    elif problem == "wrong-candidate":
+        intent["candidate_oid"] = git.before
+    else:
+        flags["registry_persisted"] = True
+
+    def forbidden(*args):
+        pytest.fail("invalid journal should not reach preflight")
+
+    with pytest.raises(ValueError, match="journal"):
+        target._execute_journaled_rollover(
+            git.plan,
+            git.after,
+            api=api,
+            journal_directory=directory,
+            intent=intent,
+            require_before=forbidden,
+            require_after=forbidden,
+            schema="disposable_expired_rollover_intent_v1",
+            receipt_schema="test",
+            flags=flags,
+        )
+    assert not list(directory.iterdir())
+    assert api.dispatches == []

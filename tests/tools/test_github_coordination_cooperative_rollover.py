@@ -41,7 +41,7 @@ from tools.independent_research_review import _render_receipt
 
 
 class WriterWire(Wire):
-    def __init__(self, tmp_path, monkeypatch, *, new_ci=True):
+    def __init__(self, tmp_path, monkeypatch, *, new_ci=True, refresh_steps=0):
         super().__init__(tmp_path, monkeypatch)
         self.new_ci = new_ci
         self.new_ci_reads = 0
@@ -57,7 +57,12 @@ class WriterWire(Wire):
             for p in (runtime / "tools").rglob("*.py")
         }
         files.update({"task.py": b"base\n", "main.py": b"main change\n"})
-        tree = self.recursive_tree(files)
+        anchor_files = dict(files)
+        if refresh_steps:
+            anchor_files["tools/ci_test_shard.py"] += (
+                b"\n# prior reviewed fixture runtime\n"
+            )
+        tree = self.recursive_tree(anchor_files)
         self.impl_head = self.commit(tree, "implementation source", initial_main)
         self.main = self.commit(
             tree, "normal implementation merge", initial_main, self.impl_head
@@ -152,6 +157,95 @@ class WriterWire(Wire):
             ),
         ):
             self.impl_runs[rid] = (self.ci_run(rid, head, branch, event), sorted(names))
+        self.successor_prs = {}
+        self.block_review_pr = None
+        self.block_thread_pr = None
+        self.fail_ci_run = None
+        self.implementation_reads = []
+        # Native Git main history, not a fabricated compare response. Each
+        # successor is a new normally merged exact PR. The first changes a
+        # Python helper relative to the anchor; later ones change a tools
+        # non-Python leaf as well. The final runtime Python files are exact.
+        successor_pins = []
+        for i in range(refresh_steps):
+            base = self.main
+            number = self.impl_pr + i + 1
+            branch = f"feat/fixture-reviewed-runtime-{i + 1}"
+            files["task.py"] = b"base\n"
+            files["tools/fixture-runtime-checkpoint.txt"] = f"step {i + 1}\n".encode()
+            tree = self.recursive_tree(files)
+            head = self.commit(tree, "reviewed successor source", base)
+            merge = self.commit(tree, "normal successor merge", base, head)
+            row = deepcopy(self.pr)
+            row.update(
+                number=number,
+                id=self.pr["id"] + i + 1,
+                node_id=f"PR_successor_{i + 1}",
+                merge_commit_sha=merge,
+                head={"ref": branch, "sha": head, "repo": self.repo},
+                base={"ref": "main", "sha": base, "repo": self.repo},
+            )
+            reviews = [
+                {
+                    "id": 9900 + i,
+                    "user": {"id": OWNER_ID},
+                    "commit_id": head,
+                    "state": "COMMENTED",
+                    "body": _render_receipt(
+                        {
+                            "schema": "software_source_review_v2",
+                            "head_sha": head,
+                            "publisher_user_id": OWNER_ID,
+                            "scope": "software-only",
+                            "disposition": "APPROVED",
+                            "reviewer_model_id": "fixture-reviewer",
+                            "review_result": "PASS",
+                            "blocking_findings": 0,
+                            "report": "Synthetic exact source review receipt for an isolated native Git successor transaction fixture only. No actual production review or remote approval is represented.",
+                        }
+                    ),
+                }
+            ]
+            self.successor_prs[number] = (row, reviews)
+            fast, full_id, review_id = (300 + i * 3 + j for j in range(3))
+            for rid, event, names in (
+                (fast, "push", {"Fast Push"}),
+                (full_id, "pull_request", full | {"PR Software Verification"}),
+                (
+                    review_id,
+                    "pull_request_review",
+                    {"Generic Independent Research Review"},
+                ),
+            ):
+                self.impl_runs[rid] = (
+                    self.ci_run(rid, head, branch, event),
+                    sorted(names),
+                )
+            successor_pins.append(
+                dict(
+                    pr_number=number,
+                    pr_head_sha=head,
+                    merge_sha=merge,
+                    fast_run_id=fast,
+                    full_run_id=full_id,
+                    review_run_id=review_id,
+                )
+            )
+            self.git("update-ref", "refs/heads/main", merge, base)
+            self.main = self.refs["main"] = merge
+        if successor_pins:
+            self.impl_pins["reviewed_successors"] = successor_pins
+            self.impl_runs[203] = (
+                self.ci_run(203, self.main, "main", "push"),
+                sorted(full | {"Fast Push", "Main Integrated Software Verification"}),
+            )
+            files["task.py"] = b"task change\n"
+            self.merge = self.commit(
+                self.recursive_tree(files),
+                "M1 refreshed candidate",
+                self.old,
+                self.main,
+            )
 
     def recursive_tree(self, files):
         root = {}
@@ -242,7 +336,10 @@ class WriterWire(Wire):
                     ).encode()
                 )
             if doc == http._READ_REVIEW_THREADS:
-                assert variables == {"number": self.impl_pr}
+                number = variables["number"]
+                assert variables == {"number": number}
+                assert number == self.impl_pr or number in self.successor_prs
+                self.implementation_reads.append(("threads", number))
                 return io.BytesIO(
                     json.dumps(
                         {
@@ -250,12 +347,13 @@ class WriterWire(Wire):
                                 "repository": {
                                     "id": REPOSITORY_NODE_ID,
                                     "pullRequest": {
-                                        "number": self.impl_pr,
+                                        "number": number,
                                         "reviewThreads": {
                                             "nodes": [
                                                 {
                                                     "isResolved": self.write_fault
                                                     != "unresolved-thread"
+                                                    and number != self.block_thread_pr
                                                 }
                                             ],
                                             "pageInfo": {"hasNextPage": False},
@@ -373,16 +471,29 @@ class WriterWire(Wire):
                 row["closed_at"] = row["updated_at"]
                 row["merged_at"] = None
                 return [row]
-        if s == f"pulls/{self.impl_pr}":
-            return self.pr
-        if s == f"pulls/{self.impl_pr}/reviews":
-            return [] if self.write_fault == "review-missing" else self.reviews
+        for number, (pr, reviews) in {
+            self.impl_pr: (self.pr, self.reviews),
+            **self.successor_prs,
+        }.items():
+            if s == f"pulls/{number}":
+                self.implementation_reads.append(("pr", number))
+                return pr
+            if s == f"pulls/{number}/reviews":
+                self.implementation_reads.append(("reviews", number))
+                return (
+                    []
+                    if self.write_fault == "review-missing"
+                    or number == self.block_review_pr
+                    else reviews
+                )
         if s.startswith("actions/runs/"):
             parts = s.split("/")
             rid = int(parts[2])
             if rid in self.impl_runs:
                 run, names = self.impl_runs[rid]
                 if len(parts) == 3:
+                    if rid == self.fail_ci_run:
+                        return dict(run, conclusion="failure")
                     return dict(
                         run,
                         **(
@@ -1018,3 +1129,183 @@ def test_observed_completed_ci_cannot_change_conclusion(env):
     assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
     assert result["journal_stage"] == "PROJECTION-DISPATCH-INTENT"
     assert result["retry_authorized"] is False
+
+
+@pytest.fixture
+def refreshed_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "tools.github_coordination_production_rollover_preview._clock", lambda: NOW
+    )
+    monkeypatch.setattr(tx, "_clock", lambda: NOW)
+    wire = WriterWire(tmp_path, monkeypatch, refresh_steps=2)
+    wire.setup_authorization()
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    return wire, directory
+
+
+def test_reviewed_runtime_chain_executes_only_with_all_exact_successors(refreshed_env):
+    wire, directory = refreshed_env
+    result = wire.execute(directory)
+    assert result["registry_persisted"] is result["projection_published"] is True
+    assert result["worker_execution_authorized"] is False
+    assert [x[0] for x in wire.writes] == ["refs", "projection"]
+    for number in (wire.impl_pr, *wire.successor_prs):
+        for kind in ("pr", "reviews", "threads"):
+            assert (kind, number) in wire.implementation_reads
+    rows = [
+        json.loads(line)
+        for line in (directory / f"rollover-{wire.registry_oid}.jsonl")
+        .read_bytes()
+        .splitlines()
+    ]
+    assert rows[-1]["stage"] == "VERIFIED"
+    assert rows[0]["intent"]["owner_authorization"]["implementation"] == wire.impl_pins
+    assert wire.recover(directory)["retry_authorized"] is False
+
+
+@pytest.mark.parametrize(
+    "fault,match",
+    [
+        ("omit-middle", "not contiguous"),
+        ("omit-final", "does not end at main"),
+        ("reverse", "does not end at main"),
+        ("foreign-merge", "does not end at main"),
+        ("wrong-middle-merge", "PR exact normal merge differs"),
+        ("missing-review", "exact-head review is not approved"),
+        ("unresolved-thread", "unresolved or incomplete review threads"),
+        ("failed-ci", "exact CI is not successful"),
+        ("stale-integrated-ci", "CI source or workflow identity differs"),
+        ("duplicate-run", "CI identities must be distinct"),
+        ("non-native-id", "positive native integer"),
+        ("empty-chain", "successor roster differs"),
+        ("extra-field", "checkpoint fields differ"),
+        ("overbound", "successor roster differs"),
+        ("legacy-only", "runtime tools or CI differ from the exact reviewed merge"),
+        ("unrelated-anchor", "review did not cover the production writer"),
+    ],
+)
+def test_reviewed_runtime_chain_refuses_invalid_or_incomplete_evidence(
+    refreshed_env, fault, match
+):
+    wire, directory = refreshed_env
+    evidence = deepcopy(wire.evidence)
+    impl = evidence["implementation"]
+    steps = impl["reviewed_successors"]
+    if fault == "omit-middle":
+        del steps[0]
+    elif fault == "omit-final":
+        steps.pop()
+    elif fault == "reverse":
+        steps.reverse()
+    elif fault == "foreign-merge":
+        steps[-1]["merge_sha"] = wire.old
+    elif fault == "wrong-middle-merge":
+        steps[0]["merge_sha"] = wire.old
+    elif fault == "missing-review":
+        wire.block_review_pr = steps[0]["pr_number"]
+    elif fault == "unresolved-thread":
+        wire.block_thread_pr = steps[-1]["pr_number"]
+    elif fault == "failed-ci":
+        wire.fail_ci_run = steps[-1]["full_run_id"]
+    elif fault == "stale-integrated-ci":
+        wire.impl_runs[impl["integrated_run_id"]][0]["head_sha"] = impl["merge_sha"]
+    elif fault == "duplicate-run":
+        steps[-1]["fast_run_id"] = impl["fast_run_id"]
+    elif fault == "non-native-id":
+        steps[0]["pr_number"] = float(steps[0]["pr_number"])
+    elif fault == "empty-chain":
+        steps.clear()
+    elif fault == "extra-field":
+        steps[0]["unreviewed"] = True
+    elif fault == "legacy-only":
+        del impl["reviewed_successors"]
+    elif fault == "unrelated-anchor":
+        evidence["implementation"] = {
+            **steps[-1],
+            "integrated_run_id": impl["integrated_run_id"],
+        }
+    else:
+        assert fault == "overbound"
+        steps.extend(deepcopy(steps[0]) for _ in range(8))
+    # Synthetic authorization for the altered exact manifest, not a real
+    # owner approval. Failure must occur even when its digest matches.
+    wire.set_evidence(evidence)
+    with pytest.raises(ValueError, match=match):
+        wire.execute(directory)
+    assert wire.writes == []
+    assert not list(directory.iterdir())
+    assert wire.oid("rev-parse", REGISTRY_REF) == wire.registry_oid
+
+
+def test_reviewed_successor_head_must_contain_actual_merge_first_parent(refreshed_env):
+    wire, directory = refreshed_env
+    implementation = deepcopy(wire.impl_pins)
+    pins = implementation["reviewed_successors"][0]
+    pr, _ = wire.successor_prs[pins["pr_number"]]
+    anchor = implementation["merge_sha"]
+    tree = wire.oid("rev-parse", pins["pr_head_sha"] + "^{tree}")
+    # Native Git can make a merge with the right tree but a reviewed second
+    # parent which does not contain the actual first parent.
+    head = wire.commit(tree, "stale reviewed source", wire.old)
+    merge = wire.commit(tree, "unreviewed merge resolution", anchor, head)
+    pins.update(pr_head_sha=head, merge_sha=merge)
+    pr["head"]["sha"] = head
+    pr["merge_commit_sha"] = merge
+    api = http._WriterApi(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        source_repository=wire.root,
+        implementation=implementation,
+    )
+    with pytest.raises(ValueError, match="local Git source proof"):
+        api._require_reviewed_merge(pins, previous=anchor)
+    assert not api._implementation_observed
+    assert not wire.writes and not list(directory.iterdir())
+
+
+def test_reviewed_chain_route_scope_and_immutable_evidence_pins(
+    refreshed_env, monkeypatch
+):
+    wire, directory = refreshed_env
+    implementation = deepcopy(wire.impl_pins)
+    api = http._WriterApi(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        source_repository=wire.root,
+        implementation=implementation,
+    )
+    for pins in (implementation, *implementation["reviewed_successors"]):
+        assert api._allowed(f"pulls/{pins['pr_number']}", None)
+        assert api._allowed(
+            f"pulls/{pins['pr_number']}/reviews", {"per_page": "100", "page": "1"}
+        )
+        assert api._allowed(f"actions/runs/{pins['full_run_id']}", None)
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("unapproved transport reached")
+
+    monkeypatch.setattr(urllib.request, "build_opener", forbidden)
+    with pytest.raises(ValueError, match="outside scope"):
+        api._request_json(
+            "GET", "pulls/99999/reviews", query={"per_page": "100", "page": "1"}
+        )
+    with pytest.raises(ValueError, match="outside scope"):
+        api._request_json(
+            "GET",
+            f"pulls/{implementation['pr_number']}/reviews",
+            query={"per_page": "100", "page": "12"},
+        )
+    with pytest.raises(ValueError, match="outside scope"):
+        api._request_json("GET", "actions/runs/99999")
+    with pytest.raises(ValueError, match="scope differs"):
+        api._graphql(http._READ_REVIEW_THREADS, {"number": 99999})
+    implementation["reviewed_successors"][0]["review_run_id"] = 99999
+    with pytest.raises(ValueError, match="approval pins differ"):
+        api.require_reviewed_implementation(wire.main, implementation)
+    assert not calls and not wire.writes and not list(directory.iterdir())
+    assert not api._implementation_observed

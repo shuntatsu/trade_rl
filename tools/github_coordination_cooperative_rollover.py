@@ -189,6 +189,61 @@ def render_owner_rollover_authorization(
     )
 
 
+_IMPLEMENTATION_PR_FIELDS = frozenset(
+    (
+        "pr_number",
+        "pr_head_sha",
+        "merge_sha",
+        "fast_run_id",
+        "full_run_id",
+        "review_run_id",
+    )
+)
+_IMPLEMENTATION_RUN_FIELDS = ("fast_run_id", "full_run_id", "review_run_id")
+_MAX_REVIEWED_SUCCESSORS = 8
+
+
+def _implementation_review_chain(
+    value: object,
+) -> tuple[tuple[dict[str, Any], ...], int]:
+    """Validate exact owner-bound pins; do not infer a review from CI alone."""
+    if type(value) is not dict or any(type(k) is not str for k in value):
+        raise ValueError("implementation review and CI fields differ")
+    fields = set(_IMPLEMENTATION_PR_FIELDS) | {"integrated_run_id"}
+    if "reviewed_successors" in value:
+        fields.add("reviewed_successors")
+    implementation = _mapping(value, fields, "implementation review and CI")
+    integrated = _positive(implementation["integrated_run_id"], "integrated_run_id")
+    anchor = {k: implementation[k] for k in _IMPLEMENTATION_PR_FIELDS}
+    successors = implementation.get("reviewed_successors", [])
+    if type(successors) is not list or (
+        "reviewed_successors" in implementation
+        and not 1 <= len(successors) <= _MAX_REVIEWED_SUCCESSORS
+    ):
+        raise ValueError("reviewed implementation successor roster differs")
+    rows = []
+    pr_numbers: set[int] = set()
+    commits: set[str] = set()
+    runs = {integrated}
+    for item in (anchor, *successors):
+        row = _mapping(
+            item, set(_IMPLEMENTATION_PR_FIELDS), "reviewed implementation checkpoint"
+        )
+        pr = _positive(row["pr_number"], "pr_number")
+        head = _sha(row["pr_head_sha"], "implementation PR HEAD")
+        merge = _sha(row["merge_sha"], "implementation merge")
+        ids = {_positive(row[k], k) for k in _IMPLEMENTATION_RUN_FIELDS}
+        if pr in pr_numbers or head == merge or {head, merge} & commits:
+            raise ValueError("reviewed implementation checkpoint identity reused")
+        if len(ids) != len(_IMPLEMENTATION_RUN_FIELDS) or ids & runs:
+            raise ValueError("implementation CI identities must be distinct")
+        pr_numbers.add(pr)
+        commits.update((head, merge))
+        runs.update(ids)
+        rows.append(dict(row))
+    return tuple(rows), integrated
+
+
 def _decode_manifest(
     raw: bytes,
     *,
@@ -294,44 +349,7 @@ def _decode_manifest(
     _text(review["reviewer"], "conflict reviewer")
     _text(review["reference"], "conflict review reference")
     digests.add(_digest_pin(review["sha256"], "conflict review evidence digest"))
-    implementation = _mapping(
-        evidence["implementation"],
-        {
-            "pr_number",
-            "pr_head_sha",
-            "merge_sha",
-            "fast_run_id",
-            "full_run_id",
-            "review_run_id",
-            "integrated_run_id",
-        },
-        "implementation review and CI",
-    )
-    _sha(implementation["pr_head_sha"], "implementation PR HEAD")
-    _sha(implementation["merge_sha"], "implementation merge")
-    for key in (
-        "pr_number",
-        "fast_run_id",
-        "full_run_id",
-        "review_run_id",
-        "integrated_run_id",
-    ):
-        _positive(implementation[key], key)
-    if (
-        len(
-            {
-                implementation[k]
-                for k in (
-                    "fast_run_id",
-                    "full_run_id",
-                    "review_run_id",
-                    "integrated_run_id",
-                )
-            }
-        )
-        != 4
-    ):
-        raise ValueError("implementation CI identities must be distinct")
+    _implementation_review_chain(evidence["implementation"])
     return evidence, digests
 
 

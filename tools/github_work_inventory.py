@@ -256,8 +256,47 @@ class GitHubWorkApi:
     def compare_head_to_main(self, head_sha: str, main_sha: str) -> str:
         head = _sha(head_sha, "head_sha")
         main = _sha(main_sha, "main_sha")
-        payload = self._reader._request_json("GET", f"compare/{head}...{main}")
-        return classify_ancestry(_mapping(payload, "compare"))
+        payload = _mapping(
+            self._reader._request_json("GET", f"compare/{head}...{main}"), "compare"
+        )
+        url = payload.get("url")
+        expected_url = (
+            f"https://api.github.com/repos/{self.repository}/compare/{head}...{main}"
+        )
+        if (
+            type(url) is not str
+            or not url.isascii()
+            or url.casefold() != expected_url.casefold()
+        ):
+            raise ValueError("compare URL differs from requested repository and SHAs")
+        relation = classify_ancestry(payload)
+        base = _sha(
+            _mapping(payload.get("base_commit"), "compare base commit").get("sha"),
+            "compare base SHA",
+        )
+        merge_base = _sha(
+            _mapping(payload.get("merge_base_commit"), "compare merge base").get("sha"),
+            "compare merge base SHA",
+        )
+        if base != head:
+            raise ValueError("compare base differs from requested PR HEAD")
+        # These are consistency checks on the supplied REST evidence, not
+        # independent Git ancestry proof or permission to retire a ref.
+        if head == main:
+            consistent = relation == "identical" and merge_base == head
+        elif relation == "head_in_main":
+            consistent = merge_base == head
+        elif relation == "main_in_head":
+            consistent = merge_base == main
+        elif relation == "diverged":
+            consistent = merge_base not in (head, main)
+        else:
+            consistent = False
+        if not consistent:
+            raise ValueError(
+                "compare merge base conflicts with requested SHAs or status"
+            )
+        return relation
 
 
 def _native_rows(value: Any, name: str) -> list[Any]:

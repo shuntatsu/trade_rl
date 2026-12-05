@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import stat
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Sequence, cast
+from typing import Callable, Iterator, Sequence, cast
 
 import pytest
 
@@ -1079,3 +1082,97 @@ def test_regular_ignored_bytecode_file_is_still_removable(
     assert reasons(plan(env, capsys))["bytecode"] == "removable"
     assert env.run("--apply") == 0
     assert not wt.exists()
+
+
+@contextmanager
+def _nonregular(
+    path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    if kind == "fifo":
+        os.mkfifo(path)
+        yield
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
+            # Relative bind avoids the platform's short sockaddr_un path limit.
+            with monkeypatch.context() as scoped:
+                scoped.chdir(path.parent)
+                endpoint.bind(path.name)
+            yield
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX FIFO and Unix socket")
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("allow_ignored_data", [False, True])
+def test_nonregular_entries_are_kept(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    cached: bool,
+    allow_ignored_data: bool,
+) -> None:
+    wt = env.add("special")
+    parent = wt
+    if cached:
+        parent = wt / ".pytest_cache"
+        parent.mkdir()
+        (parent / "normal").write_bytes(b"regenerable cache")
+    entry = parent / "endpoint"
+    args = ["--allow-ignored-data"] if allow_ignored_data else []
+    with _nonregular(entry, kind, monkeypatch):
+        env.age(wt)
+        # Real Git omits special entries, including those inside an ignored cache.
+        assert git(
+            wt, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"
+        ) == ("!! .pytest_cache/" if cached else "")
+        payload = plan(env, capsys, *args)
+        assert reasons(payload)["special"] == "contains-nonregular"
+        assert env.run("--apply", *args) == 0
+        assert env.exists(wt)
+        mode = entry.lstat().st_mode
+        assert stat.S_ISFIFO(mode) if kind == "fifo" else stat.S_ISSOCK(mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX FIFO and Unix socket")
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("allow_ignored_data", [False, True])
+def test_nonregular_entries_appearing_after_plan_are_kept(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    cached: bool,
+    allow_ignored_data: bool,
+) -> None:
+    wt = env.add("late-special")
+    parent = wt
+    if cached:
+        parent = wt / ".pytest_cache"
+        parent.mkdir()
+        (parent / "normal").write_bytes(b"regenerable cache")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+        allow_ignored_data=allow_ignored_data,
+    )
+    decision = next(item for item in decisions if item.worktree.path == wt)
+    assert decision.action == wh.REMOVABLE
+    entry = parent / "endpoint"
+    with _nonregular(entry, kind, monkeypatch):
+        # No dirty or ignored-data guard may mask the recheck under test.
+        assert git(
+            wt, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"
+        ) == ("!! .pytest_cache/" if cached else "")
+        results = wh.apply_removals(
+            env.repo, [decision], allow_ignored_data=allow_ignored_data
+        )
+        assert len(results) == 1
+        assert results[0].outcome == "kept"
+        assert results[0].reason == "recheck-contains-nonregular"
+        assert env.exists(wt)
+        mode = entry.lstat().st_mode
+        assert stat.S_ISFIFO(mode) if kind == "fifo" else stat.S_ISSOCK(mode)

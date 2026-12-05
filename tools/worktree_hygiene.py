@@ -3,8 +3,8 @@
 Default mode is a read-only plan.  ``--apply`` removes only worktrees that are
 classified ``REMOVABLE``: clean (ignored regenerable caches excepted), merged
 into ``origin/main``, not an open PR head or branch, not locked, not
-mid-operation, free of nested worktrees, symlinks/junctions and non-cache
-ignored data, and idle.
+mid-operation, free of nested worktrees, symlinks/junctions, special files
+and non-cache ignored data, and idle.
 The tool never forces a removal, never deletes remote branches and never
 touches the stash.  Missing worktree registrations and their detached HEAD
 metadata are kept; the tool never runs repository-wide worktree pruning.
@@ -334,6 +334,7 @@ def _operation_in_progress(worktree: Path) -> str | None:
 class _Scan:
     nested: Path | None  # first nested .git (file or directory)
     link: Path | None  # first symlink / junction / reparse point
+    nonregular: Path | None  # first entry other than a regular file or directory
     newest: float | None  # newest mtime of any file or directory
 
 
@@ -352,7 +353,8 @@ def _is_link(path: str, info: os.stat_result) -> bool:
 def _scan_tree(worktree: Path) -> _Scan:
     """Walk the whole worktree (ignored dirs included, root ``.git`` excluded).
 
-    Stops at the first nested ``.git`` or link so a KEEP verdict is cheap.  Links
+    Stops at the first nested ``.git``, link or special file.  Git status can omit
+    FIFOs and sockets even outside ignored caches.  Links
     are detected with ``lstat`` and never descended into: Git for Windows follows
     junctions during ``git worktree remove`` and would delete their targets.
     """
@@ -368,15 +370,17 @@ def _scan_tree(worktree: Path) -> _Scan:
             names = [name for name in names if name != ".git"]
             dirnames[:] = [name for name in dirnames if name != ".git"]
         elif ".git" in names:
-            return _Scan(Path(dirpath) / ".git", None, newest)
+            return _Scan(Path(dirpath) / ".git", None, None, newest)
         for entry in (".", *names):
             path = os.path.join(dirpath, entry)
             info = os.lstat(path)
             if entry != "." and _is_link(path, info):
-                return _Scan(None, Path(path), newest)
+                return _Scan(None, Path(path), None, newest)
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                return _Scan(None, None, Path(path), newest)
             if newest is None or info.st_mtime > newest:
                 newest = info.st_mtime
-    return _Scan(None, None, newest)
+    return _Scan(None, None, None, newest)
 
 
 def _registered_nested(
@@ -454,6 +458,11 @@ def _classify(
         return "contains-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "contains-link", f"symlink/junction/reparse point at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
     newest = scan.newest
     if newest is not None and now - newest < min_idle_seconds:
         idle_hours = max(now - newest, 0.0) / 3600.0
@@ -537,6 +546,11 @@ def _recheck(
         return "recheck-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "recheck-contains-link", f"symlink/junction at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "recheck-contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
     return None
 
 

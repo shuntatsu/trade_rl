@@ -103,6 +103,7 @@ class WorktreeDecision:
     action: str
     reason: str
     detail: str = ""
+    min_idle_hours: float = DEFAULT_MIN_IDLE_HOURS
 
 
 @dataclass(frozen=True)
@@ -539,12 +540,18 @@ def plan_worktrees(
             now=clock,
         )
         action = REMOVABLE if reason == "removable" else KEEP
-        decisions.append(WorktreeDecision(worktree, action, reason, detail))
+        decisions.append(
+            WorktreeDecision(worktree, action, reason, detail, min_idle_hours)
+        )
     return decisions
 
 
 def _recheck(
-    repo_root: Path, planned: Worktree, *, allow_ignored_data: bool
+    repo_root: Path,
+    planned: Worktree,
+    *,
+    allow_ignored_data: bool,
+    min_idle_hours: float,
 ) -> tuple[str, str] | None:
     """Return a ``(reason, detail)`` keep verdict, or None if still removable."""
     scope = _validated_scope(repo_root)
@@ -591,6 +598,14 @@ def _recheck(
             "recheck-contains-nonregular",
             f"nonregular filesystem entry at {scan.nonregular}",
         )
+    if not math.isfinite(min_idle_hours) or min_idle_hours < 0:
+        raise WorktreeHygieneError("min_idle_hours must be finite and non-negative")
+    clock = time.time()
+    if not math.isfinite(clock):
+        raise WorktreeHygieneError("a finite observation clock is required")
+    if scan.newest is not None and clock - scan.newest < min_idle_hours * 3600.0:
+        idle_hours = max(clock - scan.newest, 0.0) / 3600.0
+        return "recheck-recently-modified", f"newest file change {idle_hours:.1f}h ago"
     return None
 
 
@@ -657,8 +672,14 @@ def _remove_one(
     *,
     delete_local_branches: bool,
     allow_ignored_data: bool,
+    min_idle_hours: float,
 ) -> ApplyResult:
-    verdict = _recheck(repo_root, worktree, allow_ignored_data=allow_ignored_data)
+    verdict = _recheck(
+        repo_root,
+        worktree,
+        allow_ignored_data=allow_ignored_data,
+        min_idle_hours=min_idle_hours,
+    )
     if verdict is not None:
         return ApplyResult(worktree.path, "kept", verdict[0], verdict[1])
     in_use = _probe_in_use(worktree.path)
@@ -700,6 +721,7 @@ def apply_removals(
                     worktree,
                     delete_local_branches=delete_local_branches,
                     allow_ignored_data=allow_ignored_data,
+                    min_idle_hours=decision.min_idle_hours,
                 )
             )
         except ProbeRestoreError:

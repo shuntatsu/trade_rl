@@ -614,6 +614,50 @@ def _read_journal(
     return rows, hashlib.sha256(raw).hexdigest(), identity
 
 
+_OriginalJournal = tuple[list[dict[str, Any]], str, tuple[int, ...]]
+_ProjectionJournal = tuple[list[dict[str, Any]], str]
+
+
+@dataclass(frozen=True)
+class _PriorResolution:
+    original: _OriginalJournal
+    resolution: _ProjectionJournal
+    readback: _ProjectionJournal | None
+
+
+def _readback_name(before_oid: str) -> str:
+    return f"projection-readback-rollover-{_sha(before_oid, 'readback before')}.jsonl"
+
+
+def _optional_projection_readback(
+    directory: int, before_oid: str
+) -> _ProjectionJournal | None:
+    name = _readback_name(before_oid)
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _read_projection_journal(directory, name, stages=("READBACK-VERIFIED",))
+
+
+def _require_paired_readbacks(directory: int) -> None:
+    names = set(os.listdir(directory))
+    for name in names:
+        if name.startswith("projection-readback-rollover-"):
+            match = re.fullmatch(
+                r"projection-readback-rollover-([0-9a-f]{40})\.jsonl", name
+            )
+            if (
+                match is None
+                or not {
+                    f"rollover-{match.group(1)}.jsonl",
+                    f"rollover-resolution-{match.group(1)}.jsonl",
+                }
+                <= names
+            ):
+                raise ValueError("projection readback lacks exact paired journals")
+
+
 def _require_no_prior_intent(
     directory: int,
     name: str,
@@ -623,13 +667,7 @@ def _require_no_prior_intent(
         [int, str, tuple[list[dict[str, Any]], str, tuple[int, ...]]], bool
     ]
     | None = None,
-) -> dict[
-    str,
-    tuple[
-        tuple[list[dict[str, Any]], str, tuple[int, ...]],
-        tuple[list[dict[str, Any]], str],
-    ],
-]:
+) -> dict[str, _PriorResolution]:
     # One unresolved rollover per dedicated repository journal directory.
     # A different candidate or expected OID must not bypass uncertainty.
     filenames = set(os.listdir(directory))
@@ -637,6 +675,7 @@ def _require_no_prior_intent(
         raise FileExistsError("rollover journal exists; inspect without retry")
     resolved = {}
     if schema == "cooperative_expired_rollover_intent_v1":
+        _require_paired_readbacks(directory)
         for filename in sorted(filenames):
             resolution = re.fullmatch(
                 r"rollover-resolution-([0-9a-f]{40})\.jsonl", filename
@@ -665,10 +704,15 @@ def _require_no_prior_intent(
                 and resolution_name in filenames
             ):
                 prior = _read_projection_journal(directory, resolution_name)
+                before = first[0][0]["intent"]["before_oid"]
+                readback = _optional_projection_readback(directory, before)
                 if verify_resolved_prior(directory, filename, first) is True:
-                    if _read_projection_journal(directory, resolution_name) != prior:
+                    if (
+                        _read_projection_journal(directory, resolution_name) != prior
+                        or _optional_projection_readback(directory, before) != readback
+                    ):
                         raise ValueError("prior resolution changed during verification")
-                    resolved[filename] = (first, prior)
+                    resolved[filename] = _PriorResolution(first, prior, readback)
                     continue
             raise ValueError(
                 "unresolved earlier rollover journal; inspect without retry"
@@ -678,17 +722,12 @@ def _require_no_prior_intent(
 
 def _require_resolved_prior_unchanged(
     directory: int,
-    resolved: dict[
-        str,
-        tuple[
-            tuple[list[dict[str, Any]], str, tuple[int, ...]],
-            tuple[list[dict[str, Any]], str],
-        ],
-    ],
+    resolved: dict[str, _PriorResolution],
     *,
     schema: str,
 ) -> None:
-    for filename, (original, resolution) in resolved.items():
+    for filename, prior in resolved.items():
+        original, resolution = prior.original, prior.resolution
         if (
             _read_journal(
                 directory, filename, expected=original[0][0]["intent"], schema=schema
@@ -698,6 +737,10 @@ def _require_resolved_prior_unchanged(
                 directory, filename.replace("rollover-", "rollover-resolution-", 1)
             )
             != resolution
+            or _optional_projection_readback(
+                directory, original[0][0]["intent"]["before_oid"]
+            )
+            != prior.readback
         ):
             raise ValueError("verified prior resolution or original journal changed")
 

@@ -448,6 +448,7 @@ def _require_other_resolved(
     pins: dict[str, Any],
 ) -> None:
     """Reject orphaned or unrelated unresolved journals under the shared lock."""
+    tx._require_paired_readbacks(directory)
     files = set(os.listdir(directory))
     target = f"rollover-{pins['before_oid']}.jsonl"
     for name in sorted(files):
@@ -461,6 +462,11 @@ def _require_other_resolved(
             first = tx._read_journal(
                 directory, name, expected=None, schema=core._SCHEMA
             )
+            if (
+                first[0][-1]["stage"] == "VERIFIED"
+                and name.replace("rollover-", "rollover-resolution-", 1) in files
+            ):
+                raise ValueError("unexpected resolution of completed original rollover")
             if first[0][-1]["stage"] != "VERIFIED" and not _verify_prior_resolution(
                 api,
                 tx._snapshot(preview, pins["candidate_oid"], after=True),
@@ -770,6 +776,208 @@ def _require_resolution_context(
         )
 
 
+def _require_ack_material(manifest: dict[str, Any], fresh: dict[str, Any]) -> None:
+    # A new main or unrelated inventory may change since the approved PATCH.
+    # Do not reuse that inventory digest: _observe_material independently
+    # validates the complete current visible inventory. All affected Task,
+    # immutable Registry/source, PR and workflow evidence must still match.
+    _parse_manifest(tx._canonical_record({**manifest, "binding": fresh}))
+    expected = manifest["binding"]
+    differing = sorted(
+        key
+        for key in _BINDING - {"inventory_sha256"}
+        if tx._canonical_record({"value": fresh[key]})
+        != tx._canonical_record({"value": expected[key]})
+    )
+    if differing:
+        raise ValueError(
+            "acknowledged readback material differs: " + ", ".join(differing)
+        )
+
+
+def _ack_readback_receipt(
+    intent: dict[str, Any],
+    resolution_sha256: str,
+    observed_main: str,
+    binding: dict[str, Any],
+    implementation: dict[str, Any],
+    verified_at_us: object,
+) -> dict[str, Any]:
+    manifest = intent["manifest"]
+    _require_ack_material(manifest, binding)
+    chain, _ = core._implementation_review_chain(implementation)
+    main = _sha(observed_main, "acknowledged readback main")
+    if len(chain) > 1 and chain[-1]["merge_sha"] != main:
+        raise ValueError("acknowledged readback implementation main differs")
+    observed = core._positive(verified_at_us, "acknowledged readback time")
+    if observed < manifest["binding"]["expires_us"]:
+        raise ValueError("acknowledged readback precedes expiry")
+    return {
+        **_FLAGS,
+        "schema": "cooperative_acknowledged_projection_readback_v1",
+        "original_rollover_resolved": True,
+        "issue_readback_verified": True,
+        "remote_writes": False,
+        "original_journal_sha256": manifest["pins"]["original_journal_sha256"],
+        "resolution_sha256": core._digest_pin(resolution_sha256, "ACK journal digest"),
+        "evidence_sha256": intent["evidence_sha256"],
+        "owner_comment_id": intent["owner_comment_id"],
+        "observed_main_sha": main,
+        "current_material_binding": binding,
+        "implementation": implementation,
+        "verified_at_us": observed,
+    }
+
+
+def _validate_ack_readback(
+    readback: tx._ProjectionJournal,
+    resolution: tx._ProjectionJournal,
+    intent: dict[str, Any],
+) -> dict[str, Any]:
+    if resolution[0][-1]["stage"] != "ACKNOWLEDGED":
+        raise ValueError("separate readback requires exact ACK-only resolution")
+    row = core._mapping(readback[0][0], {"stage", "receipt"}, "ACK readback row")
+    receipt = row["receipt"]
+    if type(receipt) is not dict:
+        raise ValueError("ACK readback receipt differs")
+    try:
+        expected = _ack_readback_receipt(
+            intent,
+            resolution[1],
+            receipt["observed_main_sha"],
+            receipt["current_material_binding"],
+            receipt["implementation"],
+            receipt["verified_at_us"],
+        )
+    except (KeyError, TypeError) as exc:
+        raise ValueError("ACK readback receipt fields differ") from exc
+    if tx._canonical_record(row) != tx._canonical_record(
+        {"stage": "READBACK-VERIFIED", "receipt": expected}
+    ):
+        raise ValueError("ACK readback receipt differs")
+    return receipt
+
+
+def record_acknowledged_projection_readback(
+    token: str,
+    *,
+    expected_before_oid: str,
+    expected_evidence_sha256: str,
+    expected_resolution_sha256: str,
+    expected_current_main_sha: str,
+    source_repository: Path,
+    implementation: dict[str, Any],
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, Any]:
+    """Finalize only a durable ACK by fresh readback, never send another PATCH.
+
+    Original rollover and repair journals remain byte-identical. The existing
+    exact approval is observed again; no new remote mutation is authorized.
+    Fresh implementation/CI, immutable proposal and material activity checks
+    precede the separate local durable observation record.
+    """
+    if record is not True or type(source_repository) is not type(Path()):
+        raise ValueError(
+            "ACK readback requires explicit local record and native source"
+        )
+    before = _sha(expected_before_oid, "ACK readback before Registry")
+    digest = core._digest_pin(expected_evidence_sha256, "ACK readback evidence")
+    resolution_digest = core._digest_pin(
+        expected_resolution_sha256, "ACK resolution digest"
+    )
+    main = _sha(expected_current_main_sha, "ACK readback main")
+    core._implementation_review_chain(implementation)
+    directory = _open_journal_directory(journal_directory, exclusive=True)
+    try:
+        identity = tx._directory_identity(os.fstat(directory))
+        tx._require_paired_readbacks(directory)
+        name = f"rollover-resolution-{before}.jsonl"
+        readback_name = tx._readback_name(before)
+        if readback_name in os.listdir(directory):
+            raise FileExistsError("ACK readback exists; inspect without overwrite")
+        resolution = _read_projection_journal(directory, name)
+        if (
+            resolution[1] != resolution_digest
+            or resolution[0][-1]["stage"] != "ACKNOWLEDGED"
+        ):
+            raise ValueError(
+                "ACK readback requires exact acknowledged resolution digest"
+            )
+        intent = {k: v for k, v in resolution[0][0].items() if k != "stage"}
+        manifest = _parse_manifest(tx._canonical_record(intent["manifest"]))
+        pins = _pins(manifest["pins"])
+        if pins["before_oid"] != before or intent["evidence_sha256"] != digest:
+            raise ValueError("ACK readback evidence pin differs")
+        _validate_resolution(resolution[0], pins)
+        observed_pins = {**pins, "main_sha": main}
+        comment = intent["owner_comment_id"]
+        body = render_reconciliation_authorization(tx._canonical_record(manifest))
+        api = _ReconciliationApi(
+            token,
+            observed_pins,
+            source_repository,
+            implementation,
+            owner_comment_id=comment,
+            authorization_body=body,
+        )
+        preview, original_manifest, original = _original(api, directory, pins)
+        _require_resolution_context(
+            manifest, preview, original_manifest, original[0], comment
+        )
+        _require_other_resolved(api, preview, directory, observed_pins)
+        if pins["main_sha"] != main:
+            _main_first_parent_chain(api, base=pins["main_sha"], current=main)
+        api.require_owner_acceptance(comment, body)
+        api.require_reviewed_implementation(main, implementation)
+        fresh = _observe_material(
+            api,
+            preview,
+            original_manifest,
+            observed_pins,
+            source_repository,
+            published=True,
+        )
+        _require_ack_material(manifest, fresh)
+        api.require_owner_acceptance(comment, body)
+        _check_state(api, preview, observed_pins, published=True)
+
+        def check() -> None:
+            _require_original(directory, journal_directory, identity, pins, original)
+            if _read_projection_journal(directory, name) != resolution:
+                raise ValueError("ACK resolution journal changed")
+
+        check()
+        api.require_expired(preview)
+        receipt = _ack_readback_receipt(
+            intent, resolution_digest, main, fresh, implementation, api._repair_clock_us
+        )
+        fd = os.open(
+            readback_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(fd, "wb") as log:
+            tx._record(log, "READBACK-VERIFIED", receipt=receipt)
+            os.fsync(directory)
+            check()
+            readback = tx._optional_projection_readback(directory, before)
+            if readback is None:
+                raise ValueError("ACK readback durable record missing")
+            if tx._file_identity(os.fstat(log.fileno())) != tx._file_identity(
+                os.stat(readback_name, dir_fd=directory, follow_symlinks=False)
+            ):
+                raise ValueError("ACK readback durable record identity differs")
+            if tx._canonical_record(
+                _validate_ack_readback(readback, resolution, intent)
+            ) != tx._canonical_record(receipt):
+                raise ValueError("ACK readback durable receipt differs")
+        return receipt
+    finally:
+        os.close(directory)
+
+
 def inspect_partial_projection_reconciliation(
     token: str,
     *,
@@ -793,6 +1001,7 @@ def inspect_partial_projection_reconciliation(
         if pins["before_oid"] != before or intent["evidence_sha256"] != digest:
             raise ValueError("resolution recovery evidence pin differs")
         _validate_resolution(resolution[0], pins)
+        readback = tx._optional_projection_readback(directory, before)
         observed_pins = {**pins, "main_sha": main}
         api = _ReconciliationApi(token, observed_pins, None, None)
         preview, original_manifest, original = _original(api, directory, pins)
@@ -805,9 +1014,21 @@ def inspect_partial_projection_reconciliation(
         )
         if main != pins["main_sha"]:
             _main_first_parent_chain(api, base=pins["main_sha"], current=main)
+        if readback is not None:
+            receipt = _validate_ack_readback(readback, resolution, intent)
+            readback_main = receipt["observed_main_sha"]
+            if pins["main_sha"] != readback_main:
+                _main_first_parent_chain(
+                    api, base=pins["main_sha"], current=readback_main
+                )
+            if main != readback_main:
+                _main_first_parent_chain(api, base=readback_main, current=main)
         state = _check_state(api, preview, observed_pins, published=None)
         _require_original(directory, journal_directory, identity, pins, original)
-        if _read_projection_journal(directory, name) != resolution:
+        if (
+            _read_projection_journal(directory, name) != resolution
+            or tx._optional_projection_readback(directory, before) != readback
+        ):
             raise ValueError("resolution journal changed during recovery")
         stage = resolution[0][-1]["stage"]
         return {
@@ -816,8 +1037,10 @@ def inspect_partial_projection_reconciliation(
             "journal_stage": stage,
             "journal_sha256": resolution[1],
             "original_journal_sha256": original[1],
+            "separate_readback_sha256": readback[1] if readback is not None else None,
             "original_rollover_resolved": (
-                stage == "VERIFIED" and state == "AFTER_OBSERVED_UNATTRIBUTED"
+                (stage == "VERIFIED" or readback is not None)
+                and state == "AFTER_OBSERVED_UNATTRIBUTED"
             ),
             **_FLAGS,
         }
@@ -856,7 +1079,12 @@ def _verify_prior_resolution(
     manifest = _parse_manifest(tx._canonical_record(intent["manifest"]))
     pins = _pins(manifest["pins"])
     _validate_resolution(resolution[0], pins)
-    if resolution[0][-1]["stage"] != "VERIFIED":
+    readback = tx._optional_projection_readback(directory, before)
+    readback_main = None
+    if readback is not None:
+        receipt = _validate_ack_readback(readback, resolution, intent)
+        readback_main = receipt["observed_main_sha"]
+    elif resolution[0][-1]["stage"] != "VERIFIED":
         return False
     digest = old_intent["owner_authorization"]["evidence_sha256"]
     if (
@@ -890,9 +1118,17 @@ def _verify_prior_resolution(
         _main_first_parent_chain(
             api, base=preview.new_packet.base_sha, current=pins["main_sha"]
         )
-    if pins["main_sha"] != main_sha:
+    if readback_main is not None:
+        if pins["main_sha"] != readback_main:
+            _main_first_parent_chain(api, base=pins["main_sha"], current=readback_main)
+        if readback_main != main_sha:
+            _main_first_parent_chain(api, base=readback_main, current=main_sha)
+    elif pins["main_sha"] != main_sha:
         _main_first_parent_chain(api, base=pins["main_sha"], current=main_sha)
-    if _read_projection_journal(directory, name) != resolution:
+    if (
+        _read_projection_journal(directory, name) != resolution
+        or tx._optional_projection_readback(directory, before) != readback
+    ):
         raise ValueError("verified prior resolution changed")
     if (
         tx._read_journal(directory, filename, expected=old_intent, schema=core._SCHEMA)
@@ -907,4 +1143,5 @@ __all__ = [
     "render_reconciliation_authorization",
     "execute_partial_projection_reconciliation",
     "inspect_partial_projection_reconciliation",
+    "record_acknowledged_projection_readback",
 ]

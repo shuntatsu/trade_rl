@@ -54,7 +54,11 @@ from tools.github_coordination_workflow_history import (
     _FENCE,
     observe_fenced_workflow_history,
 )
-from tools.github_work_inventory import GitHubWorkApi, build_inventory
+from tools.github_work_inventory import (
+    _MAX_BULK_COMMENT_PAGES,
+    GitHubWorkApi,
+    build_inventory,
+)
 from tools.github_workflow_attempts import _mapping, _sha
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -69,6 +73,16 @@ class _ProductionRolloverReadApi(_ProductionHistoryReadApi):
     """Only the GET paths needed for the existing inventory/history producers."""
 
     def _allowed(self, suffix: str, query: dict[str, str] | None) -> bool:
+        if suffix == "issues/comments":
+            return (
+                type(query) is dict
+                and set(query) == {"sort", "direction", "per_page", "page"}
+                and query["sort"] == "created"
+                and query["direction"] == "asc"
+                and query["per_page"] == "100"
+                and query["page"]
+                in {str(n) for n in range(1, _MAX_BULK_COMMENT_PAGES + 1)}
+            )
         if super()._allowed(suffix, query):
             return True
         if not _allowed_read(suffix, query):
@@ -120,7 +134,12 @@ class _ProductionRolloverReadApi(_ProductionHistoryReadApi):
             raise ValueError(
                 "production rollover preview permits only exact native GET"
             )
-        if suffix in ("branches", "pulls", "issues") or _COMMENTS.fullmatch(suffix):
+        if suffix in (
+            "branches",
+            "pulls",
+            "issues",
+            "issues/comments",
+        ) or _COMMENTS.fullmatch(suffix):
             result = self._read_response(suffix, query=query)
             if type(result) is not list or len(result) > 100:
                 raise ValueError("production rollover roster page malformed")
@@ -379,7 +398,10 @@ def preview_production_expired_rollover(
 
     def inventory() -> dict[str, Any]:
         return build_inventory(
-            _Inventory(api), include_closed_issues=True, include_workflow_refs=True
+            _Inventory(api),
+            include_closed_issues=True,
+            include_workflow_refs=True,
+            bulk_comments=True,
         )
 
     def census() -> tuple[dict[str, Any], ...]:

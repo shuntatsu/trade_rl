@@ -513,7 +513,10 @@ class _WriterApi(_ProductionRolloverReadApi):
     def inventory(self) -> dict[str, Any]:
         self.identity()
         result = build_inventory(
-            _Inventory(self), include_closed_issues=True, include_workflow_refs=True
+            _Inventory(self),
+            include_closed_issues=True,
+            include_workflow_refs=True,
+            bulk_comments=True,
         )
         self.identity()
         return result

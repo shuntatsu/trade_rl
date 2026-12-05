@@ -354,6 +354,20 @@ def _is_link(path: str, info: os.stat_result) -> bool:
     return os.path.islink(path) or os.path.isjunction(path)
 
 
+def _validated_scope(repo_root: Path) -> Path:
+    """Refuse a scope redirected through a symlink or reparse point."""
+    scope = repo_root
+    for component in SCOPE_PARTS:
+        scope = scope / component
+        try:
+            info = scope.lstat()
+        except FileNotFoundError:
+            break
+        if _is_link(str(scope), info) or not stat.S_ISDIR(info.st_mode):
+            raise WorktreeHygieneError(f"unsafe worktree scope: {scope}")
+    return repo_root.joinpath(*SCOPE_PARTS)
+
+
 def _scan_tree(worktree: Path) -> _Scan:
     """Walk the whole worktree (ignored dirs included, root ``.git`` excluded).
 
@@ -499,7 +513,7 @@ def plan_worktrees(
     allow_ignored_data: bool = False,
     now: float | None = None,
 ) -> list[WorktreeDecision]:
-    scope_dir = repo_root.joinpath(*SCOPE_PARTS)
+    scope_dir = _validated_scope(repo_root)
     pr_by_sha = {pull.head_sha: pull for pull in open_pulls}
     pr_by_branch = {pull.branch: pull for pull in open_pulls}
     clock = time.time() if now is None else now
@@ -528,6 +542,7 @@ def _recheck(
     repo_root: Path, planned: Worktree, *, allow_ignored_data: bool
 ) -> tuple[str, str] | None:
     """Return a ``(reason, detail)`` keep verdict, or None if still removable."""
+    scope = _validated_scope(repo_root)
     registered = list_worktrees(repo_root)
     entry = next(
         (
@@ -547,7 +562,7 @@ def _recheck(
         return "recheck-branch-changed", "checkout branch or detached state changed"
     if _is_link(os.fspath(planned.path), os.lstat(planned.path)):
         return "recheck-contains-link", f"symlink/junction at {planned.path}"
-    if not _is_within(planned.path, repo_root.joinpath(*SCOPE_PARTS)):
+    if not _is_within(planned.path, scope):
         return "recheck-outside-scope", "worktree path no longer inside cleanup scope"
     operation = _operation_in_progress(planned.path)
     if operation:
@@ -605,7 +620,7 @@ def leftover_probes(
     repo_root: Path, decisions: Sequence[WorktreeDecision]
 ) -> list[Path]:
     """Probe directories left by an earlier failed restore, next to in-scope worktrees."""
-    scope = repo_root.joinpath(*SCOPE_PARTS)
+    scope = _validated_scope(repo_root)
     parents = {scope}
     parents.update(
         item.worktree.path.parent

@@ -3,8 +3,8 @@
 Default mode is a read-only plan.  ``--apply`` removes only worktrees that are
 classified ``REMOVABLE``: clean (ignored regenerable caches excepted), merged
 into ``origin/main``, not an open PR head or branch, not locked, not
-mid-operation, free of nested worktrees, symlinks/junctions and non-cache
-ignored data, and idle.
+mid-operation, free of nested worktrees, symlinks/junctions, special files
+and non-cache ignored data, and idle.
 The tool never forces a removal, never deletes remote branches and never
 touches the stash.  Missing worktree registrations and their detached HEAD
 metadata are kept; the tool never runs repository-wide worktree pruning.
@@ -23,7 +23,9 @@ worktree, ``--apply`` refuses to start (exit 2); the read-only plan still works.
 
 Limits (heuristics, not guarantees): only a git lock, the worktree the tool
 runs in, and the idle window identify live sessions; on Windows a rename probe
-additionally detects open handles.  Other sessions are not detected.
+additionally detects open handles.  Other sessions are not detected.  The
+final checks and git removal are not atomic: a noncooperating writer can
+change entries after recheck; quiesce writers before removal.
 """
 
 from __future__ import annotations
@@ -171,7 +173,9 @@ def parse_worktree_list(text: str) -> list[Worktree]:
         head = fields.get("HEAD")
         worktrees.append(
             Worktree(
-                path=Path(os.path.realpath(fields["worktree"])),
+                # Preserve the registered lexical path for lstat and removal;
+                # realpath is only for identity/containment checks.
+                path=Path(os.path.abspath(fields["worktree"])),
                 head=head if head is not None and _SHA.fullmatch(head) else None,
                 branch=branch,
                 locked="locked" in fields,
@@ -334,6 +338,7 @@ def _operation_in_progress(worktree: Path) -> str | None:
 class _Scan:
     nested: Path | None  # first nested .git (file or directory)
     link: Path | None  # first symlink / junction / reparse point
+    nonregular: Path | None  # first entry other than a regular file or directory
     newest: float | None  # newest mtime of any file or directory
 
 
@@ -352,7 +357,8 @@ def _is_link(path: str, info: os.stat_result) -> bool:
 def _scan_tree(worktree: Path) -> _Scan:
     """Walk the whole worktree (ignored dirs included, root ``.git`` excluded).
 
-    Stops at the first nested ``.git`` or link so a KEEP verdict is cheap.  Links
+    Stops at the first nested ``.git``, link or special file.  Git status can omit
+    FIFOs and sockets even outside ignored caches.  Links
     are detected with ``lstat`` and never descended into: Git for Windows follows
     junctions during ``git worktree remove`` and would delete their targets.
     """
@@ -360,7 +366,14 @@ def _scan_tree(worktree: Path) -> _Scan:
     def fail(error: OSError) -> None:
         raise error
 
-    newest: float | None = None
+    # os.walk follows a symlink passed as its starting directory even when
+    # followlinks is false. Check the lexical root before any descent.
+    root_info = os.lstat(worktree)
+    if _is_link(os.fspath(worktree), root_info):
+        return _Scan(None, worktree, None, None)
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise NotADirectoryError(f"worktree root is not a directory: {worktree}")
+    newest: float | None = root_info.st_mtime
     root = _norm(worktree)
     for dirpath, dirnames, filenames in os.walk(worktree, onerror=fail):
         names = [*dirnames, *filenames]
@@ -368,15 +381,17 @@ def _scan_tree(worktree: Path) -> _Scan:
             names = [name for name in names if name != ".git"]
             dirnames[:] = [name for name in dirnames if name != ".git"]
         elif ".git" in names:
-            return _Scan(Path(dirpath) / ".git", None, newest)
+            return _Scan(Path(dirpath) / ".git", None, None, newest)
         for entry in (".", *names):
             path = os.path.join(dirpath, entry)
             info = os.lstat(path)
             if entry != "." and _is_link(path, info):
-                return _Scan(None, Path(path), newest)
+                return _Scan(None, Path(path), None, newest)
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                return _Scan(None, None, Path(path), newest)
             if newest is None or info.st_mtime > newest:
                 newest = info.st_mtime
-    return _Scan(None, None, newest)
+    return _Scan(None, None, None, newest)
 
 
 def _registered_nested(
@@ -418,6 +433,11 @@ def _classify(
     if worktree.head is None:
         return "head-unreadable", "no HEAD commit reported"
     try:
+        if _is_link(os.fspath(worktree.path), os.lstat(worktree.path)):
+            return "contains-link", f"symlink/junction/reparse point at {worktree.path}"
+    except OSError as exc:
+        return "scan-failed", str(exc)
+    try:
         operation = _operation_in_progress(worktree.path)
         status = _status(worktree.path)
     except WorktreeHygieneError as exc:
@@ -454,6 +474,11 @@ def _classify(
         return "contains-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "contains-link", f"symlink/junction/reparse point at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
     newest = scan.newest
     if newest is not None and now - newest < min_idle_seconds:
         idle_hours = max(now - newest, 0.0) / 3600.0
@@ -520,6 +545,10 @@ def _recheck(
         return "recheck-head-changed", f"HEAD moved to {entry.head}"
     if entry.branch != planned.branch:
         return "recheck-branch-changed", "checkout branch or detached state changed"
+    if _is_link(os.fspath(planned.path), os.lstat(planned.path)):
+        return "recheck-contains-link", f"symlink/junction at {planned.path}"
+    if not _is_within(planned.path, repo_root.joinpath(*SCOPE_PARTS)):
+        return "recheck-outside-scope", "worktree path no longer inside cleanup scope"
     operation = _operation_in_progress(planned.path)
     if operation:
         return "recheck-operation-in-progress", f"git state present: {operation}"
@@ -537,6 +566,11 @@ def _recheck(
         return "recheck-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "recheck-contains-link", f"symlink/junction at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "recheck-contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
     return None
 
 

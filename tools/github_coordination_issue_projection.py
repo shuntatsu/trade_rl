@@ -107,8 +107,9 @@ def _issue_state(
 
 
 def _comment_rows(
-    api: IssueReadApi, *, issue_number: int, total: int
+    api: IssueReadApi, *, issue_number: int, repository_url: str, total: int
 ) -> tuple[tuple[int, int, str, str], ...]:
+    expected_issue_url = f"{repository_url}/issues/{issue_number}"
     rows: list[tuple[int, int, str, str]] = []
     seen: set[int] = set()
     # A full final page cannot establish exhaustion; require an empty successor.
@@ -123,6 +124,13 @@ def _comment_rows(
             raise ValueError("Issue comments pagination is incomplete")
         for item in raw:
             comment = _object(item, "Issue comment")
+            issue_url = comment.get("issue_url")
+            if (
+                type(issue_url) is not str
+                or not issue_url.isascii()
+                or issue_url.casefold() != expected_issue_url.casefold()
+            ):
+                raise ValueError("Issue comment Issue identity differs")
             comment_id = _positive_id(comment.get("id"), "comment id")
             if comment_id in seen:
                 raise ValueError("Issue comments contain duplicate IDs")
@@ -152,11 +160,21 @@ def _stable_issue_comments(
 ]:
     """Stable bounded roster, including a verified empty Issue."""
     initial = _issue_state(api, projection)
-    first = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
+    first = _comment_rows(
+        api,
+        issue_number=projection.issue_number,
+        repository_url=initial[3],
+        total=initial[5],
+    )
     middle = _issue_state(api, projection)
     if middle != initial:
         raise ValueError("Issue changed during projection readback")
-    second = _comment_rows(api, issue_number=projection.issue_number, total=initial[5])
+    second = _comment_rows(
+        api,
+        issue_number=projection.issue_number,
+        repository_url=initial[3],
+        total=initial[5],
+    )
     final = _issue_state(api, projection)
     if final != initial:
         raise ValueError("Issue changed during projection readback")

@@ -56,6 +56,10 @@ from tools.github_workflow_ref_guard import (
 
 _ZERO = "0" * 40
 _MAX_JOURNAL = 1024 * 1024
+_PREPARED_ARCHIVE_PREFIX = "abandoned-prepared-rollover-"
+_PREPARED_ARCHIVE = re.compile(
+    r"abandoned-prepared-rollover-([0-9a-f]{40})-([0-9a-f]{64})\.jsonl"
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STAGES = (
     "PREPARED",
@@ -528,6 +532,7 @@ def _read_journal(
     *,
     expected: dict[str, Any] | None,
     schema: str = "disposable_expired_rollover_intent_v1",
+    archived_prepared: bool = False,
 ) -> tuple[list[dict[str, Any]], str, tuple[int, ...]]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
@@ -575,11 +580,26 @@ def _read_journal(
         ):
             raise ValueError("rollover journal stages or canonical bytes differ")
         intent = rows[0]["intent"]
+        digest = hashlib.sha256(raw).hexdigest()
+        if type(intent) is not dict:
+            raise ValueError("rollover journal intent differs")
+        before = _sha(intent.get("before_oid"), "journal before OID")
+        expected_name = f"rollover-{before}.jsonl"
+        if archived_prepared:
+            expected_name = f"{_PREPARED_ARCHIVE_PREFIX}{before}-{digest}.jsonl"
+            if (
+                schema != "cooperative_expired_rollover_intent_v1"
+                or len(rows) != 1
+                or intent.get("repository") != REPOSITORY
+                or intent.get("registry_ref") != REGISTRY_REF
+            ):
+                raise ValueError(
+                    "abandoned journal must be an exact production PREPARED record"
+                )
+            _sha(intent.get("candidate_oid"), "abandoned candidate OID")
         if (
-            type(intent) is not dict
-            or intent.get("schema") != schema
-            or name
-            != f"rollover-{_sha(intent.get('before_oid'), 'journal before OID')}.jsonl"
+            intent.get("schema") != schema
+            or name != expected_name
             or (
                 expected is not None
                 and _canonical_record(intent) != _canonical_record(expected)
@@ -616,6 +636,20 @@ def _read_journal(
 
 _OriginalJournal = tuple[list[dict[str, Any]], str, tuple[int, ...]]
 _ProjectionJournal = tuple[list[dict[str, Any]], str]
+
+
+def _read_prepared_archives(
+    directory: int, *, schema: str
+) -> dict[str, _OriginalJournal]:
+    result = {}
+    for name in sorted(os.listdir(directory)):
+        if name.startswith(_PREPARED_ARCHIVE_PREFIX):
+            if _PREPARED_ARCHIVE.fullmatch(name) is None:
+                raise ValueError("abandoned PREPARED archive name differs")
+            result[name] = _read_journal(
+                directory, name, expected=None, schema=schema, archived_prepared=True
+            )
+    return result
 
 
 @dataclass(frozen=True)
@@ -670,6 +704,7 @@ def _require_no_prior_intent(
 ) -> dict[str, _PriorResolution]:
     # One unresolved rollover per dedicated repository journal directory.
     # A different candidate or expected OID must not bypass uncertainty.
+    _read_prepared_archives(directory, schema=schema)
     filenames = set(os.listdir(directory))
     if name in filenames:
         raise FileExistsError("rollover journal exists; inspect without retry")
@@ -826,8 +861,16 @@ def _execute_journaled_rollover(
         resolved_prior = _require_no_prior_intent(
             directory, name, schema=schema, verify_resolved_prior=verify_resolved_prior
         )
+        abandoned = _read_prepared_archives(directory, schema=schema)
+        if any(
+            rows[0]["intent"]["candidate_oid"] == candidate
+            for rows, _, _ in abandoned.values()
+        ):
+            raise ValueError("abandoned PREPARED proposal cannot be replayed")
         require_before()
         _require_resolved_prior_unchanged(directory, resolved_prior, schema=schema)
+        if _read_prepared_archives(directory, schema=schema) != abandoned:
+            raise ValueError("abandoned PREPARED archives changed")
         timing = preview.after_projection.lease_timing
         assert timing is not None
         if (
@@ -881,6 +924,8 @@ def _execute_journaled_rollover(
                 )
 
             def check_journal() -> None:
+                if _read_prepared_archives(directory, schema=schema) != abandoned:
+                    raise ValueError("abandoned PREPARED archives changed")
                 _require_resolved_prior_unchanged(
                     directory, resolved_prior, schema=schema
                 )

@@ -318,6 +318,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         if self._count > _MAX_REQUESTS:
             raise RuntimeError("production writer observation request bound exceeded")
 
+    def _retry_get_budget(self) -> bool:
+        if not super()._retry_get_budget():
+            return False
+        self._budget()
+        return True
+
     def _read_response(
         self,
         suffix: str,
@@ -569,6 +575,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         budget = self._budget
 
         class _CountedHistoryReader(_ProductionHistoryReadApi):
+            def _retry_get_budget(self) -> bool:
+                if not super()._retry_get_budget():
+                    return False
+                budget()
+                return True
+
             def _read_response(
                 self,
                 suffix: str,

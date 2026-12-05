@@ -449,6 +449,7 @@ def _require_other_resolved(
 ) -> None:
     """Reject orphaned or unrelated unresolved journals under the shared lock."""
     tx._require_paired_readbacks(directory)
+    tx._read_prepared_archives(directory, schema=core._SCHEMA)
     files = set(os.listdir(directory))
     target = f"rollover-{pins['before_oid']}.jsonl"
     for name in sorted(files):

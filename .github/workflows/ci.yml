@@ -94,6 +94,8 @@ jobs:
             tests/tools/test_github_coordination_workflow_history.py \
             tests/tools/test_github_coordination_production_workflow_history.py \
             tests/tools/test_production_conditional_reads.py \
+            tests/tools/test_rollover_transient_get.py \
+            tests/tools/test_rollover_prepared_archive.py \
             tests/tools/test_rollover_conditional_capacity.py \
             tests/tools/test_github_coordination_production_rollover_preview.py \
             tests/tools/test_github_coordination_lease_history.py \

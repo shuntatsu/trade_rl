@@ -1309,3 +1309,124 @@ def test_reviewed_chain_route_scope_and_immutable_evidence_pins(
         api.require_reviewed_implementation(wire.main, implementation)
     assert not calls and not wire.writes and not list(directory.iterdir())
     assert not api._implementation_observed
+
+
+@pytest.mark.parametrize("retained_count", [0, 1])
+def test_optional_historical_archives_do_not_block_current_task_rollover(
+    env, retained_count
+):
+    wire, directory = env
+    evidence = deepcopy(wire.evidence)
+    # The currently visible Task/registry/ref/PR/workflow evidence and the
+    # source review are mandatory. Global deleted/expired history is not.
+    evidence["archive"] = evidence["archive"][:retained_count]
+    required = {evidence["conflict_review"]["sha256"]} | {
+        row["sha256"] for row in evidence["archive"]
+    }
+    files = {k: v for k, v in wire.archive.items() if k in required}
+    wire.set_evidence(evidence)
+    result = wire.execute(directory, evidence_files=files)
+    assert result["registry_persisted"] is True
+    assert result["projection_published"] is True
+    assert result["historical_roster_machine_verified"] is False
+    assert result["cleanup_authorized"] is False
+    assert result["worker_execution_authorized"] is False
+    assert [x[0] for x in wire.writes] == ["refs", "projection"]
+    assert wire.oid("rev-parse", "refs/heads/" + BRANCH) == wire.old
+    recovered = wire.recover(directory)
+    assert recovered["state"] == "AFTER_OBSERVED_UNATTRIBUTED"
+    assert recovered["retry_authorized"] is False
+
+
+def test_bounded_manifest_cannot_waive_material_conflict_or_review_bytes(env):
+    wire, directory = env
+    evidence = deepcopy(wire.evidence)
+    evidence["archive"] = []
+    review = evidence["conflict_review"]["sha256"]
+    files = {review: wire.archive[review]}
+    evidence["unresolved"] = ["current Task contract mismatch"]
+    wire.set_evidence(evidence)
+    with pytest.raises(ValueError, match="unresolved material evidence"):
+        wire.execute(directory, evidence_files=files)
+    evidence["unresolved"] = []
+    wire.set_evidence(evidence)
+    with pytest.raises(ValueError, match="exact archive and review evidence files"):
+        wire.execute(directory, evidence_files={})
+    assert wire.writes == []
+    assert not list(directory.iterdir())
+
+
+def test_legacy_full_archive_manifest_is_recovery_only(env):
+    wire, directory = env
+    evidence = deepcopy(wire.evidence)
+    evidence["schema"] = core._LEGACY_EVIDENCE_SCHEMA
+    evidence["owner_statement"] = core._LEGACY_OWNER_STATEMENT
+    wire.set_evidence(evidence)
+    with pytest.raises(ValueError, match="statement differs"):
+        wire.execute(directory)
+    assert wire.writes == []
+    assert not list(directory.iterdir())
+    decoded, digests = core._decode_manifest(
+        wire.raw_evidence,
+        preview=wire.plan,
+        candidate_oid=wire.candidate,
+        allow_legacy=True,
+    )
+    assert decoded == evidence and digests == set(wire.archive)
+    legacy_body = core._render_owner_rollover_authorization(
+        wire.plan,
+        wire.candidate,
+        wire.evidence_digest,
+        schema=core._LEGACY_EVIDENCE_SCHEMA,
+    )
+    assert legacy_body.startswith(
+        "<!-- cooperative-rollover-owner-authorization-v1 -->\n"
+    )
+    assert core._LEGACY_OWNER_STATEMENT in legacy_body
+    evidence["archive"] = []
+    with pytest.raises(ValueError, match="historical archive roster"):
+        core._decode_manifest(
+            tx._canonical_record(evidence),
+            preview=wire.plan,
+            candidate_oid=wire.candidate,
+            allow_legacy=True,
+        )
+
+
+def test_recovery_of_legacy_full_archive_journal_keeps_original_approval_hash(env):
+    wire, directory = env
+    wire.write_fault = "ref-ack-loss"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    # Reconstruct the former manifest/body pair in an isolated synthetic
+    # journal, including the exact old v1 approval marker and statement.
+    evidence = deepcopy(wire.evidence)
+    evidence["schema"] = core._LEGACY_EVIDENCE_SCHEMA
+    evidence["owner_statement"] = core._LEGACY_OWNER_STATEMENT
+    legacy_digest = hashlib.sha256(tx._canonical_record(evidence)).hexdigest()
+    old_body = core._render_owner_rollover_authorization(
+        wire.plan, wire.candidate, legacy_digest, schema=core._LEGACY_EVIDENCE_SCHEMA
+    )
+    for row in rows:
+        auth = row["intent"]["owner_authorization"]
+        auth["evidence_manifest"] = evidence
+        auth["evidence_sha256"] = legacy_digest
+        auth["owner_body_sha256"] = hashlib.sha256(old_body.encode()).hexdigest()
+    raw = b"".join(tx._canonical_record(row) + b"\n" for row in rows)
+    path.write_bytes(raw)
+    result = core.recover_cooperative_rollover(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        expected_before_oid=wire.registry_oid,
+        expected_candidate_oid=wire.candidate,
+        expected_evidence_sha256=legacy_digest,
+        journal_directory=directory,
+    )
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["journal_stage"] == "REF-DISPATCH-INTENT"
+    assert result["retry_authorized"] is False
+    assert path.read_bytes() == raw
+    assert [x[0] for x in wire.writes] == ["refs"]

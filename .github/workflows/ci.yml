@@ -101,6 +101,8 @@ jobs:
             tests/tools/test_github_coordination_cooperative_rollover.py::test_partial_reconciliation_observes_later_main_without_rewriting_intent \
             tests/tools/test_github_coordination_partial_reconciliation.py::test_expired_projection_repair_only_and_durable_receipt \
             tests/tools/test_github_coordination_partial_reconciliation.py::test_repair_ack_loss_never_resends \
+            tests/tools/test_reconciliation_late_drift.py \
+            tests/tools/test_next_epoch_independent.py::test_repair_then_fresh_epoch_three_native_git \
             tests/tools/test_github_coordination_rollover_transaction.py::test_native_transaction_ref_and_issue_exactly_once \
             tests/tools/test_github_coordination_rollover_transaction.py::test_recovery_reconstructs_from_journal_after_lease_expires \
             tests/tools/test_github_coordination_rollover_http.py::test_wire_transaction_and_independent_recovery \

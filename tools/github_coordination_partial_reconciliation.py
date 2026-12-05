@@ -246,8 +246,7 @@ class _ReconciliationApi(_WriterApi):
                 raise ValueError("projection reconciliation is not owner-authorized")
             _check_state(self, preview, self._repair_pins, published=False)
             self.require_owner_acceptance(self._owner_comment, self._authorization_body)
-            _require_refs(self, preview, self._repair_pins)
-            self.require_expired(preview)
+            _check_state(self, preview, self._repair_pins, published=False)
             check_journal()
             self._repair_target = preview
             self._repair_attempted = True
@@ -414,8 +413,7 @@ def _observe_material(
     }
     if expected != api._observed_new_ci:
         raise ValueError("reconciliation initial CI and full history differ")
-    _require_refs(api, preview, pins)
-    api.require_expired(preview)
+    _check_state(api, preview, pins, published=published)
     timing = preview.after_projection.lease_timing
     assert timing is not None
     return {
@@ -676,6 +674,7 @@ def execute_partial_projection_reconciliation(
             if tx._canonical_record(fresh) != tx._canonical_record(manifest["binding"]):
                 raise ValueError("reconciliation fresh material evidence differs")
             api.require_owner_acceptance(comment, body)
+            _check_state(api, preview, pins, published=published)
             _require_original(directory, journal_directory, identity, pins, first)
 
         observe(False)

@@ -1302,3 +1302,47 @@ def test_scan_tree_rejects_device_modes(
         scan = wh._scan_tree(tmp_path)
     assert scan.nonregular == path
     assert scan.link is None and scan.nested is None
+
+
+@pytest.mark.parametrize("linked_component", [".claude", "worktrees"])
+def test_linked_scope_never_retires_external_worktree(
+    env: Env, linked_component: str
+) -> None:
+    outside = env.root / "external"
+    outside.mkdir()
+    parent = outside
+    if linked_component == ".claude":
+        parent = outside / "worktrees"
+        parent.mkdir()
+    wt = env.add("external-wt", parent=parent)
+    env.age(wt)
+    link = env.repo / ".claude" if linked_component == ".claude" else env.scope
+    make_dir_link(link, outside)
+
+    assert env.run("--apply") == 2
+    assert wt.is_dir()
+    assert env.exists(wt)
+
+
+def test_scope_redirected_after_plan_is_refused(env: Env) -> None:
+    wt = env.add("late-scope")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert {d.worktree.path.name: d.action for d in decisions}[
+        "late-scope"
+    ] == wh.REMOVABLE
+    outside = env.root / "external"
+    env.scope.rename(outside)
+    make_dir_link(env.scope, outside)
+
+    results = wh.apply_removals(env.repo, decisions)
+
+    assert len(results) == 1
+    assert results[0].outcome == "failed"
+    assert "unsafe worktree scope" in results[0].detail
+    assert (outside / wt.name / "README.md").read_text(encoding="utf-8") == "hello\n"

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
+import stat
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Sequence, cast
+from typing import Callable, Iterator, Sequence, cast
 
 import pytest
 
@@ -1038,3 +1041,385 @@ def test_ignored_data_short_circuits_before_tree_walk(
 
     monkeypatch.setattr(wh, "_scan_tree", forbidden)
     assert reasons(plan(env, capsys))["data"] == "ignored-data"
+
+
+@pytest.mark.parametrize(
+    "name,is_directory", [(".pytest_cache", False), ("archive.pyc", True)]
+)
+def test_ignored_cache_name_requires_matching_entry_type(
+    env: Env, capsys: pytest.CaptureFixture[str], name: str, is_directory: bool
+) -> None:
+    wt = env.add("misnamed-cache")
+    exclude = env.repo / ".git" / "info" / "exclude"
+    with exclude.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n{name}\n")
+    entry = wt / name
+    if is_directory:
+        entry.mkdir()
+        entry = entry / "precious.txt"
+    entry.write_bytes(b"irreplaceable test data")
+    env.age(wt)
+    status = git(
+        wt, "status", "--porcelain", "--ignored=matching", "--untracked-files=all"
+    )
+    assert status == f"!! {name}" + ("/" if is_directory else "")
+    reason = reasons(plan(env, capsys))["misnamed-cache"]
+    assert env.run("--apply") == 0
+    assert entry.is_file(), "non-cache data was removed"
+    assert entry.read_bytes() == b"irreplaceable test data"
+    assert reason == "ignored-data"
+
+
+def test_regular_ignored_bytecode_file_is_still_removable(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt = env.add("bytecode")
+    exclude = env.repo / ".git" / "info" / "exclude"
+    with exclude.open("a", encoding="utf-8") as stream:
+        stream.write("\n*.pyc\n")
+    (wt / "module.pyc").write_bytes(b"\0")
+    env.age(wt)
+    assert reasons(plan(env, capsys))["bytecode"] == "removable"
+    assert env.run("--apply") == 0
+    assert not wt.exists()
+
+
+@contextmanager
+def _nonregular(
+    path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    if kind == "fifo":
+        os.mkfifo(path)
+        yield
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as endpoint:
+            # Relative bind avoids the platform's short sockaddr_un path limit.
+            with monkeypatch.context() as scoped:
+                scoped.chdir(path.parent)
+                endpoint.bind(path.name)
+            yield
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX FIFO and Unix socket")
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("allow_ignored_data", [False, True])
+def test_nonregular_entries_are_kept(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    cached: bool,
+    allow_ignored_data: bool,
+) -> None:
+    wt = env.add("special")
+    parent = wt
+    if cached:
+        parent = wt / ".pytest_cache"
+        parent.mkdir()
+        (parent / "normal").write_bytes(b"regenerable cache")
+    entry = parent / "endpoint"
+    args = ["--allow-ignored-data"] if allow_ignored_data else []
+    with _nonregular(entry, kind, monkeypatch):
+        env.age(wt)
+        # Real Git omits special entries, including those inside an ignored cache.
+        assert git(
+            wt, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"
+        ) == ("!! .pytest_cache/" if cached else "")
+        payload = plan(env, capsys, *args)
+        assert reasons(payload)["special"] == "contains-nonregular"
+        applied = plan(env, capsys, "--apply", *args)
+        assert reasons(applied)["special"] == "contains-nonregular"
+        assert env.exists(wt)
+        mode = entry.lstat().st_mode
+        assert stat.S_ISFIFO(mode) if kind == "fifo" else stat.S_ISSOCK(mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX FIFO and Unix socket")
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("allow_ignored_data", [False, True])
+def test_nonregular_entries_appearing_after_plan_are_kept(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    cached: bool,
+    allow_ignored_data: bool,
+) -> None:
+    wt = env.add("late-special")
+    parent = wt
+    if cached:
+        parent = wt / ".pytest_cache"
+        parent.mkdir()
+        (parent / "normal").write_bytes(b"regenerable cache")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+        allow_ignored_data=allow_ignored_data,
+    )
+    decision = next(item for item in decisions if item.worktree.path == wt)
+    assert decision.action == wh.REMOVABLE
+    entry = parent / "endpoint"
+    with _nonregular(entry, kind, monkeypatch):
+        # No dirty or ignored-data guard may mask the recheck under test.
+        assert git(
+            wt, "status", "--porcelain", "--untracked-files=all", "--ignored=matching"
+        ) == ("!! .pytest_cache/" if cached else "")
+        results = wh.apply_removals(
+            env.repo, [decision], allow_ignored_data=allow_ignored_data
+        )
+        assert len(results) == 1
+        assert results[0].outcome == "kept"
+        assert results[0].reason == "recheck-contains-nonregular"
+        assert env.exists(wt)
+        mode = entry.lstat().st_mode
+        assert stat.S_ISFIFO(mode) if kind == "fifo" else stat.S_ISSOCK(mode)
+
+
+def test_scan_tree_does_not_descend_root_link(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    victim = _victim(env)
+    link = env.root / "scan-root-link"
+    make_dir_link(link, victim)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("root link must be rejected before tree traversal")
+
+    monkeypatch.setattr(wh.os, "walk", forbidden)
+    found = wh._scan_tree(link)
+    assert found.link == link
+    assert found.nested is None and found.nonregular is None
+
+
+def test_registered_root_link_is_not_resolved_away(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt = env.add("root-link")
+    env.age(wt)
+    moved = env.scope / "relocated"
+    wt.rename(moved)
+    make_dir_link(wt, moved)
+    assert f"worktree {wt}" in git(env.repo, "worktree", "list", "--porcelain")
+    # The original lexical path, not its target, is the registered checkout.
+    assert any(item.path == wt for item in wh.list_worktrees(env.repo))
+    assert reasons(plan(env, capsys))["root-link"] == "contains-link"
+    assert reasons(plan(env, capsys, "--apply"))["root-link"] == "contains-link"
+    assert wh._is_link(str(wt), os.lstat(wt))
+    assert (moved / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_root_link_appearing_after_plan_is_kept(env: Env) -> None:
+    wt = env.add("late-root-link")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    decision = next(item for item in decisions if item.worktree.path == wt)
+    assert decision.action == wh.REMOVABLE
+    moved = env.scope / "relocated"
+    wt.rename(moved)
+    make_dir_link(wt, moved)
+    (result,) = wh.apply_removals(env.repo, [decision])
+    assert result.outcome == "kept"
+    assert result.reason == "recheck-contains-link"
+    assert wh._is_link(str(wt), os.lstat(wt))
+    assert (moved / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+@pytest.mark.parametrize("recheck", [False, True])
+def test_vanishing_entry_fails_closed(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recheck: bool,
+) -> None:
+    wt = env.add("vanishing")
+    cache = wt / ".pytest_cache"
+    cache.mkdir()
+    sentinel = cache / "sentinel"
+    sentinel.write_bytes(b"keep")
+    entry = cache / "transient"
+    entry.write_bytes(b"transient")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    decision = next(item for item in decisions if item.worktree.path == wt)
+    assert decision.action == wh.REMOVABLE
+    real_lstat = os.lstat
+    vanished = False
+
+    def vanish(path, *args, **kwargs):
+        nonlocal vanished
+        if not vanished and os.fspath(path) == str(entry):
+            entry.unlink()
+            vanished = True
+        return real_lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(wh.os, "lstat", vanish)
+        if recheck:
+            (result,) = wh.apply_removals(env.repo, [decision])
+            assert (result.outcome, result.reason) == ("failed", "error")
+        else:
+            assert reasons(plan(env, capsys))["vanishing"] == "scan-failed"
+    assert vanished and not entry.exists()
+    assert sentinel.read_bytes() == b"keep"
+    assert env.exists(wt)
+
+
+@pytest.mark.parametrize("mode", [stat.S_IFCHR, stat.S_IFBLK])
+def test_scan_tree_rejects_device_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    path = tmp_path / "device"
+    path.write_bytes(b"placeholder")
+    real_lstat = os.lstat
+
+    def device(path_arg, *args, **kwargs):
+        info = real_lstat(path_arg, *args, **kwargs)
+        if os.fspath(path_arg) == str(path):
+            return SimpleNamespace(
+                st_mode=mode | 0o600,
+                st_mtime=info.st_mtime,
+                st_file_attributes=0,
+                st_reparse_tag=0,
+            )
+        return info
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(wh.os, "lstat", device)
+        scan = wh._scan_tree(tmp_path)
+    assert scan.nonregular == path
+    assert scan.link is None and scan.nested is None
+
+
+@pytest.mark.parametrize("linked_component", [".claude", "worktrees"])
+def test_linked_scope_never_retires_external_worktree(
+    env: Env, linked_component: str
+) -> None:
+    outside = env.root / "external"
+    outside.mkdir()
+    parent = outside
+    if linked_component == ".claude":
+        parent = outside / "worktrees"
+        parent.mkdir()
+    wt = env.add("external-wt", parent=parent)
+    env.age(wt)
+    link = env.repo / ".claude" if linked_component == ".claude" else env.scope
+    make_dir_link(link, outside)
+
+    assert env.run("--apply") == 2
+    assert wt.is_dir()
+    assert env.exists(wt)
+
+
+def test_scope_redirected_after_plan_is_refused(env: Env) -> None:
+    wt = env.add("late-scope")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert {d.worktree.path.name: d.action for d in decisions}[
+        "late-scope"
+    ] == wh.REMOVABLE
+    outside = env.root / "external"
+    env.scope.rename(outside)
+    make_dir_link(env.scope, outside)
+
+    results = wh.apply_removals(env.repo, decisions)
+
+    assert len(results) == 1
+    assert results[0].outcome == "failed"
+    assert "unsafe worktree scope" in results[0].detail
+    assert (outside / wt.name / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_idle_cli_never_removes_fresh_worktree(
+    env: Env, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    wt = env.add("fresh-invalid-idle")
+    with pytest.raises(SystemExit) as caught:
+        env.run("--apply", f"--min-idle-hours={value}")
+    assert caught.value.code == 2
+    assert "finite" in capsys.readouterr().err
+    assert env.exists(wt)
+    assert (wt / "README.md").read_text(encoding="utf-8") == "hello\n"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), -1.0])
+def test_plan_rejects_invalid_idle_threshold(env: Env, value: float) -> None:
+    wt = env.add("fresh-plan-idle")
+    with pytest.raises(wh.WorktreeHygieneError, match="finite.*non-negative"):
+        wh.plan_worktrees(
+            env.repo,
+            env.repo,
+            open_pulls=[],
+            origin_main_sha=wh.resolve_origin_main(env.repo),
+            min_idle_hours=value,
+        )
+    assert env.exists(wt)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_plan_rejects_nonfinite_observation_clock(env: Env, value: float) -> None:
+    wt = env.add("fresh-plan-clock")
+    with pytest.raises(wh.WorktreeHygieneError, match="finite.*clock"):
+        wh.plan_worktrees(
+            env.repo,
+            env.repo,
+            open_pulls=[],
+            origin_main_sha=wh.resolve_origin_main(env.repo),
+            now=value,
+        )
+    assert env.exists(wt)
+
+
+@pytest.mark.parametrize(
+    "threshold, renewed_age, keep",
+    [(24.0, 0.0, True), (72.0, 48.0, True), (1.0, 2.0, False), (0.0, 0.0, False)],
+)
+def test_idle_window_is_rechecked_after_plan(
+    env: Env, threshold: float, renewed_age: float, keep: bool
+) -> None:
+    wt = env.add("late-cache")
+    cache = wt / "__pycache__"
+    cache.mkdir()
+    activity = cache / "m.pyc"
+    activity.write_bytes(b"old")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+        min_idle_hours=threshold,
+    )
+    assert next(d for d in decisions if d.worktree.path == wt).action == wh.REMOVABLE
+    activity.write_bytes(b"renewed")
+    stamp = time.time() - renewed_age * 3600.0
+    os.utime(activity, (stamp, stamp))
+    assert git(wt, "status", "--porcelain", "--ignored=matching") == "!! __pycache__/"
+    (result,) = wh.apply_removals(env.repo, decisions)
+    if keep:
+        assert result.outcome == "kept"
+        assert result.reason == "recheck-recently-modified"
+        assert activity.read_bytes() == b"renewed"
+        assert env.exists(wt)
+    else:
+        assert result.outcome == "removed"
+        assert not env.exists(wt)

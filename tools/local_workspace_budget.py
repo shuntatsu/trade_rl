@@ -1,4 +1,4 @@
-"""Observe local Git workspace counts, never authorize or perform cleanup."""
+"""Observe Git workspace counts for files-backed refs; never authorize cleanup."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +56,13 @@ def count_local_branches(raw: bytes) -> int:
         for ref in refs
     ):
         raise BudgetError("invalid or duplicate local branch")
+    names = set(refs)
+    for ref in refs:
+        parent = ref.rpartition(b"/")[0]
+        while parent.startswith(prefix):
+            if parent in names:
+                raise BudgetError("conflicting local branch namespace")
+            parent = parent.rpartition(b"/")[0]
     return len(refs)
 
 
@@ -95,6 +103,140 @@ def _read(args: Sequence[str], cwd: Path) -> bytes:
     return result.stdout
 
 
+def _registration_names(common_dir: Path) -> frozenset[str]:
+    directory = common_dir / "worktrees"
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            return frozenset()
+        if not stat.S_ISDIR(mode):
+            raise BudgetError("invalid worktree registration directory")
+        with os.scandir(directory) as entries:
+            names = set()
+            for entry in entries:
+                if entry.is_symlink():
+                    raise BudgetError("symlinked worktree registration")
+                if entry.is_dir(follow_symlinks=False):
+                    names.add(entry.name)
+            return frozenset(names)
+    except OSError as exc:
+        raise BudgetError("could not observe worktree registration directory") from exc
+
+
+def _common_dir(cwd: Path) -> Path:
+    raw = _read(("rev-parse", "--path-format=absolute", "--git-common-dir"), cwd)
+    if not raw.endswith(b"\n"):
+        raise BudgetError("invalid Git common directory")
+    common_dir = Path(os.fsdecode(raw[:-1]))
+    try:
+        valid = common_dir.is_absolute() and common_dir.is_dir()
+    except OSError as exc:
+        raise BudgetError("could not observe Git common directory") from exc
+    if not valid:
+        raise BudgetError("invalid Git common directory")
+    return common_dir
+
+
+def _read_worktrees(cwd: Path) -> bytes:
+    # Git can silently omit an administrative directory with a missing or
+    # empty gitdir file. The primary worktree plus every linked registration
+    # must be accounted for, even when Git reports success without diagnostics.
+    common_dir = _common_dir(cwd)
+    before = _registration_names(common_dir)
+    roster = _read(WORKTREES, cwd)
+    if before != _registration_names(common_dir):
+        raise BudgetError("worktree registrations changed during observation")
+    if count_worktrees(roster) != 1 + len(before):
+        raise BudgetError("incomplete worktree registration roster")
+    return roster
+
+
+def _loose_branch_names(common_dir: Path) -> frozenset[bytes]:
+    directory = common_dir / "refs" / "heads"
+    try:
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            return frozenset()
+        if not stat.S_ISDIR(mode):
+            raise BudgetError("invalid loose local branch directory")
+        names = set()
+        pending = [directory]
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif not entry.name.endswith(".lock"):
+                        names.add(
+                            b"refs/heads/"
+                            + os.fsencode(path.relative_to(directory).as_posix())
+                        )
+        return frozenset(names)
+    except OSError as exc:
+        raise BudgetError("could not observe loose local branch directory") from exc
+
+
+def _packed_branch_names(common_dir: Path) -> frozenset[bytes]:
+    # Git can silently omit records when packed-refs falsely claims sorted order.
+    path = common_dir / "packed-refs"
+    try:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return frozenset()
+        if not stat.S_ISREG(mode):
+            raise BudgetError("invalid packed local branch file")
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise BudgetError("could not observe packed local branches") from exc
+    if raw and not raw.endswith(b"\n"):
+        raise BudgetError("incomplete packed local branch file")
+    names: set[bytes] = set()
+    for row in raw.split(b"\n")[:-1]:
+        if row.startswith((b"#", b"^")):
+            continue
+        oid, separator, ref = row.partition(b" ")
+        if (
+            not separator
+            or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+            or not ref
+        ):
+            raise BudgetError("invalid packed ref record")
+        if ref.startswith(b"refs/heads/"):
+            if ref in names:
+                raise BudgetError("duplicate packed local branch")
+            names.add(ref)
+    return frozenset(names)
+
+
+def _read_branches(cwd: Path) -> bytes:
+    # for-each-ref silently omits dangling symbolic refs. For the files
+    # backend, every loose ref must appear in the roster (packed refs may
+    # add entries). Other storage backends lack this independent check.
+    storage = _read(
+        ("config", "--local", "--default", "files", "--get", "extensions.refStorage"),
+        cwd,
+    )
+    if storage != b"files\n":
+        raise BudgetError("unsupported local Git ref storage")
+    common_dir = _common_dir(cwd)
+    before = _loose_branch_names(common_dir)
+    packed_before = _packed_branch_names(common_dir)
+    roster = _read(BRANCHES, cwd)
+    if before != _loose_branch_names(common_dir):
+        raise BudgetError("loose local branches changed during observation")
+    if not before.issubset(roster.split(b"\n")):
+        raise BudgetError("incomplete loose local branch roster")
+    if packed_before != _packed_branch_names(common_dir):
+        raise BudgetError("packed local branches changed during observation")
+    if not packed_before.issubset(roster.split(b"\n")):
+        raise BudgetError("incomplete packed local branch roster")
+    return roster
+
+
 def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
@@ -106,7 +248,11 @@ def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
             key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
         ):
             raise BudgetError("Git repository environment overrides are not supported")
-        report = observe(lambda args: _read(args, start))
+        report = observe(
+            lambda args: (
+                _read_worktrees(start) if args == WORKTREES else _read_branches(start)
+            )
+        )
     except BudgetError as exc:
         print(f"local_workspace_budget: {exc}", file=sys.stderr)
         return 2

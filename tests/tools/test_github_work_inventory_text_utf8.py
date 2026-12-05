@@ -20,6 +20,8 @@ def _issue() -> dict[str, object]:
 
 
 class _CommentReader:
+    repository = "owner/repo"
+
     def __init__(self, row: dict[str, object]) -> None:
         self.row = row
 
@@ -31,6 +33,7 @@ class _CommentReader:
 def _comment() -> dict[str, object]:
     return {
         "id": 123,
+        "issue_url": "https://api.github.com/repos/owner/repo/issues/1057",
         "user": {"id": 456},
         "body": "normal",
         "updated_at": "2026-11-29T00:00:00Z",
@@ -51,7 +54,7 @@ def test_issue_identity_rejects_non_scalar_text(field: str, text: str) -> None:
 def test_comment_snapshot_rejects_non_scalar_text(field: str, text: str) -> None:
     row = _comment()
     row[field] = text
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="body or updated_at is malformed"):
         _comment_snapshot(_CommentReader(row), 1057, 1)  # type: ignore[arg-type]
 
 

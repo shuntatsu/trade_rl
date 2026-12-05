@@ -73,7 +73,7 @@ jobs:
         run: uv run mypy trade_rl
 
       - name: Repository tooling types
-        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
+        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
 
       - name: Coordination disposable CAS smoke
         run: |
@@ -90,6 +90,17 @@ jobs:
             tests/tools/test_github_coordination_cooperative_enrollment.py \
             tests/tools/test_github_coordination_cooperative_transaction.py \
             tests/tools/test_github_coordination_cooperative_projection.py \
+            tests/tools/test_github_coordination_rollover_source.py \
+            tests/tools/test_github_coordination_workflow_history.py \
+            tests/tools/test_github_coordination_production_workflow_history.py \
+            tests/tools/test_github_coordination_production_rollover_preview.py \
+            tests/tools/test_github_coordination_lease_history.py \
+            tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
+            tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
+            tests/tools/test_github_coordination_cooperative_rollover.py::test_optional_historical_archives_do_not_block_current_task_rollover \
+            tests/tools/test_github_coordination_rollover_transaction.py::test_native_transaction_ref_and_issue_exactly_once \
+            tests/tools/test_github_coordination_rollover_transaction.py::test_recovery_reconstructs_from_journal_after_lease_expires \
+            tests/tools/test_github_coordination_rollover_http.py::test_wire_transaction_and_independent_recovery \
             tests/tools/test_github_coordination_cas_native_boundary.py \
             tests/tools/test_agent_docs_context.py \
             tests/tools/test_docs_source_consistency.py \
@@ -214,7 +225,7 @@ jobs:
         run: uv run mypy trade_rl
 
       - name: Repository tooling types
-        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
+        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
 
       - name: Download completed shard receipts
         uses: actions/download-artifact@484a0b528fb4d7bd804637ccb632e47a0e638317
@@ -325,10 +336,10 @@ jobs:
           enable-cache: true
 
       - name: Install PPO runtime
-        run: uv sync --extra dev --extra train-sb3 --locked
+        run: uv sync --extra dev --extra train-sb3 --extra forecast-gbm --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_hyperliquid_partition_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/test_binance_credit_published.py tests/evaluation/test_multi_collateral_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_multi_collateral_study.py tests/evaluation/experiments/test_hyperliquid_partition_study.py tests/evaluation/experiments/test_hyperliquid_partition_experiment.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py tests/evaluation/experiments/test_multi_collateral_experiment.py --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_hyperliquid_partition_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/test_binance_credit_published.py tests/evaluation/test_multi_collateral_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_multi_collateral_study.py tests/evaluation/experiments/test_hyperliquid_partition_study.py tests/evaluation/experiments/test_hyperliquid_partition_experiment.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py tests/evaluation/experiments/test_multi_collateral_experiment.py tests/tools/test_m2_full_study_acceptance.py::test_real_full_study_publishes_and_reloads --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
 
       - name: Require actual dedicated PostgreSQL PPO tests
         shell: bash
@@ -435,6 +446,10 @@ jobs:
           assert len(dynamic_credit) == 1, "dynamic credit actual PPO test missing"
           assert not any(dynamic_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "dynamic credit actual PPO test did not pass"
           print("Dynamic credit PPO: passed, no skips")
+          m2 = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_m2_full_study_acceptance" and case.attrib.get("name") == "test_real_full_study_publishes_and_reloads"]
+          assert len(m2) == 1, "M2 full Study actual runtime test missing"
+          assert not any(m2[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "M2 full Study actual runtime did not pass"
+          print("M2 full Study: passed, no skips")
           PY
 
 

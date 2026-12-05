@@ -107,6 +107,7 @@ def _actual_inputs(
             return [
                 {
                     "id": 6600000001,
+                    "issue_url": f"https://api.github.com/repos/{REPOSITORY}/issues/{issue_number}",
                     "user": {"id": 148511409},
                     "body": render_status_comment(status),
                     "updated_at": "2026-11-02T11:50:00Z",

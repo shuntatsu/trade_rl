@@ -25,7 +25,6 @@ from tools.agent_repo.coordination.registry import (
     REGISTRY_V2,
     CoordinatorRegistry,
     parse_registry_bytes,
-    plan_registry_transition,
 )
 from tools.github_coordination_cooperative_bootstrap import (
     _REPO_URL,
@@ -36,13 +35,14 @@ from tools.github_coordination_cooperative_bootstrap import (
     REPOSITORY_NODE_ID,
     _BootstrapApi,
     _git_oid,
-    empty_registry_bytes,
 )
 from tools.github_coordination_enrollment_audit import (
     EnrollmentAudit,
     _audit_task_enrollment,
+    _plan_enrollment_transition,
     _read_state,
     _ReadState,
+    _require_first_parent_ancestry,
     _text,
 )
 from tools.github_coordination_ref_cas import _mapping, _sha
@@ -105,7 +105,12 @@ def _registry_tree(raw: bytes) -> tuple[str, str, str]:
 
 
 def _require_registry_tree(
-    api: GitObjectReadApi, oid: str, raw: bytes, *, parent: str | None = None
+    api: GitObjectReadApi,
+    oid: str,
+    raw: bytes,
+    *,
+    parent: str | None = None,
+    root_repository: str = REPOSITORY,
 ) -> None:
     """Check the exact registry-only tree; a candidate must be one direct child."""
     blob, sub, root = _registry_tree(raw)
@@ -126,7 +131,14 @@ def _require_registry_tree(
         )
         for row in parents
     ]
-    if not observed and parent is None and raw != empty_registry_bytes():
+    if (
+        not observed
+        and parent is None
+        and raw
+        != CoordinatorRegistry(
+            root_repository, schema_version=REGISTRY_V2
+        ).canonical_bytes()
+    ):
         raise ValueError("parentless registry must be the canonical empty bootstrap")
     if oid in observed or (parent is not None and observed != [parent]):
         raise ValueError("candidate must be a direct child of expected registry")
@@ -179,17 +191,19 @@ class _PreparedEnrollment:
     source: _ReadState
     before: CoordinatorRegistry
     preview: CooperativeEnrollmentPreview
+    previous_head_sha: str | None = None
 
     def require_clock(self, minimum_us: int) -> int:
         finished = _clock()
         observed_us = _utc_us(finished)
         if observed_us < minimum_us:
             raise ValueError("owner clock regressed during enrollment")
-        rebuilt = plan_registry_transition(
+        rebuilt = _plan_enrollment_transition(
             self.before,
             self.preview.audit.projection,
             expected_before_digest=self.preview.audit.registry_digest,
             observed_at=finished,
+            previous_head_sha=self.previous_head_sha,
         )
         if rebuilt != self.preview.audit.plan:
             raise ValueError("registry transition changed")
@@ -222,6 +236,7 @@ def _prepare_cooperative_enrollment(
     expected_issue_node_id: str,
     expected_oid: str,
     candidate_oid: str | None = None,
+    expected_previous_head_sha: str | None = None,
 ) -> _PreparedEnrollment:
     """Plan or validate one production Task transition without dispatch.
 
@@ -247,6 +262,11 @@ def _prepare_cooperative_enrollment(
         None
         if candidate_oid is None
         else _sha(candidate_oid, "candidate OID", allow_zero=False)
+    )
+    previous_head = (
+        None
+        if expected_previous_head_sha is None
+        else _sha(expected_previous_head_sha, "previous lease HEAD", allow_zero=False)
     )
     if after_oid == before_oid:
         raise ValueError("candidate must differ from expected registry")
@@ -279,6 +299,7 @@ def _prepare_cooperative_enrollment(
         expected_issue_node_id=issue_node,
         now=started,
         _expected_source=source,
+        _expected_previous_head_sha=previous_head,
     )
     if (
         audit.registry_oid != before_oid
@@ -301,6 +322,8 @@ def _prepare_cooperative_enrollment(
         if reader.read_registry_bytes(REPOSITORY, after_oid) != after_raw:
             raise ValueError("candidate registry differs from exact transition")
         _require_registry_tree(api, after_oid, after_raw, parent=before_oid)
+    if previous_head is not None:
+        _require_first_parent_ancestry(api, previous_head, source.branch_sha)
     api.identity()
     if (
         _read_state(
@@ -316,11 +339,12 @@ def _prepare_cooperative_enrollment(
     finished = _clock()
     if _utc_us(finished) < _utc_us(started):
         raise ValueError("owner clock regressed during enrollment preview")
-    rebuilt = plan_registry_transition(
+    rebuilt = _plan_enrollment_transition(
         before,
         audit.projection,
         expected_before_digest=audit.registry_digest,
         observed_at=finished,
+        previous_head_sha=previous_head,
     )
     if rebuilt != audit.plan:
         raise ValueError("registry plan changed during final preview")
@@ -332,7 +356,7 @@ def _prepare_cooperative_enrollment(
         observed_at_us=_utc_us(finished),
     )
 
-    return _PreparedEnrollment(api, source, before, preview)
+    return _PreparedEnrollment(api, source, before, preview, previous_head)
 
 
 def preview_cooperative_enrollment(
@@ -344,6 +368,7 @@ def preview_cooperative_enrollment(
     expected_issue_node_id: str,
     expected_oid: str,
     candidate_oid: str | None = None,
+    expected_previous_head_sha: str | None = None,
 ) -> CooperativeEnrollmentPreview:
     """Plan or validate one production Task transition without dispatch."""
     return _prepare_cooperative_enrollment(
@@ -354,6 +379,7 @@ def preview_cooperative_enrollment(
         expected_issue_node_id=expected_issue_node_id,
         expected_oid=expected_oid,
         candidate_oid=candidate_oid,
+        expected_previous_head_sha=expected_previous_head_sha,
     ).preview
 
 

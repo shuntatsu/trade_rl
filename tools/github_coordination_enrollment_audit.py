@@ -6,7 +6,7 @@ Never grants writer, roster-completeness, lease reassignment or cleanup rights.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -16,9 +16,10 @@ from tools.agent_repo.coordination.enrollment import (
 )
 from tools.agent_repo.coordination.github_state import TaskStatusRecord
 from tools.agent_repo.coordination.leases import LeaseRecord
-from tools.agent_repo.coordination.model import TaskPacket
+from tools.agent_repo.coordination.model import TaskCondition, TaskPacket, TaskPhase
 from tools.agent_repo.coordination.registry import (
     REGISTRY_V2,
+    CoordinatorRegistry,
     RegistryTransitionPlan,
     plan_registry_transition,
 )
@@ -137,6 +138,149 @@ def _read_state(
     )
 
 
+# A bounded first-parent proof is intentionally narrower than arbitrary DAG
+# ancestry. A branch merge may advance along its first parent, but a path
+# through another parent's history is not accepted as this lease's continuation.
+_MAX_HEAD_ADVANCE_COMMITS = 128
+
+
+def _head_oid(value: Any) -> str:
+    if type(value) is not str or not _SHA.fullmatch(value) or value == "0" * 40:
+        raise ValueError("head advance requires exact nonzero commit OIDs")
+    return value
+
+
+def _require_first_parent_ancestry(
+    api: GitObjectReadApi, previous: str, proposed: str
+) -> None:
+    """Read exact immutable GitHub commits; never infer ancestry from a flag."""
+    old, current = _head_oid(previous), _head_oid(proposed)
+    if current == old:
+        raise ValueError("head advance must change HEAD")
+    seen: set[str] = set()
+    for _ in range(_MAX_HEAD_ADVANCE_COMMITS):
+        if current in seen:
+            raise ValueError("head advance ancestry contains a cycle")
+        seen.add(current)
+        row = _object(
+            api._request_json("GET", f"git/commits/{current}"), "ancestry commit"
+        )
+        if _head_oid(row.get("sha")) != current:
+            raise ValueError("head advance ancestry commit identity differs")
+        parents = row.get("parents")
+        if type(parents) is not list or len(parents) > 64:
+            raise ValueError("head advance ancestry parents differ")
+        oids = [
+            _head_oid(_object(parent, "ancestry parent").get("sha"))
+            for parent in parents
+        ]
+        if len(set(oids)) != len(oids) or seen.intersection(oids):
+            raise ValueError("head advance ancestry parents are duplicate or cyclic")
+        if current == old:
+            return
+        if not oids:
+            break
+        current = oids[0]
+    raise ValueError("head advance first-parent ancestry not proven within bound")
+
+
+def _plan_head_advance(
+    registry: CoordinatorRegistry,
+    candidate: EnrollmentProjection,
+    *,
+    expected_before_digest: str,
+    previous_head_sha: str,
+    observed_at: datetime | None = None,
+) -> RegistryTransitionPlan:
+    """Construct only the exact head/heartbeat transition, without write authority.
+
+    The generic planner still refuses head changes. Callers must independently
+    observe immutable first-parent ancestry before using this narrow plan.
+    """
+    old_head = _head_oid(previous_head_sha)
+    if (
+        type(registry) is not CoordinatorRegistry
+        or registry.schema_version != REGISTRY_V2
+    ):
+        raise ValueError("head advance requires durable v2 registry")
+    if type(candidate) is not EnrollmentProjection:
+        raise ValueError("head advance requires native projection")
+    prior = next(
+        (
+            entry
+            for entry in registry.entries
+            if entry.status.task_id == candidate.status.task_id
+        ),
+        None,
+    )
+    if prior is None or prior.status.head_sha != old_head:
+        raise ValueError("head advance previous HEAD differs from registered Task")
+    if (
+        prior.status.phase is not TaskPhase.EXECUTING
+        or prior.status.condition is not TaskCondition.HEALTHY
+    ):
+        raise ValueError("head advance requires a healthy executing Task")
+    new_head = _head_oid(candidate.status.head_sha)
+    if new_head == old_head:
+        raise ValueError("head advance must change HEAD")
+    normalized = replace(candidate, status=replace(candidate.status, head_sha=old_head))
+    if normalized.status != prior.status:
+        raise ValueError("head advance must preserve all other Task status fields")
+    timing, old_timing = candidate.lease_timing, prior.lease_timing
+    if (
+        timing is None
+        or old_timing is None
+        or timing.heartbeat_us <= old_timing.heartbeat_us
+    ):
+        raise ValueError("head advance requires a strictly later heartbeat")
+    # Check all existing identity, clock, TTL, terminal and transition rules
+    # against the unchanged HEAD. The result differs only in one Task entry.
+    plan = plan_registry_transition(
+        registry,
+        normalized,
+        expected_before_digest=expected_before_digest,
+        observed_at=observed_at,
+    )
+    after = CoordinatorRegistry(
+        registry.repository,
+        tuple(
+            candidate if entry.status.task_id == candidate.status.task_id else entry
+            for entry in plan.after_registry.entries
+        ),
+        schema_version=REGISTRY_V2,
+    )
+    return replace(
+        plan,
+        operation="advance_head",
+        after_digest=after.digest(),
+        after_registry=after,
+    )
+
+
+def _plan_enrollment_transition(
+    registry: CoordinatorRegistry,
+    candidate: EnrollmentProjection,
+    *,
+    expected_before_digest: str,
+    observed_at: datetime | None = None,
+    previous_head_sha: str | None = None,
+) -> RegistryTransitionPlan:
+    if previous_head_sha is None:
+        return plan_registry_transition(
+            registry,
+            candidate,
+            expected_before_digest=expected_before_digest,
+            observed_at=observed_at,
+        )
+    return _plan_head_advance(
+        registry,
+        candidate,
+        expected_before_digest=expected_before_digest,
+        observed_at=observed_at,
+        previous_head_sha=previous_head_sha,
+    )
+
+
 @dataclass(frozen=True)
 class EnrollmentAudit:
     """Consistent but non-atomic GET observations; no durable mutation evidence."""
@@ -199,6 +343,7 @@ def _audit_task_enrollment(
     expected_issue_node_id: str,
     now: datetime,
     _expected_source: _ReadState | None = None,
+    _expected_previous_head_sha: str | None = None,
 ) -> EnrollmentAudit:
     """Internal audit; the transaction may pin its own native source read."""
     if (
@@ -251,12 +396,17 @@ def _audit_task_enrollment(
         now=now,
         bind_lease_timing=snapshot.registry.schema_version == REGISTRY_V2,
     )
-    plan = plan_registry_transition(
+    plan = _plan_enrollment_transition(
         snapshot.registry,
         candidate,
         expected_before_digest=snapshot.registry_digest,
         observed_at=now,
+        previous_head_sha=_expected_previous_head_sha,
     )
+    if _expected_previous_head_sha is not None:
+        _require_first_parent_ancestry(
+            api, _expected_previous_head_sha, initial.branch_sha
+        )
     final = _read_state(
         api,
         repository=repository,

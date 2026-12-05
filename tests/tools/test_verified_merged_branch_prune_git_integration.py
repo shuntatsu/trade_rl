@@ -156,3 +156,69 @@ def test_real_retirement_preserves_fenced_lease_ref(
         reachable_from_main=frozenset({sha}),
     ) == ("feat/merged",)
     assert {r.name: r.sha for r in api.branches()} == {"main": sha, lease_ref: sha}
+
+
+def test_real_main_replacement_during_activity_read_preserves_source(
+    isolated_git: tuple[Path, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout, remote, sha = isolated_git
+    tree = _git("rev-parse", "HEAD^{tree}", cwd=checkout)
+    # A new root commit is not descended from the previously verified main.
+    replacement = _git("commit-tree", tree, "-m", "unrelated root", cwd=checkout)
+    _git("push", "origin", f"{replacement}:refs/heads/replacement", cwd=checkout)
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(hygiene, "_RETIREMENT_ORIGIN_URLS", frozenset({str(remote)}))
+
+    class IsolatedApi(GitHubApi):
+        def branches(self) -> tuple[BranchInfo, ...]:
+            rows = _git(
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                cwd=remote,
+            )
+            return tuple(
+                BranchInfo(name.removeprefix("refs/heads/"), oid, False)
+                for name, oid in (line.split() for line in rows.splitlines())
+            )
+
+        def open_pull_request_refs(self) -> tuple[hygiene.OpenPullRequestRefs, ...]:
+            return ()
+
+        def active_workflow_branch_names(self) -> frozenset[str]:
+            # Fault injection in the disposable bare Git repository only:
+            # after the initial branch read, but before the deletion dispatch.
+            _git("update-ref", "refs/heads/main", replacement, sha, cwd=remote)
+            return frozenset()
+
+        def merged_pr_source_refs(
+            self, *, include_nested: bool = False
+        ) -> tuple[hygiene.MergedPullRequestSource, ...]:
+            assert include_nested is False
+            return (hygiene.MergedPullRequestSource("feat/merged", sha),)
+
+    api = IsolatedApi(
+        repository="shuntatsu/trade_rl",
+        token="fixture-token",
+        api_url="https://api.github.com",
+    )
+    decisions = hygiene.plan_merged_retirement(
+        api.branches(),
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=frozenset({sha}),
+        merged_pr_sources=api.merged_pr_source_refs(),
+    )
+    with pytest.raises(RuntimeError) as exc:
+        hygiene.apply_merged_retirement(
+            api,
+            decisions,
+            default_branch="main",
+            expected_main_sha=sha,
+            reachable_from_main=frozenset({sha}),
+        )
+    assert _git("rev-parse", "refs/heads/main", cwd=remote) == replacement
+    assert _remote_tip(remote) == sha
+    assert "changed during retirement proof" in str(exc.value)

@@ -647,3 +647,731 @@ def test_inspect_rejects_concurrent_publisher(server):
         assert len(server.calls) == calls
     finally:
         os.close(fd)
+
+
+# A real durable enrollment journal from the existing HTTP fixture transaction,
+# not a caller-created assertion that a head advance happened.
+@pytest.fixture
+def advanced_projection(monkeypatch, tmp_path):
+    from tests.tools.test_github_coordination_cooperative_transaction import (
+        Server as TransactionServer,
+    )
+    from tests.tools.test_github_coordination_cooperative_transaction import (
+        _configure_head_advance,
+        _execute,
+    )
+    from tests.tools.test_github_coordination_enrollment_transaction import (
+        BEFORE,
+        NOW,
+    )
+    from tools import github_coordination_cooperative_enrollment as e
+
+    class CombinedServer(Server, TransactionServer):
+        pass
+
+    g = CombinedServer()
+    enrollment = tmp_path / "enrollment"
+    enrollment.mkdir(mode=0o700)
+    g.journal_dir = tmp_path / "projection"
+    g.journal_dir.mkdir(mode=0o700)
+    g.journal = enrollment / f"{BEFORE}.jsonl"
+    g.oid = BEFORE
+    old, new = _configure_head_advance(g)
+    g.comments = [g.comment(71, render_status_comment(g.before.entries[0].status))]
+    g.issue["comments"] = 1
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: g)
+    monkeypatch.setattr(e, "_clock", lambda: NOW)
+    receipt = _execute(g, expected_previous_head_sha=old)
+    assert receipt["operation"] == "advance_head"
+    assert g.oid == AFTER and len(g.mutations) == 1
+    return g, old, new
+
+
+def _head_advance_preview(fixture, **overrides):
+    from tests.tools.test_github_coordination_enrollment_transaction import BEFORE
+
+    g, old, _ = fixture
+    args = dict(
+        expected_registry_oid=AFTER,
+        previous_registry_oid=BEFORE,
+        previous_head_sha=old,
+        task_id=g.status.task_id,
+        enrollment_journal_directory=g.journal.parent,
+    )
+    args.update(overrides)
+    return p.preview_cooperative_head_advance_projection("token", **args)
+
+
+def test_head_advance_projection_proof_is_read_only(advanced_projection):
+    g, old, new = advanced_projection
+    old_body = g.comments[0]["body"]
+    journal = g.journal.read_bytes()
+    with pytest.raises(ValueError, match="different Task fence"):
+        preview(g)
+
+    proof = _head_advance_preview(advanced_projection)
+
+    assert proof.comment_id == 71
+    assert proof.previous_head_sha == old and proof.head_sha == new
+    assert proof.previous_body_sha256 == hashlib.sha256(old_body.encode()).hexdigest()
+    assert (
+        proof.body_sha256
+        == hashlib.sha256(render_status_comment(g.status).encode()).hexdigest()
+    )
+    assert proof.enrollment_journal_sha256 == hashlib.sha256(journal).hexdigest()
+    assert proof.mutation_authorized is False
+    assert proof.cleanup_authorized is False
+    assert proof.task_registry_complete is False
+    assert g.comments[0]["body"] == old_body and g.journal.read_bytes() == journal
+    assert len(g.mutations) == 1 and not g.comment_writes
+    assert not list(g.journal_dir.iterdir())
+    calls = len(g.calls)
+    with pytest.raises(ValueError, match="explicit native plan"):
+        publish(g, proof)
+    assert len(g.calls) == calls and not g.comment_writes
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "wrong_old_head",
+        "wrong_registry",
+        "wrong_task",
+        "before_ref",
+        "missing_comment",
+        "current_comment",
+        "old_status_changed",
+        "foreign_author",
+        "duplicate_comment",
+        "unverified_journal",
+        "corrupt_journal",
+        "wrong_ancestry",
+        "wrong_parent",
+        "comment_drift",
+    ],
+)
+def test_head_advance_projection_proof_refuses_unbound_evidence(
+    advanced_projection, problem
+):
+    from tests.tools.test_github_coordination_enrollment_transaction import BEFORE
+
+    g, old, new = advanced_projection
+    kwargs = {}
+    if problem == "wrong_old_head":
+        kwargs["previous_head_sha"] = new
+    elif problem == "wrong_registry":
+        kwargs["previous_registry_oid"] = AFTER
+    elif problem == "wrong_task":
+        kwargs["task_id"] = "T-missing"
+    elif problem == "before_ref":
+        g.oid = BEFORE
+    elif problem == "missing_comment":
+        g.comments.clear()
+        g.issue["comments"] = 0
+    elif problem == "current_comment":
+        g.comments[0]["body"] = render_status_comment(g.status)
+    elif problem == "old_status_changed":
+        g.comments[0]["body"] = render_status_comment(
+            replace(
+                g.before.entries[0].status,
+                condition=TaskCondition.BLOCKED,
+                blocking_reason="historical but not exact before image",
+            )
+        )
+    elif problem == "foreign_author":
+        g.comments[0]["user"]["id"] = 999
+    elif problem == "duplicate_comment":
+        g.comments.append(g.comment(72, g.comments[0]["body"]))
+        g.issue["comments"] = 2
+    elif problem == "unverified_journal":
+        g.journal.write_bytes(
+            b"\n".join(g.journal.read_bytes().splitlines()[:2]) + b"\n"
+        )
+    elif problem == "corrupt_journal":
+        g.journal.write_bytes(
+            g.journal.read_bytes().replace(b'"advance_head"', b'"update"')
+        )
+    elif problem == "wrong_ancestry":
+        g.objects["git/commits/" + new]["parents"] = [
+            {"sha": "3" * 40},
+            {"sha": old},
+        ]
+        g.objects["git/commits/" + "3" * 40] = {
+            "sha": "3" * 40,
+            "parents": [],
+        }
+    elif problem == "wrong_parent":
+        g.objects["git/commits/" + AFTER]["parents"] = [{"sha": "3" * 40}]
+    elif problem == "comment_drift":
+        g.projection_mode = "edit_during_scan"
+    before_comments = deepcopy(g.comments)
+    before_journal = g.journal.read_bytes()
+
+    with pytest.raises(ValueError):
+        _head_advance_preview(advanced_projection, **kwargs)
+
+    assert g.comments == before_comments
+    assert g.journal.read_bytes() == before_journal
+    assert len(g.mutations) == 1 and not g.comment_writes
+    assert not list(g.journal_dir.iterdir())
+
+
+def test_head_advance_proof_rechecks_journal_after_comment_scan(
+    advanced_projection, monkeypatch
+):
+    g, _, _ = advanced_projection
+    real = p._stable_issue_comments
+    old_comment = deepcopy(g.comments)
+    calls = 0
+
+    def drift(api, projection):
+        nonlocal calls
+        result = real(api, projection)
+        calls += 1
+        if calls == 1:
+            g.journal.write_bytes(
+                b"\n".join(g.journal.read_bytes().splitlines()[:2]) + b"\n"
+            )
+        return result
+
+    monkeypatch.setattr(p, "_stable_issue_comments", drift)
+    with pytest.raises(ValueError, match="VERIFIED journal"):
+        _head_advance_preview(advanced_projection)
+    assert g.comments == old_comment
+    assert len(g.mutations) == 1 and not g.comment_writes
+
+
+def test_head_advance_proof_rechecks_comment_after_second_enrollment_read(
+    advanced_projection, monkeypatch
+):
+    g, _, _ = advanced_projection
+    real = p.inspect_cooperative_enrollment
+    calls = 0
+
+    def drift(token, **kwargs):
+        nonlocal calls
+        result = real(token, **kwargs)
+        calls += 1
+        if calls == 2:
+            g.comments[0]["body"] += " changed after enrollment recheck"
+        return result
+
+    monkeypatch.setattr(p, "inspect_cooperative_enrollment", drift)
+    with pytest.raises(ValueError, match="Issue projection changed"):
+        _head_advance_preview(advanced_projection)
+    assert len(g.mutations) == 1 and not g.comment_writes
+
+
+def test_head_advance_read_only_plan_cannot_bypass_legacy_publisher(
+    advanced_projection,
+):
+    g, _, _ = advanced_projection
+    # Even an internal plan obtained with the exact old status cannot
+    # authorize the existing publisher to replace a different HEAD fence.
+    plan = p._prepare(
+        "token", AFTER, g.status.task_id, previous_status=g.before.entries[0].status
+    ).plan
+    assert plan.action == "update"
+    with pytest.raises(ValueError, match="different Task fence"):
+        publish(g, plan)
+    assert len(g.mutations) == 1 and not g.comment_writes
+    assert not list(g.journal_dir.iterdir())
+
+
+@pytest.mark.parametrize("invalid", [None, "journal", 1, False])
+def test_head_advance_proof_requires_native_journal_before_network(
+    advanced_projection, invalid
+):
+    g, _, _ = advanced_projection
+    calls = len(g.calls)
+    with pytest.raises(ValueError, match="native private POSIX directory"):
+        _head_advance_preview(advanced_projection, enrollment_journal_directory=invalid)
+    assert len(g.calls) == calls
+    assert len(g.mutations) == 1 and not g.comment_writes
+
+
+def _publish_advanced(fixture, proof, **overrides):
+    g, _, _ = fixture
+    args = dict(
+        expected=proof,
+        enrollment_journal_directory=g.journal.parent,
+        journal_directory=g.journal_dir,
+        apply=True,
+    )
+    args.update(overrides)
+    return p.publish_cooperative_head_advance_projection("token", **args)
+
+
+def _inspect_advanced(fixture, **overrides):
+    g, _, _ = fixture
+    args = dict(
+        expected_registry_oid=AFTER,
+        task_id=g.status.task_id,
+        enrollment_journal_directory=g.journal.parent,
+        journal_directory=g.journal_dir,
+    )
+    args.update(overrides)
+    return p.inspect_cooperative_head_advance_projection("token", **args)
+
+
+def test_head_advance_projection_patch_once_and_durable_recovery(advanced_projection):
+    g, old, new = advanced_projection
+    g.comments.append(g.comment(72, "ordinary discussion", 999))
+    g.issue["comments"] = 2
+    untouched = deepcopy(g.comments[1])
+    proof = _head_advance_preview(advanced_projection)
+    enrollment = g.journal.read_bytes()
+
+    result = _publish_advanced(advanced_projection, proof)
+
+    assert result["schema"] == "cooperative_head_advance_projection_observation_v1"
+    assert result["comment_id"] == 71
+    assert result["projection_published"] is True
+    assert result["issue_readback_verified"] is True
+    assert result["head_advance"]["previous_head_sha"] == old
+    assert result["head_advance"]["head_sha"] == new
+    assert (
+        result["head_advance"]["previous_registry_oid"] == proof.previous_registry_oid
+    )
+    assert (
+        result["head_advance"]["previous_registry_digest"]
+        == proof.previous_registry_digest
+    )
+    assert (
+        result["head_advance"]["enrollment_journal_sha256"]
+        == hashlib.sha256(enrollment).hexdigest()
+    )
+    assert result["previous_body_sha256"] == proof.previous_body_sha256
+    assert result["body_sha256"] == proof.body_sha256
+    assert all(result[field] is False for field in p._FALSE_RECEIPT_FLAGS)
+    assert g.comment_writes == [("PATCH", URL + "/issues/comments/71")]
+    assert g.comments[0]["body"] == render_status_comment(g.status)
+    assert g.comments[1] == untouched and g.issue["comments"] == 2
+    assert len(g.mutations) == 1 and g.journal.read_bytes() == enrollment
+    journal = _journal(g)
+    before = journal.read_bytes()
+    rows = [json.loads(line) for line in before.splitlines()]
+    assert [row["stage"] for row in rows] == [
+        "PREPARED",
+        "DISPATCH-INTENT",
+        "ACKNOWLEDGED",
+        "VERIFIED",
+    ]
+    assert rows[0]["head_advance"] == rows[1]["head_advance"] == result["head_advance"]
+    assert rows[-1]["receipt"] == result
+    assert preview(g).action == "unchanged"
+
+    with pytest.raises(ValueError, match="head advance"):
+        _inspect(g)
+    recovered = _inspect_advanced(advanced_projection)
+    assert (
+        recovered["schema"] == "cooperative_head_advance_projection_reconciliation_v1"
+    )
+    assert recovered["classification"] == "AFTER_OBSERVED_UNATTRIBUTED"
+    assert recovered["journal_stage"] == "VERIFIED"
+    assert recovered["journal_sha256"] == hashlib.sha256(before).hexdigest()
+    _assert_observation_only(recovered)
+    with pytest.raises(FileExistsError):
+        _publish_advanced(advanced_projection, proof)
+    assert journal.read_bytes() == before
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+@pytest.mark.parametrize("mode", ["lost", "wrong_id", "wrong_author"])
+def test_advance_ack_uncertain_is_reconciled_without_retry(advanced_projection, mode):
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    g.projection_mode = mode
+    with pytest.raises(p.ProjectionMutationUnconfirmed):
+        _publish_advanced(advanced_projection, proof)
+    raw = _journal(g).read_bytes()
+    result = _inspect_advanced(advanced_projection)
+    assert result["classification"] == "AFTER_OBSERVED_UNATTRIBUTED"
+    assert result["journal_stage"] == "DISPATCH-INTENT"
+    _assert_observation_only(result)
+    with pytest.raises(FileExistsError):
+        _publish_advanced(advanced_projection, proof)
+    assert _journal(g).read_bytes() == raw
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+def test_advance_uncertain_before_is_not_proof_unapplied(
+    advanced_projection, monkeypatch
+):
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    original = deepcopy(g.comments)
+
+    def fail(*args):
+        raise TimeoutError("transport not observed")
+
+    monkeypatch.setattr(p._ProjectionApi, "publish", fail)
+    with pytest.raises(p.ProjectionMutationUnconfirmed):
+        _publish_advanced(advanced_projection, proof)
+    observed = _inspect_advanced(advanced_projection)
+    assert observed["classification"] == "BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"
+    _assert_observation_only(observed)
+    assert g.comments == original and not g.comment_writes
+    assert len(g.mutations) == 1
+
+
+@pytest.mark.parametrize(
+    "drift", ["comment", "other_comment", "branch", "main", "registry", "expired"]
+)
+def test_advance_ack_readback_drift_is_never_verified(
+    advanced_projection, monkeypatch, drift
+):
+    from tools import github_coordination_cooperative_enrollment as e
+
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+
+    def change(server):
+        if drift == "comment":
+            server.comments[0]["body"] = render_status_comment(
+                replace(
+                    server.status,
+                    condition=TaskCondition.BLOCKED,
+                    blocking_reason="different",
+                )
+            )
+        elif drift == "other_comment":
+            server.comments.append(server.comment(72, "other", 999))
+            server.issue["comments"] = 2
+        elif drift == "branch":
+            server.branch = "f" * 40
+        elif drift == "main":
+            server.main = "f" * 40
+        elif drift == "registry":
+            server.oid = "f" * 40
+        else:
+            monkeypatch.setattr(e, "_clock", lambda: g.lease.expires_at)
+
+    # Trigger after the valid ACK has been durably recorded, not while
+    # the fixture is still constructing its HTTP acknowledgement.
+    record = p._record
+
+    def drift_after_ack(stream, stage, **fields):
+        record(stream, stage, **fields)
+        if stage == "ACKNOWLEDGED":
+            change(g)
+
+    monkeypatch.setattr(p, "_record", drift_after_ack)
+    with pytest.raises(p.ProjectionReadbackFailed):
+        _publish_advanced(advanced_projection, proof)
+    assert [
+        json.loads(line)["stage"] for line in _journal(g).read_bytes().splitlines()
+    ] == ["PREPARED", "DISPATCH-INTENT", "ACKNOWLEDGED"]
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "old_comment",
+        "missing_comment",
+        "branch",
+        "main",
+        "registry",
+        "expired",
+        "not_yet_current",
+        "journal",
+    ],
+)
+def test_advance_stale_before_image_or_source_refuses(
+    advanced_projection, monkeypatch, drift
+):
+    from datetime import timedelta
+
+    from tools import github_coordination_cooperative_enrollment as e
+
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    if drift == "old_comment":
+        g.comments[0]["body"] = render_status_comment(
+            replace(
+                g.before.entries[0].status,
+                condition=TaskCondition.BLOCKED,
+                blocking_reason="edited",
+            )
+        )
+    elif drift == "missing_comment":
+        g.comments.clear()
+        g.issue["comments"] = 0
+    elif drift == "branch":
+        g.branch = "f" * 40
+    elif drift == "main":
+        g.main = "f" * 40
+    elif drift == "registry":
+        g.oid = "f" * 40
+    elif drift == "expired":
+        monkeypatch.setattr(e, "_clock", lambda: g.lease.expires_at)
+    elif drift == "not_yet_current":
+        monkeypatch.setattr(
+            e, "_clock", lambda: g.lease.last_heartbeat_at - timedelta(microseconds=1)
+        )
+    else:
+        g.journal.write_bytes(
+            b"\n".join(g.journal.read_bytes().splitlines()[:2]) + b"\n"
+        )
+    before = deepcopy(g.comments)
+    with pytest.raises(ValueError):
+        _publish_advanced(advanced_projection, proof)
+    assert g.comments == before and not g.comment_writes
+    assert len(g.mutations) == 1
+    assert not list(g.journal_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "change", ["registry", "branch", "journal", "clock", "old_comment"]
+)
+def test_advance_fsync_drift_prevents_dispatch_and_reserves_slot(
+    advanced_projection, monkeypatch, change
+):
+    from datetime import timedelta
+
+    from tools import github_coordination_cooperative_enrollment as e
+
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    monkeypatch.setattr(
+        e, "_clock", lambda: g.lease.last_heartbeat_at + timedelta(seconds=5)
+    )
+    original = p._record
+
+    def drift(stream, stage, **fields):
+        original(stream, stage, **fields)
+        if stage == "DISPATCH-INTENT":
+            if change == "registry":
+                g.oid = "f" * 40
+            elif change == "branch":
+                g.branch = "f" * 40
+            elif change == "journal":
+                g.journal.write_bytes(
+                    b"\n".join(g.journal.read_bytes().splitlines()[:2]) + b"\n"
+                )
+            elif change == "clock":
+                monkeypatch.setattr(e, "_clock", lambda: g.lease.last_heartbeat_at)
+            else:
+                g.comments[0]["updated_at"] = "2026-11-23T00:02:00Z"
+
+    monkeypatch.setattr(p, "_record", drift)
+    with pytest.raises(ValueError):
+        _publish_advanced(advanced_projection, proof)
+    assert [
+        json.loads(line)["stage"] for line in _journal(g).read_bytes().splitlines()
+    ] == ["PREPARED", "DISPATCH-INTENT"]
+    assert not g.comment_writes and len(g.mutations) == 1
+    calls = len(g.calls)
+    with pytest.raises(FileExistsError):
+        _publish_advanced(advanced_projection, proof)
+    assert len(g.calls) == calls
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("registry_oid", "0" * 40),
+        ("previous_registry_oid", AFTER),
+        ("comment_id", True),
+        ("comment_id", 0),
+        ("issue_number", 1.0),
+        ("previous_body_sha256", "invalid"),
+        ("head_sha", None),
+        ("issue_node_id", "\ud800"),
+    ],
+)
+def test_advance_malformed_proof_refuses_before_network(
+    advanced_projection, field, value
+):
+    g, _, _ = advanced_projection
+    proof = replace(_head_advance_preview(advanced_projection), **{field: value})
+    calls = len(g.calls)
+    with pytest.raises(ValueError):
+        _publish_advanced(advanced_projection, proof)
+    assert len(g.calls) == calls and not g.comment_writes
+    assert not list(g.journal_dir.iterdir())
+
+
+@pytest.mark.parametrize("apply", [False, 1, None])
+def test_advance_explicit_apply_required(advanced_projection, apply):
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    calls = len(g.calls)
+    with pytest.raises(ValueError, match="explicit native proof"):
+        _publish_advanced(advanced_projection, proof, apply=apply)
+    assert len(g.calls) == calls and not g.comment_writes
+
+
+def test_advance_wrong_digest_cannot_publish(advanced_projection):
+    g, _, _ = advanced_projection
+    proof = replace(
+        _head_advance_preview(advanced_projection), enrollment_journal_sha256="f" * 64
+    )
+    with pytest.raises(ValueError, match="proof changed"):
+        _publish_advanced(advanced_projection, proof)
+    assert not g.comment_writes and not list(g.journal_dir.iterdir())
+
+
+def test_advance_inspect_after_expiry_is_get_only(advanced_projection, monkeypatch):
+    from tools import github_coordination_cooperative_enrollment as e
+
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    _publish_advanced(advanced_projection, proof)
+    raw = _journal(g).read_bytes()
+    monkeypatch.setattr(e, "_clock", lambda: g.lease.expires_at)
+    g.branch = "f" * 40
+    result = _inspect_advanced(advanced_projection)
+    assert result["classification"] == "AFTER_OBSERVED_UNATTRIBUTED"
+    _assert_observation_only(result)
+    assert _journal(g).read_bytes() == raw
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+def test_advance_inspect_requires_exact_enrollment_journal(advanced_projection):
+    g, _, _ = advanced_projection
+    _publish_advanced(advanced_projection, _head_advance_preview(advanced_projection))
+    journal = _journal(g)
+    rows = [json.loads(line) for line in journal.read_bytes().splitlines()]
+    for row in (rows[0], rows[1], rows[-1]["receipt"]):
+        row["head_advance"]["enrollment_journal_sha256"] = "f" * 64
+    raw = b"".join(
+        json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        for row in rows
+    )
+    journal.write_bytes(raw)
+    with pytest.raises(ValueError, match="intent differs"):
+        _inspect_advanced(advanced_projection)
+    assert journal.read_bytes() == raw
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+def test_advance_inspect_rejects_legacy_journal_before_network(server):
+    publish(server, preview(server))
+    calls = len(server.calls)
+    with pytest.raises(ValueError, match="requires a transition journal"):
+        p.inspect_cooperative_head_advance_projection(
+            "token",
+            expected_registry_oid=AFTER,
+            task_id=server.status.task_id,
+            journal_directory=server.journal_dir,
+            enrollment_journal_directory=server.journal_dir,
+        )
+    assert len(server.calls) == calls
+
+
+def test_advance_unresolved_older_journal_blocks_before_network(advanced_projection):
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    prior = (
+        g.journal_dir
+        / f"projection-{proof.previous_registry_oid}-{proof.task_id}.jsonl"
+    )
+    prior.write_bytes(b'{"stage":"PREPARED"}\n')
+    prior.chmod(0o600)
+    calls = len(g.calls)
+    with pytest.raises(ValueError, match="unresolved earlier"):
+        _publish_advanced(advanced_projection, proof)
+    assert len(g.calls) == calls and not g.comment_writes
+
+
+def test_advance_verified_journal_allows_later_ordinary_refresh(advanced_projection):
+    from tools.agent_repo.coordination.registry import REGISTRY_V2, CoordinatorRegistry
+
+    g, _, _ = advanced_projection
+    _publish_advanced(advanced_projection, _head_advance_preview(advanced_projection))
+    prior = _journal(g)
+    raw = prior.read_bytes()
+    g.status = replace(
+        g.status, condition=TaskCondition.BLOCKED, blocking_reason="later"
+    )
+    entry = replace(g.after.entries[0], status=g.status)
+    new_registry = CoordinatorRegistry(
+        g.after.repository, (entry,), schema_version=REGISTRY_V2
+    )
+    g.oid = "e" * 40
+    g.store(g.oid, new_registry.canonical_bytes(), [{"sha": AFTER}])
+    plan = p.preview_cooperative_projection(
+        "token", expected_registry_oid=g.oid, task_id=g.status.task_id
+    )
+    assert plan.action == "update"
+    result = publish(g, plan)
+    assert result["schema"] == "cooperative_issue_projection_observation_v1"
+    assert prior.read_bytes() == raw and len(g.comment_writes) == 2
+    assert len(g.mutations) == 1
+
+
+def test_advance_replaced_named_intent_refuses_before_patch(
+    advanced_projection, monkeypatch
+):
+    g, _, _ = advanced_projection
+    proof = _head_advance_preview(advanced_projection)
+    original = p._record
+
+    def replace_journal(stream, stage, **fields):
+        original(stream, stage, **fields)
+        if stage == "DISPATCH-INTENT":
+            path = _journal(g)
+            raw = path.read_bytes()
+            path.rename(path.with_suffix(".retained"))
+            path.write_bytes(raw)
+            path.chmod(0o600)
+
+    monkeypatch.setattr(p, "_record", replace_journal)
+    with pytest.raises(ValueError, match="journal"):
+        _publish_advanced(advanced_projection, proof)
+    assert not g.comment_writes and len(g.mutations) == 1
+    assert _journal(g).with_suffix(".retained").exists()
+
+
+@pytest.mark.parametrize("change", ["hardlink", "replacement", "ref", "conflict"])
+def test_advance_inspection_never_accepts_changed_evidence(
+    advanced_projection, monkeypatch, change
+):
+    g, _, _ = advanced_projection
+    _publish_advanced(advanced_projection, _head_advance_preview(advanced_projection))
+    journal = _journal(g)
+    original = journal.read_bytes()
+    if change == "hardlink":
+        os.link(journal, journal.with_suffix(".linked"))
+    elif change == "replacement":
+        real = p._observe_head_advance_projection
+
+        def replace_after_read(*args, **kwargs):
+            observed = real(*args, **kwargs)
+            journal.rename(journal.with_suffix(".retained"))
+            journal.write_bytes(original)
+            journal.chmod(0o600)
+            return observed
+
+        monkeypatch.setattr(p, "_observe_head_advance_projection", replace_after_read)
+    elif change == "ref":
+        g.oid = "f" * 40
+    else:
+        g.comments[0]["body"] = render_status_comment(
+            replace(
+                g.status, condition=TaskCondition.BLOCKED, blocking_reason="different"
+            )
+        )
+    calls = len(g.calls)
+    if change == "conflict":
+        result = _inspect_advanced(advanced_projection)
+        assert result["classification"] == "CONFLICTING_PROJECTION_OBSERVED"
+        _assert_observation_only(result)
+    else:
+        with pytest.raises(ValueError):
+            _inspect_advanced(advanced_projection)
+        if change == "hardlink":
+            assert len(g.calls) == calls
+    assert journal.read_bytes() == original
+    assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+def test_comment_issue_identity_drift_refuses_patch(server):
+    server.old_comment()
+    plan = preview(server)
+    server.comments[0]["issue_url"] = URL + f"/issues/{ISSUE + 1}"
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        publish(server, plan)
+    assert not server.comment_writes

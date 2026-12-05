@@ -878,9 +878,12 @@ def apply_merged_retirement(
 ) -> tuple[str, ...]:
     """Delete only exact, revalidated integrated PR main ancestors using atomic SHA leases.
 
-    Before *each* batch a fresh PR, workflow and branch inventory must still
-    authorize every candidate. After each batch every removed ref is read back.
-    A stale snapshot aborts rather than applying an old authorization.
+    Before *each* batch the observed PR, workflow and branch inventory must
+    still authorize every candidate. After each batch every removed ref is
+    read back. Observed mismatches stop further work. The atomic push leases
+    only the deleted refs, not main, protection or new PR/workflow references.
+    Stale REST observations or drift after the final read can be detected
+    only after deletion; a readback failure does not prove no ref was removed.
     """
 
     if api._repository != "shuntatsu/trade_rl" or default_branch != "main":
@@ -980,16 +983,15 @@ def apply_merged_retirement(
         batch = queue[:batch_size]
         if any(branch not in eligible for branch in batch):
             raise RuntimeError("PR/workflow/protection changed before retirement")
-        if include_consolidated_prs:
-            # The extra history and closed-PR proof can take longer than
-            # ordinary retirement. Do not carry its initial ref observation
-            # across that work into a deletion without another readback.
-            final_refs = _unique_branch_readback(api.branches())
-            if final_refs != before:
-                raise RuntimeError(
-                    "branch or main changed during consolidated proof: "
-                    + _readback_differences(before, final_refs)
-                )
+        # The PR/workflow reads can outlive the initial ref observation.
+        # A source-SHA lease does not fence a change to main or protection.
+        final_refs = _unique_branch_readback(api.branches())
+        if final_refs != before:
+            proof = "consolidated" if include_consolidated_prs else "retirement"
+            raise RuntimeError(
+                f"branch or main changed during {proof} proof: "
+                + _readback_differences(before, final_refs)
+            )
         # The git transport performs one atomic push with one expected SHA
         # lease per ref: concurrent source writes cannot be silently discarded.
         api.delete_branches_with_leases(tuple(batch))

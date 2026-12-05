@@ -3,8 +3,8 @@
 Default mode is a read-only plan.  ``--apply`` removes only worktrees that are
 classified ``REMOVABLE``: clean (ignored regenerable caches excepted), merged
 into ``origin/main``, not an open PR head or branch, not locked, not
-mid-operation, free of nested worktrees, symlinks/junctions and non-cache
-ignored data, and idle.
+mid-operation, free of nested worktrees, symlinks/junctions, special files
+and non-cache ignored data, and idle.
 The tool never forces a removal, never deletes remote branches and never
 touches the stash.  Missing worktree registrations and their detached HEAD
 metadata are kept; the tool never runs repository-wide worktree pruning.
@@ -23,13 +23,16 @@ worktree, ``--apply`` refuses to start (exit 2); the read-only plan still works.
 
 Limits (heuristics, not guarantees): only a git lock, the worktree the tool
 runs in, and the idle window identify live sessions; on Windows a rename probe
-additionally detects open handles.  Other sessions are not detected.
+additionally detects open handles.  Other sessions are not detected.  The
+final checks and git removal are not atomic: a noncooperating writer can
+change entries after recheck; quiesce writers before removal.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -100,6 +103,7 @@ class WorktreeDecision:
     action: str
     reason: str
     detail: str = ""
+    min_idle_hours: float = DEFAULT_MIN_IDLE_HOURS
 
 
 @dataclass(frozen=True)
@@ -171,7 +175,9 @@ def parse_worktree_list(text: str) -> list[Worktree]:
         head = fields.get("HEAD")
         worktrees.append(
             Worktree(
-                path=Path(os.path.realpath(fields["worktree"])),
+                # Preserve the registered lexical path for lstat and removal;
+                # realpath is only for identity/containment checks.
+                path=Path(os.path.abspath(fields["worktree"])),
                 head=head if head is not None and _SHA.fullmatch(head) else None,
                 branch=branch,
                 locked="locked" in fields,
@@ -274,8 +280,13 @@ class _Status:
 
 
 def _is_regenerable(entry: str) -> bool:
-    name = entry.strip().strip('"').rstrip("/").rsplit("/", 1)[-1]
-    return name in REGENERABLE_DIR_NAMES or name.endswith(".pyc")
+    # Porcelain marks ignored directories with a trailing slash (inside
+    # optional C-style quotes). A cache directory name on a file, or a
+    # bytecode suffix on a directory, is not a regenerable cache.
+    path = entry[1:-1] if entry.startswith('"') and entry.endswith('"') else entry
+    is_directory = path.endswith("/")
+    name = path.removesuffix("/").rsplit("/", 1)[-1]
+    return name in REGENERABLE_DIR_NAMES if is_directory else name.endswith(".pyc")
 
 
 def _status(worktree: Path) -> _Status:
@@ -329,6 +340,7 @@ def _operation_in_progress(worktree: Path) -> str | None:
 class _Scan:
     nested: Path | None  # first nested .git (file or directory)
     link: Path | None  # first symlink / junction / reparse point
+    nonregular: Path | None  # first entry other than a regular file or directory
     newest: float | None  # newest mtime of any file or directory
 
 
@@ -344,10 +356,25 @@ def _is_link(path: str, info: os.stat_result) -> bool:
     return os.path.islink(path) or os.path.isjunction(path)
 
 
+def _validated_scope(repo_root: Path) -> Path:
+    """Refuse a scope redirected through a symlink or reparse point."""
+    scope = repo_root
+    for component in SCOPE_PARTS:
+        scope = scope / component
+        try:
+            info = scope.lstat()
+        except FileNotFoundError:
+            break
+        if _is_link(str(scope), info) or not stat.S_ISDIR(info.st_mode):
+            raise WorktreeHygieneError(f"unsafe worktree scope: {scope}")
+    return repo_root.joinpath(*SCOPE_PARTS)
+
+
 def _scan_tree(worktree: Path) -> _Scan:
     """Walk the whole worktree (ignored dirs included, root ``.git`` excluded).
 
-    Stops at the first nested ``.git`` or link so a KEEP verdict is cheap.  Links
+    Stops at the first nested ``.git``, link or special file.  Git status can omit
+    FIFOs and sockets even outside ignored caches.  Links
     are detected with ``lstat`` and never descended into: Git for Windows follows
     junctions during ``git worktree remove`` and would delete their targets.
     """
@@ -355,7 +382,14 @@ def _scan_tree(worktree: Path) -> _Scan:
     def fail(error: OSError) -> None:
         raise error
 
-    newest: float | None = None
+    # os.walk follows a symlink passed as its starting directory even when
+    # followlinks is false. Check the lexical root before any descent.
+    root_info = os.lstat(worktree)
+    if _is_link(os.fspath(worktree), root_info):
+        return _Scan(None, worktree, None, None)
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise NotADirectoryError(f"worktree root is not a directory: {worktree}")
+    newest: float | None = root_info.st_mtime
     root = _norm(worktree)
     for dirpath, dirnames, filenames in os.walk(worktree, onerror=fail):
         names = [*dirnames, *filenames]
@@ -363,15 +397,17 @@ def _scan_tree(worktree: Path) -> _Scan:
             names = [name for name in names if name != ".git"]
             dirnames[:] = [name for name in dirnames if name != ".git"]
         elif ".git" in names:
-            return _Scan(Path(dirpath) / ".git", None, newest)
+            return _Scan(Path(dirpath) / ".git", None, None, newest)
         for entry in (".", *names):
             path = os.path.join(dirpath, entry)
             info = os.lstat(path)
             if entry != "." and _is_link(path, info):
-                return _Scan(None, Path(path), newest)
+                return _Scan(None, Path(path), None, newest)
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                return _Scan(None, None, Path(path), newest)
             if newest is None or info.st_mtime > newest:
                 newest = info.st_mtime
-    return _Scan(None, None, newest)
+    return _Scan(None, None, None, newest)
 
 
 def _registered_nested(
@@ -413,6 +449,11 @@ def _classify(
     if worktree.head is None:
         return "head-unreadable", "no HEAD commit reported"
     try:
+        if _is_link(os.fspath(worktree.path), os.lstat(worktree.path)):
+            return "contains-link", f"symlink/junction/reparse point at {worktree.path}"
+    except OSError as exc:
+        return "scan-failed", str(exc)
+    try:
         operation = _operation_in_progress(worktree.path)
         status = _status(worktree.path)
     except WorktreeHygieneError as exc:
@@ -449,6 +490,11 @@ def _classify(
         return "contains-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "contains-link", f"symlink/junction/reparse point at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
     newest = scan.newest
     if newest is not None and now - newest < min_idle_seconds:
         idle_hours = max(now - newest, 0.0) / 3600.0
@@ -469,10 +515,14 @@ def plan_worktrees(
     allow_ignored_data: bool = False,
     now: float | None = None,
 ) -> list[WorktreeDecision]:
-    scope_dir = repo_root.joinpath(*SCOPE_PARTS)
+    if not math.isfinite(min_idle_hours) or min_idle_hours < 0:
+        raise WorktreeHygieneError("min_idle_hours must be finite and non-negative")
+    scope_dir = _validated_scope(repo_root)
     pr_by_sha = {pull.head_sha: pull for pull in open_pulls}
     pr_by_branch = {pull.branch: pull for pull in open_pulls}
     clock = time.time() if now is None else now
+    if not math.isfinite(clock):
+        raise WorktreeHygieneError("a finite observation clock is required")
     registered = list_worktrees(repo_root)
     decisions: list[WorktreeDecision] = []
     for worktree in registered:
@@ -490,14 +540,21 @@ def plan_worktrees(
             now=clock,
         )
         action = REMOVABLE if reason == "removable" else KEEP
-        decisions.append(WorktreeDecision(worktree, action, reason, detail))
+        decisions.append(
+            WorktreeDecision(worktree, action, reason, detail, min_idle_hours)
+        )
     return decisions
 
 
 def _recheck(
-    repo_root: Path, planned: Worktree, *, allow_ignored_data: bool
+    repo_root: Path,
+    planned: Worktree,
+    *,
+    allow_ignored_data: bool,
+    min_idle_hours: float,
 ) -> tuple[str, str] | None:
     """Return a ``(reason, detail)`` keep verdict, or None if still removable."""
+    scope = _validated_scope(repo_root)
     registered = list_worktrees(repo_root)
     entry = next(
         (
@@ -515,6 +572,10 @@ def _recheck(
         return "recheck-head-changed", f"HEAD moved to {entry.head}"
     if entry.branch != planned.branch:
         return "recheck-branch-changed", "checkout branch or detached state changed"
+    if _is_link(os.fspath(planned.path), os.lstat(planned.path)):
+        return "recheck-contains-link", f"symlink/junction at {planned.path}"
+    if not _is_within(planned.path, scope):
+        return "recheck-outside-scope", "worktree path no longer inside cleanup scope"
     operation = _operation_in_progress(planned.path)
     if operation:
         return "recheck-operation-in-progress", f"git state present: {operation}"
@@ -532,6 +593,19 @@ def _recheck(
         return "recheck-nested-worktree", f"nested git entry at {scan.nested}"
     if scan.link is not None:
         return "recheck-contains-link", f"symlink/junction at {scan.link}"
+    if scan.nonregular is not None:
+        return (
+            "recheck-contains-nonregular",
+            f"nonregular filesystem entry at {scan.nonregular}",
+        )
+    if not math.isfinite(min_idle_hours) or min_idle_hours < 0:
+        raise WorktreeHygieneError("min_idle_hours must be finite and non-negative")
+    clock = time.time()
+    if not math.isfinite(clock):
+        raise WorktreeHygieneError("a finite observation clock is required")
+    if scan.newest is not None and clock - scan.newest < min_idle_hours * 3600.0:
+        idle_hours = max(clock - scan.newest, 0.0) / 3600.0
+        return "recheck-recently-modified", f"newest file change {idle_hours:.1f}h ago"
     return None
 
 
@@ -566,7 +640,7 @@ def leftover_probes(
     repo_root: Path, decisions: Sequence[WorktreeDecision]
 ) -> list[Path]:
     """Probe directories left by an earlier failed restore, next to in-scope worktrees."""
-    scope = repo_root.joinpath(*SCOPE_PARTS)
+    scope = _validated_scope(repo_root)
     parents = {scope}
     parents.update(
         item.worktree.path.parent
@@ -598,8 +672,14 @@ def _remove_one(
     *,
     delete_local_branches: bool,
     allow_ignored_data: bool,
+    min_idle_hours: float,
 ) -> ApplyResult:
-    verdict = _recheck(repo_root, worktree, allow_ignored_data=allow_ignored_data)
+    verdict = _recheck(
+        repo_root,
+        worktree,
+        allow_ignored_data=allow_ignored_data,
+        min_idle_hours=min_idle_hours,
+    )
     if verdict is not None:
         return ApplyResult(worktree.path, "kept", verdict[0], verdict[1])
     in_use = _probe_in_use(worktree.path)
@@ -641,6 +721,7 @@ def apply_removals(
                     worktree,
                     delete_local_branches=delete_local_branches,
                     allow_ignored_data=allow_ignored_data,
+                    min_idle_hours=decision.min_idle_hours,
                 )
             )
         except ProbeRestoreError:
@@ -774,8 +855,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
-    if args.min_idle_hours < 0:
-        parser.error("--min-idle-hours must be >= 0")
+    if not math.isfinite(args.min_idle_hours) or args.min_idle_hours < 0:
+        parser.error("--min-idle-hours must be finite and non-negative")
     if args.delete_local_branches and not args.apply:
         parser.error("--delete-local-branches requires --apply")
     return args

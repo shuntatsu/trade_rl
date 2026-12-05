@@ -93,6 +93,16 @@ def _comment_snapshot(
     seen: set[int] = set()
     for raw in comments:
         comment = _mapping(raw, "Issue comment")
+        issue_url = comment.get("issue_url")
+        expected_issue_url = (
+            f"https://api.github.com/repos/{api.repository}/issues/{issue_number}"
+        )
+        if (
+            type(issue_url) is not str
+            or not issue_url.isascii()
+            or issue_url.casefold() != expected_issue_url.casefold()
+        ):
+            raise ValueError(f"Issue #{issue_number} comment Issue identity differs")
         comment_id = _number(comment.get("id"), "Issue comment id")
         if comment_id in seen:
             raise RuntimeError(f"Issue #{issue_number} contains duplicate comment IDs")

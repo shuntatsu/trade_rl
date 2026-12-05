@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ from tools.github_coordination_disposable_e2e import (
 )
 from tools.github_coordination_expired_rollover import (
     ExpiredRolloverPreview,
+    _require_native_issue_identity,
     inspect_expired_rollover,
     preview_expired_rollover,
     verify_expired_rollover_candidate,
@@ -86,17 +88,20 @@ class RolloverRefs:
     new: str | None
 
 
-class DisposableRolloverTransport(GitObjectReadApi, Protocol):
+class _RolloverTransport(GitObjectReadApi, Protocol):
     """Transport contract; a fakeable implementation is not authentication."""
 
     def require_identity(self, preview: ExpiredRolloverPreview) -> None: ...
     def observe_refs(self, preview: ExpiredRolloverPreview) -> RolloverRefs: ...
     def inventory(self) -> dict[str, Any]: ...
-    def require_no_visible_runs(self, branches: tuple[str, ...]) -> None: ...
     def dispatch_refs(
         self, preview: ExpiredRolloverPreview, candidate_oid: str
     ) -> str: ...
     def dispatch_projection(self, preview: ExpiredRolloverPreview) -> int: ...
+
+
+class DisposableRolloverTransport(_RolloverTransport, Protocol):
+    def require_no_visible_runs(self, branches: tuple[str, ...]) -> None: ...
 
 
 def _clock() -> datetime:
@@ -136,7 +141,23 @@ def rollover_ref_update_variables(
     GitHub updateRefs defines atomic beforeOid checks. The two no-op guards
     must still be proven in real disposable E2E before production use.
     """
-    after = _require_target(preview, candidate_oid)
+    _require_target(preview, candidate_oid)
+    return _ref_update_variables(preview, candidate_oid)
+
+
+def _ref_update_variables(
+    preview: ExpiredRolloverPreview, candidate_oid: str
+) -> dict[str, Any]:
+    """Private payload builder; caller must establish its separate target policy."""
+    if (
+        type(preview) is not ExpiredRolloverPreview
+        or preview.registry_ref != REGISTRY_REF
+    ):
+        raise ValueError("rollover requires native preview and canonical registry ref")
+    after = _sha(candidate_oid, "candidate registry OID")
+    before = _sha(preview.before_oid, "before registry OID")
+    if before == after:
+        raise ValueError("rollover candidate must differ from predecessor")
     old = preview.before_projection.status
     new = preview.after_projection.status
     old_head = _sha(old.head_sha, "old lease HEAD")
@@ -172,12 +193,23 @@ def rollover_ref_update_variables(
 
 
 def _intent(preview: ExpiredRolloverPreview, candidate_oid: str) -> dict[str, Any]:
-    refs = rollover_ref_update_variables(preview, candidate_oid)
+    _require_target(preview, candidate_oid)
+    return _transaction_intent(preview, candidate_oid)
+
+
+def _transaction_intent(
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+    *,
+    schema: str = "disposable_expired_rollover_intent_v1",
+) -> dict[str, Any]:
+    _require_native_issue_identity(preview.issue_identity)
+    refs = _ref_update_variables(preview, candidate_oid)
     old, new = preview.before_projection, preview.after_projection
     if old.lease_timing is None or new.lease_timing is None:
         raise ValueError("rollover requires durable predecessor and successor timing")
     return {
-        "schema": "disposable_expired_rollover_intent_v1",
+        "schema": schema,
         "repository": preview.repository,
         "repository_id": preview.repository_id,
         "repository_node_id": preview.repository_node_id,
@@ -259,7 +291,7 @@ def _expected_refs(
 
 
 def _read_refs(
-    api: DisposableRolloverTransport, preview: ExpiredRolloverPreview
+    api: _RolloverTransport, preview: ExpiredRolloverPreview
 ) -> RolloverRefs:
     value = api.observe_refs(preview)
     if type(value) is not RolloverRefs:
@@ -321,7 +353,9 @@ def _require_before(
         api=api,
         expected_registry_root_oid=preview.expected_registry_root_oid,
     )
-    if fresh != preview:
+    if fresh != preview or _canonical_record(
+        _intent(fresh, candidate_oid)
+    ) != _canonical_record(_intent(preview, candidate_oid)):
         raise ValueError("fresh disposable reconciliation differs from proposal")
     _check_history(api, preview, preview.before_oid, after=False)
     api.require_identity(preview)
@@ -329,13 +363,14 @@ def _require_before(
         raise ValueError("rollover refs changed during preflight")
 
 
-def _require_visible_after(
-    api: DisposableRolloverTransport,
+def _observe_visible_after(
+    api: _RolloverTransport,
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
     *,
     projection_published: bool,
-) -> None:
+    allow_new_active: bool = False,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Before PATCH, observe all visible projections in the partial state."""
     root = _sha(preview.expected_registry_root_oid, "registry root")
     history = observe_retained_lease_history(
@@ -396,7 +431,9 @@ def _require_visible_after(
     if (
         type(active) is not list
         or any(type(x) is not str for x in active)
-        or affected.intersection(active)
+        or (affected - ({new_branch} if allow_new_active else set())).intersection(
+            active
+        )
     ):
         raise ValueError("rollover after has unfinished affected workflow")
     prs = inventory.get("pull_requests")
@@ -427,7 +464,20 @@ def _require_visible_after(
         publisher_id=preview.publisher_id,
         retained_branches=retired,
     )
-    api.require_no_visible_runs(tuple(sorted(affected)))
+    return inventory, tuple(sorted(affected))
+
+
+def _require_visible_after(
+    api: DisposableRolloverTransport,
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+    *,
+    projection_published: bool,
+) -> None:
+    _, affected = _observe_visible_after(
+        api, preview, candidate_oid, projection_published=projection_published
+    )
+    api.require_no_visible_runs(affected)
 
 
 def _require_after(
@@ -468,6 +518,7 @@ def _read_journal(
     name: str,
     *,
     expected: dict[str, Any] | None,
+    schema: str = "disposable_expired_rollover_intent_v1",
 ) -> tuple[list[dict[str, Any]], str, tuple[int, ...]]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
@@ -517,7 +568,7 @@ def _read_journal(
         intent = rows[0]["intent"]
         if (
             type(intent) is not dict
-            or intent.get("schema") != "disposable_expired_rollover_intent_v1"
+            or intent.get("schema") != schema
             or name
             != f"rollover-{_sha(intent.get('before_oid'), 'journal before OID')}.jsonl"
             or (
@@ -554,14 +605,18 @@ def _read_journal(
     return rows, hashlib.sha256(raw).hexdigest(), identity
 
 
-def _require_no_prior_intent(directory: int, name: str) -> None:
+def _require_no_prior_intent(
+    directory: int, name: str, *, schema: str = "disposable_expired_rollover_intent_v1"
+) -> None:
     # One unresolved rollover per dedicated repository journal directory.
     # A different candidate or expected OID must not bypass uncertainty.
     for filename in os.listdir(directory):
         if filename == name:
             raise FileExistsError("rollover journal exists; inspect without retry")
         if re.fullmatch(r"rollover-[0-9a-f]{40}\.jsonl", filename):
-            rows, _, _ = _read_journal(directory, filename, expected=None)
+            rows, _, _ = _read_journal(
+                directory, filename, expected=None, schema=schema
+            )
             if rows[-1]["stage"] != "VERIFIED":
                 raise ValueError(
                     "unresolved earlier rollover journal; inspect without retry"
@@ -586,12 +641,64 @@ def execute_disposable_rollover(
     if allow_disposable_mutation is not True:
         raise ValueError("disposable rollover requires explicit mutation opt-in")
     candidate = _require_target(preview, candidate_oid)
+    return _execute_journaled_rollover(
+        preview,
+        candidate,
+        api=api,
+        journal_directory=journal_directory,
+        intent=_intent(preview, candidate),
+        require_before=lambda: _require_before(api, preview, candidate),
+        require_after=lambda published: _require_after(
+            api, preview, candidate, projection_published=published
+        ),
+        schema="disposable_expired_rollover_intent_v1",
+        receipt_schema="disposable_expired_rollover_observation_v1",
+        flags=_FLAGS,
+    )
+
+
+def _execute_journaled_rollover(
+    preview: ExpiredRolloverPreview,
+    candidate: str,
+    *,
+    api: _RolloverTransport,
+    journal_directory: Path,
+    intent: dict[str, Any],
+    require_before: Callable[[], None],
+    require_after: Callable[[bool], None],
+    schema: str,
+    receipt_schema: str,
+    flags: dict[str, Any],
+    read_clock: Callable[[], int] | None = None,
+) -> dict[str, object]:
+    """Shared durability mechanism, not a target or authority decision."""
+    if type(preview) is not ExpiredRolloverPreview:
+        raise ValueError("journal requires native rollover preview")
+    _sha(preview.before_oid, "journal before OID")
+    _sha(candidate, "journal candidate OID")
+    if (
+        type(intent) is not dict
+        or intent.get("schema") != schema
+        or intent.get("before_oid") != preview.before_oid
+        or intent.get("candidate_oid") != candidate
+    ):
+        raise ValueError("journal intent target differs")
+    reserved = {
+        "schema",
+        "before_oid",
+        "candidate_oid",
+        "task_id",
+        "registry_persisted",
+        "projection_published",
+        "comment_id",
+    }
+    if type(flags) is not dict or reserved.intersection(flags):
+        raise ValueError("journal receipt flags collide with fixed fields")
     directory = _open_journal_directory(journal_directory, exclusive=True)
     name = f"rollover-{preview.before_oid}.jsonl"
     try:
-        _require_no_prior_intent(directory, name)
-        _require_before(api, preview, candidate)
-        intent = _intent(preview, candidate)
+        _require_no_prior_intent(directory, name, schema=schema)
+        require_before()
         timing = preview.after_projection.lease_timing
         assert timing is not None
         if (
@@ -614,9 +721,10 @@ def execute_disposable_rollover(
 
         def clock() -> int:
             nonlocal minimum
-            observed = _utc_us(_clock())
+            observed = _utc_us(_clock()) if read_clock is None else read_clock()
             if (
-                not minimum <= observed < timing.expires_us
+                type(observed) is not int
+                or not minimum <= observed < timing.expires_us
                 or observed < timing.heartbeat_us
             ):
                 raise ValueError(
@@ -644,7 +752,9 @@ def execute_disposable_rollover(
                 )
 
             def check_journal() -> None:
-                rows, _, identity = _read_journal(directory, name, expected=intent)
+                rows, _, identity = _read_journal(
+                    directory, name, expected=intent, schema=schema
+                )
                 if (
                     _directory_identity(journal_directory.lstat()) != directory_info
                     or _directory_identity(os.fstat(directory)) != directory_info
@@ -656,10 +766,10 @@ def execute_disposable_rollover(
 
             record("PREPARED")
             os.fsync(directory)
-            _require_before(api, preview, candidate)
+            require_before()
             check_journal()
             record("REF-DISPATCH-INTENT")
-            _require_before(api, preview, candidate)
+            require_before()
             check_journal()
             clock()
             try:
@@ -672,11 +782,11 @@ def execute_disposable_rollover(
                     raise ValueError("rollover ref acknowledgement differs")
                 check_journal()
                 record("REF-ACKNOWLEDGED")
-                _require_after(api, preview, candidate, projection_published=False)
+                require_after(False)
                 check_journal()
                 record("REF-VERIFIED")
                 record("PROJECTION-DISPATCH-INTENT")
-                _require_after(api, preview, candidate, projection_published=False)
+                require_after(False)
                 check_journal()
                 clock()
                 comment_id = api.dispatch_projection(preview)
@@ -684,7 +794,7 @@ def execute_disposable_rollover(
                     raise ValueError("rollover projection acknowledgement differs")
                 check_journal()
                 record("PROJECTION-ACKNOWLEDGED")
-                _require_after(api, preview, candidate, projection_published=True)
+                require_after(True)
                 check_journal()
                 record("VERIFIED")
                 check_journal()
@@ -693,14 +803,14 @@ def execute_disposable_rollover(
                     "rollover dispatch or readback uncertain; inspect without retry"
                 ) from exc
         return {
-            "schema": "disposable_expired_rollover_observation_v1",
+            "schema": receipt_schema,
             "before_oid": preview.before_oid,
             "candidate_oid": candidate,
             "task_id": preview.before_projection.status.task_id,
             "registry_persisted": True,
             "projection_published": True,
             "comment_id": preview.old_comment_id,
-            **_FLAGS,
+            **flags,
         }
     finally:
         os.close(directory)
@@ -762,6 +872,96 @@ def inspect_disposable_rollover(
         os.close(directory)
 
 
+def _restore_preview_from_intent(
+    api: GitObjectReadApi,
+    intent: dict[str, Any],
+    before_oid: str,
+    candidate_oid: str,
+) -> ExpiredRolloverPreview:
+    """Reconstruct from immutable objects; the caller must enforce target policy."""
+    from tools.agent_repo.coordination.github_state import render_status_comment
+    from tools.agent_repo.coordination.registry import parse_registry_bytes
+    from tools.agent_repo.coordination.serde import task_packet_from_payload
+    from tools.github_coordination_cooperative_enrollment import _require_registry_tree
+    from tools.github_coordination_expired_rollover import _derive_successor
+    from tools.github_coordination_lease_history import require_rollover_history_message
+    from tools.github_coordination_registry_reader import GitHubRegistryObjectReader
+
+    repository = intent.get("repository")
+    if not valid_repository_full_name(repository):
+        raise ValueError("recovery intent repository differs")
+    reader = GitHubRegistryObjectReader(
+        api,
+        expected_repository=repository,
+        registry_path="coordination/registry.json",
+    )
+    before_raw = reader.read_registry_bytes(repository, before_oid)
+    after_raw = reader.read_registry_bytes(repository, candidate_oid)
+    before = parse_registry_bytes(before_raw)
+    after = parse_registry_bytes(after_raw)
+    _require_registry_tree(api, before_oid, before_raw, root_repository=repository)
+    _require_registry_tree(
+        api, candidate_oid, after_raw, parent=before_oid, root_repository=repository
+    )
+    try:
+        packet = task_packet_from_payload(intent["previous_packet"])
+        old = next(
+            entry for entry in before.entries if entry.status.task_id == packet.task_id
+        )
+        new = next(
+            entry for entry in after.entries if entry.status.task_id == packet.task_id
+        )
+        main = _sha(new.status.base_sha, "recovery main")
+        head = _sha(new.status.head_sha, "recovery head")
+        new_packet, derived, derived_registry = _derive_successor(
+            before,
+            old,
+            packet,
+            main=main,
+            head=head,
+            observed_at_us=intent["observed_at_us"],
+        )
+        if derived != new or derived_registry != after:
+            raise ValueError("recovery registry differs from derived transition")
+        if (
+            type(intent["issue_identity"]) is not list
+            or type(intent["main_first_parent_chain"]) is not list
+        ):
+            raise ValueError("journal identity and ancestry require native arrays")
+        _require_native_issue_identity(tuple(intent["issue_identity"]))
+        preview = ExpiredRolloverPreview(
+            repository=repository,
+            repository_node_id=intent["repository_node_id"],
+            repository_id=intent["repository_id"],
+            registry_ref=REGISTRY_REF,
+            before_oid=before_oid,
+            before_registry=before,
+            before_registry_digest=before.digest(),
+            before_projection=old,
+            old_packet=packet,
+            new_packet=new_packet,
+            after_projection=new,
+            after_registry=after,
+            after_registry_digest=after.digest(),
+            old_comment_id=intent["comment_id"],
+            publisher_id=intent["publisher_id"],
+            issue_identity=tuple(intent["issue_identity"]),
+            other_comments_sha256=intent["other_comments_sha256"],
+            old_comment_body=render_status_comment(old.status),
+            new_comment_body=render_status_comment(new.status),
+            issue_roster_sha256=intent["issue_roster_sha256"],
+            candidate_head_sha=head,
+            main_first_parent_chain=tuple(intent["main_first_parent_chain"]),
+            reconciliation_report_sha256=intent["reconciliation_report_sha256"],
+            observed_at_us=intent["observed_at_us"],
+            expected_registry_root_oid=intent["root_oid"],
+        )
+    except (KeyError, TypeError, StopIteration) as exc:
+        raise ValueError("rollover journal cannot reconstruct proposal") from exc
+    require_rollover_history_message(api, candidate_oid=candidate_oid, preview=preview)
+    return preview
+
+
 def recover_disposable_rollover(
     *,
     expected_before_oid: str,
@@ -775,14 +975,6 @@ def recover_disposable_rollover(
     alone is never trusted as authority; exact old/new Registry bytes and the
     canonical rollover witness are independently re-read.
     """
-    from tools.agent_repo.coordination.github_state import render_status_comment
-    from tools.agent_repo.coordination.registry import parse_registry_bytes
-    from tools.agent_repo.coordination.serde import task_packet_from_payload
-    from tools.github_coordination_cooperative_enrollment import _require_registry_tree
-    from tools.github_coordination_expired_rollover import _derive_successor
-    from tools.github_coordination_lease_history import require_rollover_history_message
-    from tools.github_coordination_registry_reader import GitHubRegistryObjectReader
-
     before_oid = _sha(expected_before_oid, "recovery before OID")
     candidate_oid = _sha(expected_candidate_oid, "recovery candidate OID")
     if before_oid == candidate_oid:
@@ -802,77 +994,9 @@ def recover_disposable_rollover(
             or intent.get("registry_ref") != REGISTRY_REF
         ):
             raise ValueError("recovery journal target differs")
-        reader = GitHubRegistryObjectReader(
-            api,
-            expected_repository=repository,
-            registry_path="coordination/registry.json",
-        )
-        before_raw = reader.read_registry_bytes(repository, before_oid)
-        after_raw = reader.read_registry_bytes(repository, candidate_oid)
-        before = parse_registry_bytes(before_raw)
-        after = parse_registry_bytes(after_raw)
-        _require_registry_tree(api, before_oid, before_raw, root_repository=repository)
-        _require_registry_tree(
-            api, candidate_oid, after_raw, parent=before_oid, root_repository=repository
-        )
-        try:
-            packet = task_packet_from_payload(intent["previous_packet"])
-            old = next(
-                entry
-                for entry in before.entries
-                if entry.status.task_id == packet.task_id
-            )
-            new = next(
-                entry
-                for entry in after.entries
-                if entry.status.task_id == packet.task_id
-            )
-            main = _sha(new.status.base_sha, "recovery main")
-            head = _sha(new.status.head_sha, "recovery head")
-            new_packet, derived, derived_registry = _derive_successor(
-                before,
-                old,
-                packet,
-                main=main,
-                head=head,
-                observed_at_us=intent["observed_at_us"],
-            )
-            if derived != new or derived_registry != after:
-                raise ValueError("recovery registry differs from derived transition")
-            preview = ExpiredRolloverPreview(
-                repository=repository,
-                repository_node_id=intent["repository_node_id"],
-                repository_id=intent["repository_id"],
-                registry_ref=REGISTRY_REF,
-                before_oid=before_oid,
-                before_registry=before,
-                before_registry_digest=before.digest(),
-                before_projection=old,
-                old_packet=packet,
-                new_packet=new_packet,
-                after_projection=new,
-                after_registry=after,
-                after_registry_digest=after.digest(),
-                old_comment_id=intent["comment_id"],
-                publisher_id=intent["publisher_id"],
-                issue_identity=tuple(intent["issue_identity"]),
-                other_comments_sha256=intent["other_comments_sha256"],
-                old_comment_body=render_status_comment(old.status),
-                new_comment_body=render_status_comment(new.status),
-                issue_roster_sha256=intent["issue_roster_sha256"],
-                candidate_head_sha=head,
-                main_first_parent_chain=tuple(intent["main_first_parent_chain"]),
-                reconciliation_report_sha256=intent["reconciliation_report_sha256"],
-                observed_at_us=intent["observed_at_us"],
-                expected_registry_root_oid=intent["root_oid"],
-            )
-        except (KeyError, TypeError, StopIteration) as exc:
-            raise ValueError("rollover journal cannot reconstruct proposal") from exc
+        preview = _restore_preview_from_intent(api, intent, before_oid, candidate_oid)
         _require_target(preview, candidate_oid)
         api.require_identity(preview)
-        require_rollover_history_message(
-            api, candidate_oid=candidate_oid, preview=preview
-        )
         if _canonical_record(intent) != _canonical_record(
             _intent(preview, candidate_oid)
         ):

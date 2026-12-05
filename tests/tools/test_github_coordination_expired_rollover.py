@@ -669,3 +669,53 @@ def test_native_git_readback_rejects_non_native_preview_fields(tmp_path, field):
     git.plan = replace(git.plan, **{field: object()})
     with pytest.raises(ValueError):
         git.inspect()
+
+
+@pytest.mark.parametrize("index", [0, 1, 5])
+def test_native_git_readback_rejects_integer_shaped_float_issue_identity(
+    tmp_path, index
+):
+    from tools.github_coordination_expired_rollover import (
+        verify_expired_rollover_candidate,
+    )
+
+    git = NativeGitRollover(tmp_path)
+    identity = list(git.plan.issue_identity)
+    identity[index] = float(identity[index])
+    changed = replace(git.plan, issue_identity=tuple(identity))
+    assert changed == git.plan
+    before = git.git("show-ref")
+    with pytest.raises(ValueError, match="native"):
+        verify_expired_rollover_candidate(changed, candidate_oid=git.after, api=git.api)
+    assert git.git("show-ref") == before
+    git.stage_branch()
+    git.plan = changed
+    with pytest.raises(ValueError, match="native"):
+        git.inspect()
+
+
+class _IntAlias(int):
+    pass
+
+
+class _StrAlias(str):
+    pass
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4, 5])
+@pytest.mark.parametrize("kind", ["subclass", "wrong-type"])
+def test_native_issue_identity_rejects_non_native_field_types(index, kind):
+    from tools.github_coordination_expired_rollover import (
+        _require_native_issue_identity,
+    )
+
+    identity = (1, 1, "I_test", "https://api.github.com/repos/test/repo", "open", 0)
+    _require_native_issue_identity(identity)
+    row = list(identity)
+    value = identity[index]
+    if kind == "subclass":
+        row[index] = _IntAlias(value) if type(value) is int else _StrAlias(value)
+    else:
+        row[index] = bool(value) if type(value) is int else value.encode()
+    with pytest.raises(ValueError, match="native"):
+        _require_native_issue_identity(tuple(row))

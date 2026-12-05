@@ -18,6 +18,7 @@ from tools.github_coordination_issue_projection import observe_issue_projection
 
 REPO = "shuntatsu/trade_rl"
 ISSUE = 1067
+ISSUE_URL = f"https://api.github.com/repos/{REPO}/issues/{ISSUE}"
 NODE = "I_kwDO_TASK_1067"
 AUTHOR = 148511409
 STATUS = TaskStatusRecord(
@@ -49,12 +50,14 @@ class FakeApi:
         self.comments = [
             dict(
                 id=15,
+                issue_url=ISSUE_URL,
                 user={"id": AUTHOR},
                 body=render_status_comment(STATUS),
                 updated_at="2026-11-03T11:59:00Z",
             ),
             dict(
                 id=16,
+                issue_url=ISSUE_URL,
                 user={"id": 999},
                 body="ordinary discussion",
                 updated_at="2026-11-03T11:59:30Z",
@@ -191,6 +194,7 @@ def test_complete_multi_page_comment_roster_is_observed_twice() -> None:
     api.comments = [api.comments[0]] + [
         {
             "id": 20 + index,
+            "issue_url": ISSUE_URL,
             "user": {"id": 999},
             "body": f"other discussion {index}",
             "updated_at": "2026-11-03T11:59:30Z",
@@ -229,7 +233,13 @@ def test_malformed_comment_fields_fail_closed(changed: str) -> None:
 def test_full_last_page_requires_empty_terminal_page(count: int) -> None:
     api = FakeApi()
     api.comments = [api.comments[0]] + [
-        dict(id=20 + i, user={"id": 999}, body="discussion", updated_at="now")
+        dict(
+            id=20 + i,
+            issue_url=ISSUE_URL,
+            user={"id": 999},
+            body="discussion",
+            updated_at="now",
+        )
         for i in range(count - 1)
     ]
     api.issue["comments"] = count
@@ -257,6 +267,7 @@ def test_extra_comment_after_declared_full_page_is_rejected(
                 return [
                     dict(
                         id=9999,
+                        issue_url=ISSUE_URL,
                         user={"id": AUTHOR},
                         body=render_status_comment(STATUS),
                         updated_at="now",
@@ -266,7 +277,13 @@ def test_extra_comment_after_declared_full_page_is_rejected(
 
     api = ExtraPageApi()
     api.comments = [api.comments[0]] + [
-        dict(id=20 + i, user={"id": 999}, body="discussion", updated_at="now")
+        dict(
+            id=20 + i,
+            issue_url=ISSUE_URL,
+            user={"id": 999},
+            body="discussion",
+            updated_at="now",
+        )
         for i in range(count - 1)
     ]
     api.issue["comments"] = count
@@ -286,6 +303,7 @@ def test_extra_comment_after_declared_full_page_is_rejected(
         ),
         ("issue", "state", "closed", "Issue identity"),
         ("issue", "updated_at", "now", "Issue updated_at"),
+        ("comment", "issue_url", ISSUE_URL, "comment Issue identity"),
         ("comment", "body", render_status_comment(STATUS), "Issue comment body"),
         ("comment", "updated_at", "now", "Issue comment body"),
     ],
@@ -537,3 +555,37 @@ def test_issue_projection_preserves_valid_comment_text(body: str) -> None:
     assert result.cleanup_authorized is False
     assert api.issue_reads == 3 and api.comment_reads == 2
     assert all(method == "GET" for method, _, _ in api.requests)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "",
+        1067,
+        ISSUE_URL + "0",
+        ISSUE_URL.replace(REPO, "other/trade_rl"),
+        ISSUE_URL.replace("shuntatsu", "ſhuntatsu"),
+        ISSUE_URL + "?extra=1",
+    ],
+)
+def test_comment_issue_identity_rejected(url):
+    api = FakeApi()
+    if url is None:
+        api.comments[0].pop("issue_url")
+    else:
+        api.comments[0]["issue_url"] = url
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        _read(api)
+
+
+def test_comment_issue_identity_second_scan_rejected():
+    class Api(FakeApi):
+        def _request_json(self, method, suffix, *, query=None):
+            result = super()._request_json(method, suffix, query=query)
+            if query is not None and self.comment_reads == 2:
+                result[-1]["issue_url"] = ISSUE_URL + "0"
+            return result
+
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        _read(Api())

@@ -383,6 +383,21 @@ def preview_expired_rollover(
     )
 
 
+def _require_native_issue_identity(value: object) -> None:
+    # The canonical Issue identity is (id, number, node_id, repository_url,
+    # state, comments). Python equality alone equates int with float/bool.
+    if (
+        type(value) is not tuple
+        or len(value) != 6
+        or any(type(value[i]) is not int for i in (0, 1, 5))
+        or any(type(value[i]) is not str for i in (2, 3, 4))
+        or value[0] < 1
+        or value[1] < 1
+        or value[5] < 0
+    ):
+        raise ValueError("rollover Issue identity requires exact native fields")
+
+
 def _inspect_rollover(
     preview: ExpiredRolloverPreview,
     *,
@@ -425,6 +440,7 @@ def _inspect_rollover(
         or preview.before_registry.digest() != preview.before_registry_digest
     ):
         raise ValueError("rollover preview identity differs")
+    _require_native_issue_identity(preview.issue_identity)
     old = preview.before_projection
     old_status = old.status
     main = _sha(preview.new_packet.base_sha, "new main")

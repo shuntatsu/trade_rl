@@ -412,6 +412,10 @@ class _WriterApi(_ProductionRolloverReadApi):
             self._projection_sent = True
         else:
             raise ValueError("production HTTP write scope differs")
+        return self._send_scoped(method, url, raw)
+
+    def _send_scoped(self, method: str, url: str, raw: bytes) -> dict[str, Any]:
+        """Send a body already restricted by the calling exact protocol."""
         self._budget()
         request = urllib.request.Request(
             url,

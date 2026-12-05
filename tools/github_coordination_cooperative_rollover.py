@@ -679,10 +679,25 @@ def _execute(
         if tx._read_refs(api, preview) != expected:
             raise ValueError("production rollover after fence changed")
 
+    from tools.github_coordination_partial_reconciliation import (
+        _verify_prior_resolution,
+    )
+
     return tx._execute_journaled_rollover(
         preview,
         candidate,
         api=api,
+        verify_resolved_prior=lambda directory, filename, first: (
+            _verify_prior_resolution(
+                api,
+                tx._snapshot(preview, preview.before_oid, after=False),
+                _sha(preview.expected_registry_root_oid, "current registry root"),
+                preview.new_packet.base_sha,
+                directory,
+                filename,
+                first,
+            )
+        ),
         journal_directory=journal_directory,
         intent=intent,
         require_before=before,
@@ -704,6 +719,67 @@ def _execute(
 class _PartialObservationPins:
     main_sha: str
     journal_sha256: str
+
+
+def _reconstruct_recovery_intent(
+    api: _ProductionTransport,
+    intent: dict[str, Any],
+    *,
+    before: str,
+    candidate: str,
+    digest: str,
+) -> tuple[ExpiredRolloverPreview, dict[str, Any]]:
+    """Validate the original immutable proposal without treating it as authority."""
+    if (
+        intent.get("repository") != REPOSITORY
+        or intent.get("candidate_oid") != candidate
+    ):
+        raise ValueError("production recovery target differs")
+    auth = _mapping(
+        intent.get("owner_authorization"),
+        {
+            "evidence_sha256",
+            "owner_comment_id",
+            "owner_body_sha256",
+            "binding",
+            "implementation",
+            "archive_digests",
+            "evidence_manifest",
+        },
+        "recovery owner authorization",
+    )
+    if auth["evidence_sha256"] != digest:
+        raise ValueError("production recovery evidence pin differs")
+    preview = tx._restore_preview_from_intent(api, intent, before, candidate)
+    _target(preview, candidate)
+    manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
+    manifest, digests = _decode_manifest(
+        manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
+    )
+    if (
+        hashlib.sha256(manifest_bytes).hexdigest() != digest
+        or tx._canonical_record(auth["binding"])
+        != tx._canonical_record(manifest["binding"])
+        or tx._canonical_record(auth["implementation"])
+        != tx._canonical_record(manifest["implementation"])
+        or auth["archive_digests"] != sorted(digests)
+    ):
+        raise ValueError(
+            "production recovery evidence manifest differs from approved digest"
+        )
+    _positive(auth["owner_comment_id"], "journal owner approval comment")
+    if tx._canonical_record(intent) != tx._canonical_record(
+        {**_base_intent(preview, candidate), "owner_authorization": auth}
+    ):
+        raise ValueError("production journal intent differs from immutable candidate")
+    body = _render_owner_rollover_authorization(
+        preview, candidate, digest, schema=manifest["schema"]
+    )
+    if hashlib.sha256(body.encode()).hexdigest() != auth["owner_body_sha256"] or auth[
+        "binding"
+    ]["intent_sha256"] != _digest(_base_intent(preview, candidate)):
+        raise ValueError("production journal approval binding differs")
+    return preview, manifest
 
 
 def _recover(
@@ -729,59 +805,9 @@ def _recover(
         ):
             raise ValueError("partial rollover journal digest or stage differs")
         intent = first[0][0]["intent"]
-        if (
-            intent.get("repository") != REPOSITORY
-            or intent.get("candidate_oid") != candidate
-        ):
-            raise ValueError("production recovery target differs")
-        auth = _mapping(
-            intent.get("owner_authorization"),
-            {
-                "evidence_sha256",
-                "owner_comment_id",
-                "owner_body_sha256",
-                "binding",
-                "implementation",
-                "archive_digests",
-                "evidence_manifest",
-            },
-            "recovery owner authorization",
+        preview, _ = _reconstruct_recovery_intent(
+            api, intent, before=before, candidate=candidate, digest=digest
         )
-        if auth["evidence_sha256"] != digest:
-            raise ValueError("production recovery evidence pin differs")
-        preview = tx._restore_preview_from_intent(api, intent, before, candidate)
-        _target(preview, candidate)
-        manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
-        manifest, digests = _decode_manifest(
-            manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
-        )
-        if (
-            hashlib.sha256(manifest_bytes).hexdigest() != digest
-            or tx._canonical_record(auth["binding"])
-            != tx._canonical_record(manifest["binding"])
-            or tx._canonical_record(auth["implementation"])
-            != tx._canonical_record(manifest["implementation"])
-            or auth["archive_digests"] != sorted(digests)
-        ):
-            raise ValueError(
-                "production recovery evidence manifest differs from approved digest"
-            )
-        _positive(auth["owner_comment_id"], "journal owner approval comment")
-        if tx._canonical_record(intent) != tx._canonical_record(
-            {**_base_intent(preview, candidate), "owner_authorization": auth}
-        ):
-            raise ValueError(
-                "production journal intent differs from immutable candidate"
-            )
-        body = _render_owner_rollover_authorization(
-            preview, candidate, digest, schema=manifest["schema"]
-        )
-        if hashlib.sha256(body.encode()).hexdigest() != auth[
-            "owner_body_sha256"
-        ] or auth["binding"]["intent_sha256"] != _digest(
-            _base_intent(preview, candidate)
-        ):
-            raise ValueError("production journal approval binding differs")
         api.require_identity(preview)
         refs = tx._read_refs(api, preview)
         state: object

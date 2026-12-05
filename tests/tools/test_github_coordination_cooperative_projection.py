@@ -1366,3 +1366,12 @@ def test_advance_inspection_never_accepts_changed_evidence(
             assert len(g.calls) == calls
     assert journal.read_bytes() == original
     assert len(g.comment_writes) == len(g.mutations) == 1
+
+
+def test_comment_issue_identity_drift_refuses_patch(server):
+    server.old_comment()
+    plan = preview(server)
+    server.comments[0]["issue_url"] = URL + f"/issues/{ISSUE + 1}"
+    with pytest.raises(ValueError, match="comment Issue identity"):
+        publish(server, plan)
+    assert not server.comment_writes

@@ -97,6 +97,7 @@ jobs:
             tests/tools/test_github_coordination_lease_history.py \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
+            tests/tools/test_github_coordination_cooperative_rollover.py::test_optional_historical_archives_do_not_block_current_task_rollover \
             tests/tools/test_github_coordination_rollover_transaction.py::test_native_transaction_ref_and_issue_exactly_once \
             tests/tools/test_github_coordination_rollover_transaction.py::test_recovery_reconstructs_from_journal_after_lease_expires \
             tests/tools/test_github_coordination_rollover_http.py::test_wire_transaction_and_independent_recovery \

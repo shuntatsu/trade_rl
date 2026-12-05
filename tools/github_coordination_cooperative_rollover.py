@@ -1,8 +1,9 @@
 """Owner-authorized production rollover; an observed HOLD is never a grant.
 
-The trusted owner must separately approve exact reconciled historical evidence
-and reviewed source. The archive and review statements remain owner-attested,
-not machine proofs of deleted history or provider independence. Only the
+The trusted owner must approve a fresh, exact scoped reconciliation and
+reviewed source. Nonessential historical archives are optional; unavailable
+records are not proof of absence. Material conflicts still prevent dispatch.
+The approval remains owner-attested, not proof of global historical completeness. Only the
 fixed production transport can execute the public mutation entry point.
 """
 
@@ -45,7 +46,8 @@ from tools.github_coordination_rollover_source import RolloverSourceProof, TreeE
 from tools.github_lease_reconciliation import _sha
 
 _SCHEMA = "cooperative_expired_rollover_intent_v1"
-_EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v1"
+_LEGACY_EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v1"
+_EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v2"
 _MAX_EVIDENCE_BYTES = 64 * 1024
 _MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 _ARCHIVE_SCOPES = frozenset(
@@ -57,12 +59,25 @@ _ARCHIVE_SCOPES = frozenset(
     )
 )
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_OWNER_STATEMENT = (
+_LEGACY_OWNER_STATEMENT = (
     "I authorize exactly this same-owner expired-epoch rollover. "
     "I have reconciled the complete Task roster and historical Issue/PR/workflow/artifact evidence "
     "including missing or expired records, accepted the exact candidate source review and implementation review/CI, "
     "reviewed the exact candidate workflow effects and permissions, "
     "and quiesced other writers for the transaction. No unresolved historical or source conflict remains. "
+    "This does not authorize deletion, economic execution, automatic retry or rollback."
+)
+_OWNER_STATEMENT = (
+    "I authorize exactly this same-owner expired-epoch rollover. "
+    "I have reconciled the registered Task contract and current visible "
+    "Issue/PR/ref/workflow/attempt/job/artifact evidence for this transition, "
+    "accepted the exact candidate source review and implementation review/CI, "
+    "reviewed the exact candidate workflow effects and permissions, "
+    "and quiesced other writers for the transaction. "
+    "No known unresolved conflict material to this transition remains. "
+    "I accept the bounded residual risk of unavailable nonessential historical records "
+    "and do not claim complete historical Task or artifact rosters. "
+    "Missing safety-critical evidence or active/conflicting work is not waived. "
     "This does not authorize deletion, economic execution, automatic retry or rollback."
 )
 _FLAGS = {
@@ -167,10 +182,29 @@ def _base_intent(preview: ExpiredRolloverPreview, candidate_oid: str) -> dict[st
 def render_owner_rollover_authorization(
     preview: ExpiredRolloverPreview, candidate_oid: str, evidence_sha256: str
 ) -> str:
-    """Render the proposed exact approval text, NOT an approval or publisher."""
+    """Render the proposed exact scoped approval text, NOT an approval or publisher."""
+    return _render_owner_rollover_authorization(
+        preview, candidate_oid, evidence_sha256, schema=_EVIDENCE_SCHEMA
+    )
+
+
+def _render_owner_rollover_authorization(
+    preview: ExpiredRolloverPreview,
+    candidate_oid: str,
+    evidence_sha256: str,
+    *,
+    schema: str,
+) -> str:
+    if schema == _EVIDENCE_SCHEMA:
+        marker, statement = "v2", _OWNER_STATEMENT
+    elif schema == _LEGACY_EVIDENCE_SCHEMA:
+        # Reproduce immutable historical journal text; not a new dispatch grant.
+        marker, statement = "v1", _LEGACY_OWNER_STATEMENT
+    else:
+        raise ValueError("unknown owner evidence schema")
     intent = _base_intent(preview, candidate_oid)
     data = {
-        "schema": _EVIDENCE_SCHEMA,
+        "schema": schema,
         "repository": REPOSITORY,
         "task_id": preview.old_packet.task_id,
         "before_oid": preview.before_oid,
@@ -181,8 +215,8 @@ def render_owner_rollover_authorization(
         "evidence_sha256": _digest_pin(evidence_sha256, "owner evidence digest"),
     }
     return (
-        "<!-- cooperative-rollover-owner-authorization-v1 -->\n"
-        + _OWNER_STATEMENT
+        f"<!-- cooperative-rollover-owner-authorization-{marker} -->\n"
+        + statement
         + "\n\n```json\n"
         + tx._canonical_record(data).decode("utf-8")
         + "\n```\n"
@@ -249,6 +283,7 @@ def _decode_manifest(
     *,
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
+    allow_legacy: bool = False,
 ) -> tuple[dict[str, Any], set[str]]:
     if type(raw) is not bytes or not 0 < len(raw) <= _MAX_EVIDENCE_BYTES:
         raise ValueError(
@@ -275,14 +310,17 @@ def _decode_manifest(
         },
         "owner evidence",
     )
+    legacy = allow_legacy is True and evidence["schema"] == _LEGACY_EVIDENCE_SCHEMA
+    statement = _LEGACY_OWNER_STATEMENT if legacy else _OWNER_STATEMENT
     if (
         tx._canonical_record(evidence) != raw
-        or evidence["schema"] != _EVIDENCE_SCHEMA
-        or evidence["owner_statement"] != _OWNER_STATEMENT
+        or type(evidence["schema"]) is not str
+        or (not legacy and evidence["schema"] != _EVIDENCE_SCHEMA)
+        or evidence["owner_statement"] != statement
     ):
         raise ValueError("owner evidence canonical bytes or statement differs")
     if type(evidence["unresolved"]) is not list or evidence["unresolved"]:
-        raise ValueError("unresolved historical evidence prevents rollover")
+        raise ValueError("unresolved material evidence prevents rollover")
     binding = _mapping(
         evidence["binding"],
         {
@@ -300,7 +338,7 @@ def _decode_manifest(
     if binding["intent_sha256"] != _digest(_base_intent(preview, candidate_oid)):
         raise ValueError("owner evidence is for a different exact rollover intent")
     archive = evidence["archive"]
-    if type(archive) is not list or not 4 <= len(archive) <= 64:
+    if type(archive) is not list or not (4 if legacy else 0) <= len(archive) <= 64:
         raise ValueError("owner historical archive roster differs")
     scopes = set()
     digests = set()
@@ -322,8 +360,8 @@ def _decode_manifest(
             raise ValueError("duplicate historical archive reference")
         references.add((scope, ref))
         digests.add(digest)
-    if scopes != _ARCHIVE_SCOPES:
-        raise ValueError("owner archive must cover every historical scope")
+    if legacy and scopes != _ARCHIVE_SCOPES:
+        raise ValueError("legacy owner archive must cover every historical scope")
     review = _mapping(
         evidence["conflict_review"],
         {
@@ -655,6 +693,7 @@ def _execute(
             **_FLAGS,
             "owner_authorization_observed": True,
             "historical_roster_machine_verified": False,
+            "nonessential_historical_archive_required": False,
             "external_writers_excluded": False,
         },
     )
@@ -701,7 +740,7 @@ def _recover(
         _target(preview, candidate)
         manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
         manifest, digests = _decode_manifest(
-            manifest_bytes, preview=preview, candidate_oid=candidate
+            manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
         )
         if (
             hashlib.sha256(manifest_bytes).hexdigest() != digest
@@ -721,7 +760,9 @@ def _recover(
             raise ValueError(
                 "production journal intent differs from immutable candidate"
             )
-        body = render_owner_rollover_authorization(preview, candidate, digest)
+        body = _render_owner_rollover_authorization(
+            preview, candidate, digest, schema=manifest["schema"]
+        )
         if hashlib.sha256(body.encode()).hexdigest() != auth[
             "owner_body_sha256"
         ] or auth["binding"]["intent_sha256"] != _digest(
@@ -824,9 +865,10 @@ def execute_cooperative_rollover(
     """One reviewed, owner-authorized production transaction, not a generic writer.
 
     Candidates must already be remotely readable immutable objects. The trusted
-    owner's exact acceptance on Issue #1057 must bind separately reconciled
-    historical evidence and the reviewed candidate. All other writers must
-    remain quiescent. Never replay uncertain intents or delete retained refs.
+    owner's exact acceptance on Issue #1057 must bind the fresh scoped
+    reconciliation, reviewed candidate, and residual historical risk.
+    Nonessential archives may be omitted; all known material conflicts
+    must be resolved. All other writers must remain quiescent. Never replay uncertain intents or delete retained refs.
     """
     if apply is not True:
         raise ValueError("production rollover requires explicit owner apply=True")

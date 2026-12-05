@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,6 +60,8 @@ _RUN = re.compile(
     r"actions/runs/([1-9][0-9]{0,19})(?:/(artifacts|attempts/([1-9][0-9]{0,2})(/jobs)?))?"
 )
 _MAX_BYTES = 16 * 1024 * 1024
+_MAX_TRANSIENT_GET_RETRIES = 8
+_MAX_RETRY_AFTER_SECONDS = 10
 
 
 _MAX_CACHED_BYTES = 64 * 1024 * 1024
@@ -156,6 +159,30 @@ def _conditional_scope(suffix: str, query: dict[str, str] | None) -> bool:
     )
 
 
+class _TransientGetFailure(RuntimeError):
+    def __init__(self, delay: int) -> None:
+        super().__init__("production history GET failed")
+        self.delay = delay
+
+
+def _transient_get_delay(exc: urllib.error.HTTPError) -> int | None:
+    if exc.code not in (502, 503, 504):
+        return None
+    headers = exc.headers
+    values = None if headers is None else headers.get_all("Retry-After")
+    if values is None:
+        return 2
+    if (
+        type(values) is not list
+        or len(values) != 1
+        or type(values[0]) is not str
+        or re.fullmatch(r"[0-9]{1,2}", values[0]) is None
+        or int(values[0]) > _MAX_RETRY_AFTER_SECONDS
+    ):
+        return None
+    return max(2, int(values[0]))
+
+
 def _page(query: dict[str, str] | None, limit: int) -> bool:
     return (
         query is not None
@@ -184,8 +211,37 @@ class _ProductionHistoryReadApi:
         self._token = token
         self._branch = branch
         self._run_attempts: dict[int, int] = {}
+        self._transient_get_retries = 0
+
+    def _retry_get_budget(self) -> bool:
+        if self._transient_get_retries >= _MAX_TRANSIENT_GET_RETRIES:
+            return False
+        self._transient_get_retries += 1
+        return True
 
     def _read_response(
+        self,
+        suffix: str,
+        *,
+        query: dict[str, str] | None = None,
+        owner_identity: bool = False,
+    ) -> Any:
+        # The retry must use the same query, even if the caller retains
+        # a reference to the original mutable dictionary.
+        query = dict(query) if type(query) is dict else query
+        try:
+            return self._read_response_once(
+                suffix, query=query, owner_identity=owner_identity
+            )
+        except _TransientGetFailure as exc:
+            if not self._retry_get_budget():
+                raise RuntimeError("production history GET failed") from None
+            time.sleep(exc.delay)
+        return self._read_response_once(
+            suffix, query=query, owner_identity=owner_identity
+        )
+
+    def _read_response_once(
         self,
         suffix: str,
         *,
@@ -258,6 +314,9 @@ class _ProductionHistoryReadApi:
                 if exc.code != 304:
                     if cache is not None:
                         cache.forget(url)
+                    delay = _transient_get_delay(exc)
+                    if delay is not None and exc.geturl() == url:
+                        raise _TransientGetFailure(delay) from None
                     raise RuntimeError("production history GET failed") from None
                 if (
                     previous is None

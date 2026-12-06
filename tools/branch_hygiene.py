@@ -534,6 +534,8 @@ class GitHubApi:
             return
         if self._repository != "shuntatsu/trade_rl":
             raise ValueError("branch deletion is restricted to trade_rl")
+        if self._api_url != "https://api.github.com":
+            raise ValueError("branch deletion requires the exact GitHub API")
         # Revalidate the exact effective Git configuration at each batch.
         # The child environment replaces GIT_CONFIG_COUNT, so inspecting the
         # inherited environment alone could hide a different push destination.

@@ -392,6 +392,22 @@ def _task_status(obs: dict[str, Any], *, after: bool) -> TaskStatusRecord:
     return TaskStatusRecord(**obs["proposed_status" if after else "previous_status"])
 
 
+# Terminal dispatch has its own reviewed introduction. Do not make it
+# re-prove every rollover implementation successor since a different writer
+# was introduced. The prior VERIFIED rollover/owner manifest remains an
+# independent required proof, and current runtime and CI pins still apply.
+_TERMINAL_ANCHOR_PATHS = frozenset(
+    {
+        "tools/github_coordination_terminal_transaction.py",
+        "tools/github_coordination_terminal_history.py",
+        "tools/github_coordination_terminal_observation.py",
+        "tools/github_coordination_lease_history.py",
+        "tools/github_coordination_rollover_transaction.py",
+        "tools/github_coordination_partial_reconciliation.py",
+    }
+)
+
+
 class _TerminalDispatchApi(_WriterApi):
     """Fixed owner reader with two exact single-use mutation bodies."""
 
@@ -420,6 +436,10 @@ class _TerminalDispatchApi(_WriterApi):
 
     def require_approval(self) -> None:
         self.require_owner_acceptance(self._terminal_owner, self._terminal_body)
+
+    def _require_anchor_coverage(self, changed: set[str]) -> None:
+        if not _TERMINAL_ANCHOR_PATHS <= changed:
+            raise ValueError("implementation review did not cover the terminal writer")
 
     def require_terminal_implementation(self) -> None:
         manifest = self._terminal_intent["manifest"]

@@ -701,6 +701,7 @@ def _require_no_prior_intent(
         [int, str, tuple[list[dict[str, Any]], str, tuple[int, ...]]], bool
     ]
     | None = None,
+    pending_terminal_readback: tuple[str, str] | None = None,
 ) -> dict[str, _PriorResolution]:
     # One unresolved rollover per dedicated repository journal directory.
     # A different candidate or expected OID must not bypass uncertainty.
@@ -711,7 +712,11 @@ def _require_no_prior_intent(
             _require_no_unresolved_terminal,
         )
 
-        _require_no_unresolved_terminal(directory)
+        _require_no_unresolved_terminal(
+            directory, pending_readback=pending_terminal_readback
+        )
+    elif pending_terminal_readback is not None:
+        raise ValueError("terminal ACK readback requires cooperative journal scope")
     if name in filenames:
         raise FileExistsError("rollover journal exists; inspect without retry")
     resolved = {}

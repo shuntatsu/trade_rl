@@ -453,6 +453,14 @@ def test_registry_tree_validation_through_rest_json_transport(
                 )
         return io.BytesIO(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    # A future HTTP injection-seam change must not send an actual request
+    # to the fixture host. Retain all existing request/response assertions.
+    import socket
+
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("REST grammar fixture attempted a real socket connection")
+
+    monkeypatch.setattr(socket, "create_connection", unexpected_connection)
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", response)
 
     def run():

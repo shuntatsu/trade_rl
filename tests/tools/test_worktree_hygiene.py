@@ -8,6 +8,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1535,3 +1536,194 @@ def test_backslash_parent_does_not_capture_sibling_registration(env: Env) -> Non
     assert result.outcome == "removed"
     assert not parent.exists()
     assert sibling.is_dir()
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty"])
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_omitted_nested_registration_blocks_removal(
+    env: Env, capsys: pytest.CaptureFixture[str], damage: str, after_plan: bool
+) -> None:
+    parent = env.add("retained-parent")
+    unrelated = env.add("unrelated")
+    child = parent / "missing-child"
+    if after_plan:
+        env.age(parent)
+        env.age(unrelated)
+        decisions = wh.plan_worktrees(
+            env.repo,
+            env.repo,
+            open_pulls=[],
+            origin_main_sha=wh.resolve_origin_main(env.repo),
+        )
+        assert sum(d.action == wh.REMOVABLE for d in decisions) == 2
+    git(env.repo, "worktree", "add", "-q", "--detach", str(child), "main")
+    gitdir = Path(git(child, "rev-parse", "--absolute-git-dir"))
+    # A missing checkout with an incomplete administrative pointer is silently
+    # omitted by native Git even though its detached HEAD/reflog still exist.
+    shutil.rmtree(child)
+    if damage == "missing":
+        (gitdir / "gitdir").unlink()
+    else:
+        (gitdir / "gitdir").write_bytes(b"")
+    env.age(parent)
+    env.age(unrelated)
+    head = (gitdir / "HEAD").read_bytes()
+    reflog = (gitdir / "logs" / "HEAD").read_bytes()
+    raw = subprocess.run(
+        ["git", "worktree", "list", "--porcelain", "-z"],
+        cwd=env.repo,
+        capture_output=True,
+        check=True,
+    )
+    assert not raw.stderr
+    assert raw.stdout.count(b"\0\0") == 3
+    assert len(list((env.repo / ".git" / "worktrees").iterdir())) == 3
+    if after_plan:
+        results = wh.apply_removals(env.repo, decisions)
+        assert len(results) == 2
+        assert all(r.outcome == "failed" for r in results)
+        assert all(
+            "incomplete worktree registration roster" in r.detail for r in results
+        )
+    else:
+        assert env.run("--apply", "--allow-ignored-data") == 2
+        assert "incomplete worktree registration roster" in capsys.readouterr().err
+    assert parent.is_dir() and unrelated.is_dir()
+    assert (gitdir / "HEAD").read_bytes() == head
+    assert (gitdir / "logs" / "HEAD").read_bytes() == reflog
+
+
+def test_direct_script_entrypoint_loads_shared_reader(env: Env) -> None:
+    script = Path(wh.__file__).resolve()
+    # A fresh interpreter outside the source repository must resolve the
+    # sibling package without inheriting PYTHONPATH from the test runner.
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(script), "--help"],
+        cwd=env.root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--apply" in result.stdout
+
+
+@pytest.mark.parametrize("selector", ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"])
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_repository_override_cannot_redirect_cleanup(
+    env: Env,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    after_plan: bool,
+) -> None:
+    source = env.add("source")
+    env.age(source)
+    other = env.root / "other"
+    git(env.root, "init", "-q", str(other))
+    (other / "README.md").write_text("another repository", encoding="utf-8")
+    git(other, "add", ".")
+    git(other, "commit", "-q", "-m", "other")
+    git(
+        other, "update-ref", "refs/remotes/origin/main", git(other, "rev-parse", "HEAD")
+    )
+    (other / ".git" / "info" / "exclude").write_text(".claude/\n", encoding="utf-8")
+    destination = other / ".claude" / "worktrees" / "stale"
+    destination.parent.mkdir(parents=True)
+    git(other, "worktree", "add", "-q", "--detach", str(destination), "main")
+    env.age(destination)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert sum(d.action == wh.REMOVABLE for d in decisions) == 1
+    before = {r: git(r, "worktree", "list", "--porcelain") for r in (env.repo, other)}
+    value = other if selector == "GIT_WORK_TREE" else other / ".git"
+    with monkeypatch.context() as patch:
+        patch.setenv(selector, str(value))
+        if after_plan:
+            (result,) = wh.apply_removals(env.repo, decisions)
+            assert result.outcome == "failed"
+            assert "Git repository environment overrides" in result.detail
+        else:
+            assert env.run("--apply") == 2
+            assert "Git repository environment overrides" in capsys.readouterr().err
+    assert source.is_dir() and destination.is_dir()
+    assert {r: git(r, "worktree", "list", "--porcelain") for r in before} == before
+
+
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_alternate_index_cannot_hide_uncommitted_payload(
+    env: Env,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    after_plan: bool,
+) -> None:
+    wt = env.add("alternate-index")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert sum(d.action == wh.REMOVABLE for d in decisions) == 1
+    admin = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    alternate = env.root / "alternate-index"
+    shutil.copyfile(admin / "index", alternate)
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_INDEX_FILE", str(alternate))
+        git(wt, "update-index", "--assume-unchanged", "README.md")
+    payload = wt / "README.md"
+    payload.write_text("unique uncommitted payload", encoding="utf-8")
+    env.age(wt)
+    assert git(wt, "status", "--porcelain")
+    before = (admin / "index").read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_INDEX_FILE", str(alternate))
+        assert git(wt, "status", "--porcelain") == ""
+        if after_plan:
+            (result,) = wh.apply_removals(env.repo, decisions)
+            assert result.outcome == "failed"
+            assert "Git index environment overrides" in result.detail
+        else:
+            assert env.run("--apply") == 2
+            assert "Git index environment overrides" in capsys.readouterr().err
+    assert payload.read_text(encoding="utf-8") == "unique uncommitted payload"
+    assert (admin / "index").read_bytes() == before
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+@pytest.mark.parametrize("after_plan", [False, True])
+def test_native_special_index_flags_cannot_hide_uncommitted_payload(
+    env: Env, capsys: pytest.CaptureFixture[str], flag: str, after_plan: bool
+) -> None:
+    wt = env.add("special-index")
+    env.age(wt)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    assert sum(d.action == wh.REMOVABLE for d in decisions) == 1
+    git(wt, "update-index", flag, "README.md")
+    payload = wt / "README.md"
+    payload.write_text("unique uncommitted payload", encoding="utf-8")
+    env.age(wt)
+    assert git(wt, "status", "--porcelain") == ""
+    assert any(
+        row in ("h README.md", "S README.md")
+        for row in git(wt, "ls-files", "-v").splitlines()
+    )
+    if after_plan:
+        (result,) = wh.apply_removals(env.repo, decisions)
+        assert result.outcome == "failed"
+        assert "special index flags" in result.detail
+    else:
+        assert reasons(plan(env, capsys))["special-index"] == "status-failed"
+        assert env.run("--apply") == 0
+    assert payload.read_text(encoding="utf-8") == "unique uncommitted payload"
+    assert env.exists(wt)

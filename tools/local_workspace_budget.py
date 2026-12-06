@@ -138,7 +138,15 @@ def _common_dir(cwd: Path) -> Path:
     return common_dir
 
 
-def _read_worktrees(cwd: Path) -> bytes:
+def require_native_git_repository() -> None:
+    """Refuse selectors that can redirect Git away from the supplied cwd."""
+    if any(key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")):
+        raise BudgetError("Git repository environment overrides are not supported")
+
+
+def read_complete_worktree_roster(cwd: Path) -> bytes:
+    """Read raw NUL-framed worktrees with an independent registration census."""
+    require_native_git_repository()
     # Git can silently omit an administrative directory with a missing or
     # empty gitdir file. The primary worktree plus every linked registration
     # must be accounted for, even when Git reports success without diagnostics.
@@ -244,13 +252,12 @@ def main(argv: Sequence[str] | None = None, *, cwd: Path | None = None) -> int:
     try:
         # The counts must describe the repository selected by cwd, not an
         # unrelated Git directory or worktree selected by inherited variables.
-        if any(
-            key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
-        ):
-            raise BudgetError("Git repository environment overrides are not supported")
+        require_native_git_repository()
         report = observe(
             lambda args: (
-                _read_worktrees(start) if args == WORKTREES else _read_branches(start)
+                read_complete_worktree_roster(start)
+                if args == WORKTREES
+                else _read_branches(start)
             )
         )
     except BudgetError as exc:

@@ -23,6 +23,7 @@ from tests.tools.test_github_coordination_production_rollover_preview import (
     TOKEN,
 )
 from tests.tools.test_next_epoch_independent import TwoEpochWire
+from tools import github_coordination_cooperative_rollover as core
 from tools import github_coordination_partial_reconciliation as repair
 from tools import github_coordination_rollover_transaction as tx
 from tools.agent_repo.coordination.leases import lease_branch_name
@@ -200,7 +201,9 @@ class ScaledWire(TwoEpochWire):
 
 
 @pytest.mark.parametrize("recover_ack", [False, True])
-def test_epoch3_capacity_at_observed_roster(tmp_path, monkeypatch, recover_ack):
+def test_epoch3_capacity_at_observed_roster(
+    tmp_path, monkeypatch, recover_ack, *, archive_prepared=False
+):
     monkeypatch.setattr(
         "tools.github_coordination_production_rollover_preview._clock", lambda: NOW
     )
@@ -302,6 +305,83 @@ def test_epoch3_capacity_at_observed_roster(tmp_path, monkeypatch, recover_ack):
     assert wire.git("for-each-ref") == before
     assert not (directory / f"rollover-{registry2}.jsonl").exists()
     wire.comment = current_comment
+    if archive_prepared:
+        # Match the real five-journal topology: one prospective epoch-3
+        # PREPARED-only interruption, content-addressed archival, then a
+        # distinct proposal and owner approval. Native Git and the existing
+        # synthetic HTTPS wire only; no production journal is accessed.
+        import os
+
+        wire.stage = "epoch3_abandoned_prepare"
+        attempted = directory / f"rollover-{registry2}.jsonl"
+        abandoned_candidate = wire.candidate
+        old_approval = deepcopy(wire.approval)
+        prior_writes = deepcopy(wire.writes)
+        original_record = tx._record
+
+        def interrupted_after_prepared(stream, stage, **fields):
+            original_record(stream, stage, **fields)
+            if stage == "PREPARED":
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                raise RuntimeError("fixture interruption after durable PREPARED")
+
+        with monkeypatch.context() as m:
+            m.setattr(tx, "_record", interrupted_after_prepared)
+            with pytest.raises(
+                RuntimeError, match="fixture interruption after durable PREPARED"
+            ):
+                wire.execute(directory)
+        old_bytes = attempted.read_bytes()
+        assert [json.loads(row)["stage"] for row in old_bytes.splitlines()] == [
+            "PREPARED"
+        ]
+        assert wire.writes == prior_writes
+        assert wire.git("for-each-ref") == before
+        assert wire.comment == current_comment
+        archived = core.archive_prepared_cooperative_rollover(
+            TOKEN,
+            task_id=TASK,
+            epoch=wire.epoch,
+            expected_before_oid=registry2,
+            expected_candidate_oid=abandoned_candidate,
+            expected_evidence_sha256=wire.evidence_digest,
+            expected_journal_sha256=hashlib.sha256(old_bytes).hexdigest(),
+            expected_current_main_sha=wire.main,
+            source_repository=wire.root,
+            implementation=wire.impl_pins,
+            journal_directory=directory,
+            record=True,
+        )
+        archive_path = directory / archived["archive_name"]
+        assert archived["remote_writes"] is False
+        assert archive_path.read_bytes() == old_bytes and not attempted.exists()
+        with pytest.raises(ValueError, match="abandoned PREPARED proposal"):
+            wire.execute(directory)
+        assert wire.writes == prior_writes
+        assert wire.git("for-each-ref") == before
+        assert wire.comment == current_comment
+        # Fresh lease timing creates a different immutable registry candidate.
+        # Preserve all prior owner comments; do not replace an old approval.
+        later += timedelta(seconds=1)
+        monkeypatch.setattr(tx, "_clock", lambda: later)
+        monkeypatch.setattr(
+            "tools.github_coordination_production_rollover_preview._clock",
+            lambda: later,
+        )
+        wire.approvals = [*wire.approvals, old_approval]
+        wire.parent_count += 1
+        wire.approval_id += 1
+        wire.stage = "epoch3_prepare_after_archive"
+        wire.setup_authorization()
+        assert wire.candidate != abandoned_candidate
+        assert wire.approval["id"] != old_approval["id"]
+        assert wire.plan.after_projection.status.lease_epoch == 3
+        assert wire.git("for-each-ref") == before
+        assert archive_path.read_bytes() == old_bytes
     wire.stage = "epoch3_execute"
     try:
         result = wire.execute(directory)
@@ -328,4 +408,12 @@ def test_epoch3_capacity_at_observed_roster(tmp_path, monkeypatch, recover_ack):
         assert readback.read_bytes() == readback_bytes
     new_journal = directory / f"rollover-{registry2}.jsonl"
     assert json.loads(new_journal.read_bytes().splitlines()[-1])["stage"] == "VERIFIED"
+    if archive_prepared:
+        assert archive_path.read_bytes() == old_bytes
+        assert (
+            json.loads(new_journal.read_bytes().splitlines()[0])["intent"][
+                "candidate_oid"
+            ]
+            != abandoned_candidate
+        )
     assert [x[0] for x in wire.writes] == ["refs", "projection", "refs", "projection"]

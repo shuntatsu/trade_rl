@@ -10,6 +10,7 @@ def test_windows_worktree_coverage_retriggers() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
     for path in (
         "tools/worktree_hygiene.py",
+        "tools/local_workspace_budget.py",
         "tests/tools/test_worktree_hygiene.py",
         "tests/architecture/test_worktree_windows_coverage.py",
     ):

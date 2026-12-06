@@ -140,7 +140,12 @@ class GitHubApi:
                 payload = response.read()
         except urllib.error.HTTPError as exc:
             # Error bodies and reason phrases are untrusted diagnostic input.
-            exc.close()
+            try:
+                exc.close()
+            except Exception:
+                # Cleanup failure must not expose untrusted error diagnostics
+                # or turn the rejected response into a successful request.
+                pass
             raise RuntimeError(
                 f"GitHub API {method} {suffix} failed: HTTP {exc.code}"
             ) from None

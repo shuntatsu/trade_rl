@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from copy import deepcopy
 from email.message import Message
 
 import pytest
@@ -25,6 +26,7 @@ from tests.tools.test_github_coordination_terminal_observation import (
 )
 from tests.tools.test_github_coordination_terminal_transaction import (
     _interrupt_after_terminal_projection_ack,
+    _interrupt_before_terminal_projection,
     _terminal_ack_readback_args,
     build_terminal_tx,
 )
@@ -34,13 +36,19 @@ from tools.github_coordination_production_workflow_history import (
 )
 from tools.github_coordination_terminal_transaction import (
     execute_cooperative_terminal_task,
+    execute_terminal_projection_repair,
     inspect_cooperative_terminal_task,
     record_acknowledged_terminal_readback,
     record_observed_terminal_outcome,
+    record_terminal_repair_readback,
+    render_terminal_repair_readback_authorization,
 )
 
 
-@pytest.mark.parametrize("terminal_mode", ["normal", "durable-ack", "lost-ack"])
+@pytest.mark.parametrize(
+    "terminal_mode",
+    ["normal", "durable-ack", "lost-ack", "registry-only", "repair-lost-ack"],
+)
 def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
     tmp_path, monkeypatch, terminal_mode
 ):
@@ -121,6 +129,12 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
             fault["kind"] = "projection_ack_loss"
             with pytest.raises(tx.RolloverReconciliationRequired):
                 execute_cooperative_terminal_task(TOKEN, **args)
+        elif terminal_mode in ("registry-only", "repair-lost-ack"):
+            # The actual CAS takes effect, but the response is lost before
+            # any projection intent can be recorded.
+            _interrupt_before_terminal_projection(
+                terminal_tx, monkeypatch, "REF-DISPATCH-INTENT"
+            )
         else:
             result = execute_cooperative_terminal_task(TOKEN, **args)
         assert stats.not_modified == sum(not_modified.values())
@@ -140,26 +154,106 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
         ),
         flush=True,
     )
-    assert sends == ["refs", "projection"]
+    repair_lost_ack = terminal_mode == "repair-lost-ack"
+    registry_only = terminal_mode in ("registry-only", "repair-lost-ack")
+    assert sends == (["refs"] if registry_only else ["refs", "projection"])
     if terminal_mode != "normal":
-        # Both readbacks require a separate authenticated local owner decision
-        # and conditional-read session. No second CAS or PATCH may be sent.
+        # Each resolution requires its own owner decision and conditional-read
+        # session. Registry-only repair may send a first PATCH, never a CAS.
         original_terminal = journal.read_bytes()
         before_recovery = wire.git("for-each-ref")
         old_charged = sum(charged.values())
         wire.stage = "terminal_ack_readback"
         lost_ack = terminal_mode == "lost-ack"
         recovery_args, _ = _terminal_ack_readback_args(
-            terminal_tx, monkeypatch, observed_outcome=lost_ack
+            terminal_tx,
+            monkeypatch,
+            observed_outcome=lost_ack,
+            repair_stage="REF-DISPATCH-INTENT" if registry_only else None,
         )
         recover = (
-            record_observed_terminal_outcome
+            execute_terminal_projection_repair
+            if registry_only
+            else record_observed_terminal_outcome
             if lost_ack
             else record_acknowledged_terminal_readback
         )
         with production_conditional_reads(TOKEN):
-            result = recover(TOKEN, **recovery_args)
-        assert result["terminal_ack_readback_verified"] is (not lost_ack)
+            if repair_lost_ack:
+                from tools import github_coordination_rollover_transaction as tx
+
+                fault["kind"] = "projection_ack_loss"
+                with pytest.raises(tx.RolloverReconciliationRequired):
+                    recover(TOKEN, **recovery_args)
+                fault["kind"] = None
+            else:
+                result = recover(TOKEN, **recovery_args)
+        if repair_lost_ack:
+            repair = (
+                journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
+            )
+            repair_bytes = repair.read_bytes()
+            repair_rows = [json.loads(line) for line in repair_bytes.splitlines()]
+            assert repair_rows[-1]["stage"] == "REPAIR-DISPATCH-INTENT"
+            assert sends == ["refs", "repair-projection"]
+            assert sum(charged.values()) - old_charged < 4500
+            old_charged = sum(charged.values())
+            preserved = {p.name: p.read_bytes() for p in directory.iterdir()}
+            readback_pins = {
+                key: value
+                for key, value in recovery_args.items()
+                if key.startswith("expected_")
+            } | {
+                "expected_repair_sha256": hashlib.sha256(repair_bytes).hexdigest(),
+                "expected_repair_stage": "REPAIR-DISPATCH-INTENT",
+            }
+            body = render_terminal_repair_readback_authorization(**readback_pins)
+            wire.approvals = [*wire.approvals, deepcopy(wire.approval)]
+            wire.parent_count += 1
+            wire.approval_id += 1
+            wire.approval = dict(wire.approval, id=wire.approval_id, body=body)
+            wire.stage = "terminal_repair_readback"
+            with production_conditional_reads(TOKEN):
+                result = record_terminal_repair_readback(
+                    TOKEN,
+                    **readback_pins,
+                    owner_comment_id=wire.approval_id,
+                    source_repository=wire.root,
+                    journal_directory=directory,
+                    record=True,
+                )
+            assert result["terminal_repair_readback_verified"] is True
+            assert result["projection_ack_observed"] is False
+            assert result["registry_cas_dispatched"] is False
+            assert result["write_attribution_verified"] is False
+            assert not_modified["terminal_repair_readback"] > 0
+            assert all(
+                (directory / name).read_bytes() == raw
+                for name, raw in preserved.items()
+            )
+            print(
+                "TERMINAL_REPAIR_FINAL_READBACK_CAPACITY",
+                json.dumps(
+                    {
+                        "requests": total["terminal_repair_readback"],
+                        "server_304": not_modified["terminal_repair_readback"],
+                        "simulated_primary_rest_charges": charged[
+                            "terminal_repair_readback"
+                        ],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+        assert result["terminal_ack_readback_verified"] is (
+            terminal_mode == "durable-ack"
+        )
+        if registry_only and not repair_lost_ack:
+            assert result["terminal_projection_repair_verified"] is True
+            assert result["registry_cas_dispatched"] is False
+            assert result["original_ref_ack_observed"] is False
+            assert result["projection_ack_observed"] is True
+            assert result["write_attribution_verified"] is False
         if lost_ack:
             assert result["terminal_outcome_readback_verified"] is True
             assert (
@@ -167,7 +261,7 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
                 is result["write_attribution_verified"]
                 is False
             )
-        assert result["remote_writes"] is False
+        assert result["remote_writes"] is (registry_only and not repair_lost_ack)
         assert sum(charged.values()) - old_charged < 4500
         assert not_modified["terminal_ack_readback"] > 0
         print(
@@ -184,7 +278,7 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
         )
         assert wire.git("for-each-ref") == before_recovery
         assert journal.read_bytes() == original_terminal
-        assert sends == ["refs", "projection"]
+        assert sends == ["refs", "repair-projection" if registry_only else "projection"]
         assert (
             journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
         ).is_file()
@@ -207,6 +301,8 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
         "normal": "VERIFIED",
         "durable-ack": "PROJECTION-ACKNOWLEDGED",
         "lost-ack": "PROJECTION-DISPATCH-INTENT",
+        "registry-only": "REF-DISPATCH-INTENT",
+        "repair-lost-ack": "REF-DISPATCH-INTENT",
     }[terminal_mode]
     assert json.loads(journal.read_bytes().splitlines()[-1])["stage"] == expected_stage
     before = wire.git("for-each-ref")
@@ -226,9 +322,14 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
     )
     assert result["terminal_ack_readback_recorded"] is (terminal_mode == "durable-ack")
     assert result["terminal_outcome_readback_recorded"] is (terminal_mode == "lost-ack")
+    assert result["terminal_projection_repair_recorded"] is (
+        registry_only and not repair_lost_ack
+    )
+    assert result["terminal_repair_readback_recorded"] is repair_lost_ack
+    assert result["terminal_journal_resolution_pending"] is False
     assert result["retry_authorized"] is False
     assert wire.git("for-each-ref") == before and journal.read_bytes() == raw
-    assert sends == ["refs", "projection"]
+    assert sends == ["refs", "repair-projection" if registry_only else "projection"]
 
 
 def test_terminal_implementation_has_own_native_review_anchor(merged_task):

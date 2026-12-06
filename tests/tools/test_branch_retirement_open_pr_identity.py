@@ -353,7 +353,7 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
     requests = []
     deletion_calls = []
 
-    def fake_urlopen(request, *, timeout):
+    def fake_urlopen(self, request, *, timeout):
         url = urllib.parse.urlsplit(request.full_url)
         query = urllib.parse.parse_qs(url.query)
         assert url.scheme == "https" and url.netloc == "api.github.test"
@@ -393,7 +393,7 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
         assert tuple(batch) == (BranchInfo(_BRANCH, _SOURCE, False),)
         branches.remove(batch[0])
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_urlopen)
     monkeypatch.setattr(api, "delete_branches_with_leases", record_deletion)
 
     def apply():

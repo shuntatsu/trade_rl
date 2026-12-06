@@ -430,7 +430,7 @@ def test_registry_tree_validation_through_rest_json_transport(
     observed = []
     fault_tree = after_tree if phase == "after" else before_tree
 
-    def response(request, *, timeout):
+    def response(self, request, *, timeout):
         url = urllib.parse.urlsplit(request.full_url)
         assert url.scheme == "https" and url.netloc == "api.github.test"
         assert url.path == prefix[:-1] or url.path.startswith(prefix)
@@ -453,7 +453,7 @@ def test_registry_tree_validation_through_rest_json_transport(
                 )
         return io.BytesIO(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    monkeypatch.setattr(urllib.request, "urlopen", response)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", response)
 
     def run():
         if endpoint == "audit":

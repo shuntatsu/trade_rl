@@ -71,6 +71,21 @@ class _WorkflowRosterChanged(RuntimeError):
     """A paginated workflow-status roster was inconsistent during observation."""
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward a GitHub API credential to a redirected destination."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
 class GitHubApi:
     def __init__(self, *, repository: str, token: str, api_url: str) -> None:
         if not valid_repository_full_name(repository):
@@ -119,7 +134,9 @@ class GitHubApi:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.build_opener(_NoRedirectHandler()).open(
+                request, timeout=30
+            ) as response:
                 payload = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")

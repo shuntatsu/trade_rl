@@ -80,6 +80,7 @@ _OWNER_STATEMENT = (
 )
 _NAME = re.compile(r"terminal-([0-9a-f]{40})\.jsonl")
 _READBACK_NAME = re.compile(r"terminal-readback-([0-9a-f]{40})\.jsonl")
+_REPAIR_READBACK_NAME = re.compile(r"terminal-repair-readback-([0-9a-f]{40})\.jsonl")
 _READBACK_STAGES = ("READBACK-PREPARED", "READBACK-VERIFIED")
 _ACK_STAGE = "PROJECTION-ACKNOWLEDGED"
 _OUTCOME_STAGE = "PROJECTION-DISPATCH-INTENT"
@@ -89,6 +90,14 @@ _REPAIR_STAGES = (
     "REPAIR-DISPATCH-INTENT",
     "REPAIR-ACKNOWLEDGED",
     "REPAIR-VERIFIED",
+)
+_REPAIR_READBACK_STATEMENT = (
+    "I authorize only a separate local observation of the exact terminal after "
+    "image following an interrupted projection repair. I accept the original "
+    "terminal and repair intents, the observed outcome and reviewed runtime; "
+    "other writers remain quiescent. A missing ACK and write attribution are "
+    "not established. This does not authorize any remote write, retry, rollback, "
+    "new lease, worker execution, parent Issue closure or cleanup."
 )
 _REPAIR_STATEMENT = (
     "I authorize one new terminal projection PATCH only, for the exact "
@@ -465,6 +474,73 @@ def render_terminal_projection_repair_authorization(
     )
 
 
+def _repair_readback_name(before: str) -> str:
+    return f"terminal-repair-readback-{_sha(before, 'terminal repair readback before')}.jsonl"
+
+
+def _repair_readback_manifest(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    expected_journal_stage: str,
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+) -> dict[str, Any]:
+    if (
+        type(expected_repair_stage) is not str
+        or expected_repair_stage not in _REPAIR_STAGES[1:3]
+    ):
+        raise ValueError(
+            "terminal repair readback requires an interrupted repair after dispatch intent"
+        )
+    return {
+        **_projection_repair_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+            expected_journal_stage=expected_journal_stage,
+        ),
+        "schema": "cooperative_terminal_repair_readback_authorization_v1",
+        "repair_journal_sha256": core._digest_pin(
+            expected_repair_sha256, "terminal repair journal"
+        ),
+        "repair_journal_stage": expected_repair_stage,
+        "observed_state": "AFTER_OBSERVED_UNATTRIBUTED",
+        "owner_statement": _REPAIR_READBACK_STATEMENT,
+    }
+
+
+def render_terminal_repair_readback_authorization(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    expected_journal_stage: str,
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+) -> str:
+    """Render a distinct local-only after-image authorization, not a grant."""
+    return _readback_body(
+        _repair_readback_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+            expected_journal_stage=expected_journal_stage,
+            expected_repair_sha256=expected_repair_sha256,
+            expected_repair_stage=expected_repair_stage,
+        )
+    )
+
+
 def _readback_body(manifest: dict[str, Any]) -> str:
     raw = tx._canonical_record(manifest)
     if manifest["schema"] == "cooperative_terminal_ack_readback_authorization_v1":
@@ -483,6 +559,11 @@ def _readback_body(manifest: dict[str, Any]) -> str:
         marker, statement = (
             "cooperative-terminal-projection-repair-authorization-v1",
             _REPAIR_STATEMENT,
+        )
+    elif manifest["schema"] == "cooperative_terminal_repair_readback_authorization_v1":
+        marker, statement = (
+            "cooperative-terminal-repair-readback-authorization-v1",
+            _REPAIR_READBACK_STATEMENT,
         )
     else:
         raise ValueError("terminal readback authorization schema differs")
@@ -716,12 +797,113 @@ def _read_terminal_repair(
     return rows, digest
 
 
+def _repair_readback_manifest_from_journals(
+    original: tuple[list[dict[str, Any]], str],
+    repair: tuple[list[dict[str, Any]], str],
+) -> dict[str, Any]:
+    intent = original[0][0]["intent"]
+    return _repair_readback_manifest(
+        expected_before_oid=intent["before_oid"],
+        expected_candidate_oid=intent["candidate_oid"],
+        expected_evidence_sha256=intent["evidence_sha256"],
+        expected_journal_sha256=original[1],
+        expected_main_sha=intent["manifest"]["main_sha"],
+        expected_journal_stage=original[0][-1]["stage"],
+        expected_repair_sha256=repair[1],
+        expected_repair_stage=repair[0][-1]["stage"],
+    )
+
+
+def _repair_readback_receipt(
+    directory: int,
+    original: tuple[list[dict[str, Any]], str],
+    repair: tuple[list[dict[str, Any]], str],
+    owner_comment_id: object,
+    verified_at_us: object,
+) -> dict[str, Any]:
+    manifest = _repair_readback_manifest_from_journals(original, repair)
+    comment = core._positive(owner_comment_id, "terminal repair readback owner")
+    if comment == repair[0][0]["intent"]["owner_comment_id"]:
+        raise ValueError("terminal repair readback requires a distinct owner approval")
+    _ack_rollover(directory, original[0][0]["intent"], comment)
+    when = core._positive(verified_at_us, "terminal repair readback time")
+    if when < repair[0][-1]["observed_at_us"]:
+        raise ValueError("terminal repair readback clock regressed")
+    return {
+        **_FLAGS,
+        "schema": "cooperative_terminal_repair_readback_v1",
+        "terminal_repair_readback_verified": True,
+        "terminal_projection_repair_verified": False,
+        "terminal_ack_readback_verified": False,
+        "terminal_outcome_readback_verified": False,
+        "projection_ack_observed": repair[0][-1]["stage"] == _REPAIR_STAGES[2],
+        "original_ref_ack_observed": original[0][-1]["stage"] != "REF-DISPATCH-INTENT",
+        "write_attribution_verified": False,
+        "registry_cas_dispatched": False,
+        "remote_writes": False,
+        "original_journal_sha256": original[1],
+        "manifest": manifest,
+        "evidence_sha256": _hash(tx._canonical_record(manifest)),
+        "owner_comment_id": comment,
+        "verified_at_us": when,
+    }
+
+
+def _read_repair_readback(
+    directory: int,
+    original: tuple[list[dict[str, Any]], str],
+    repair: tuple[list[dict[str, Any]], str],
+) -> tuple[dict[str, Any], str]:
+    name = _repair_readback_name(original[0][0]["intent"]["before_oid"])
+    rows, digest = _read_projection_journal(directory, name, stages=_READBACK_STAGES)
+    if len(rows) != len(_READBACK_STAGES):
+        raise ValueError("terminal repair readback is not durably verified")
+    first = core._mapping(
+        rows[0], {"stage", "proposal"}, "terminal repair readback PREPARED"
+    )
+    last = core._mapping(
+        rows[1], {"stage", "receipt"}, "terminal repair readback VERIFIED"
+    )
+    proposal = _object(first["proposal"], "terminal repair readback proposal")
+    receipt = _object(last["receipt"], "terminal repair readback receipt")
+    expected = _repair_readback_receipt(
+        directory,
+        original,
+        repair,
+        receipt.get("owner_comment_id"),
+        receipt.get("verified_at_us"),
+    )
+    expected_proposal = _repair_readback_receipt(
+        directory,
+        original,
+        repair,
+        expected["owner_comment_id"],
+        proposal.get("verified_at_us"),
+    )
+    if (
+        expected["verified_at_us"] < expected_proposal["verified_at_us"]
+        or tx._canonical_record(first)
+        != tx._canonical_record(
+            {"stage": "READBACK-PREPARED", "proposal": expected_proposal}
+        )
+        or tx._canonical_record(last)
+        != tx._canonical_record({"stage": "READBACK-VERIFIED", "receipt": expected})
+    ):
+        raise ValueError("terminal repair readback receipt differs")
+    return expected, digest
+
+
 def _read_terminal_readback(
     directory: int, original: tuple[list[dict[str, Any]], str]
 ) -> tuple[dict[str, Any], str]:
     if original[0][-1]["stage"] in _REPAIR_SOURCE_STAGES:
-        rows, digest = _read_terminal_repair(directory, original, require_verified=True)
-        return rows[-1]["receipt"], digest
+        repair = _read_terminal_repair(directory, original, require_verified=False)
+        before = original[0][0]["intent"]["before_oid"]
+        if _repair_readback_name(before) in os.listdir(directory):
+            return _read_repair_readback(directory, original, repair)
+        if repair[0][-1]["stage"] != _REPAIR_STAGES[-1]:
+            raise ValueError("terminal repair is not durably verified")
+        return repair[0][-1]["receipt"], repair[1]
     intent = original[0][0]["intent"]
     name = _terminal_readback_name(intent["before_oid"])
     rows, digest = _read_projection_journal(directory, name, stages=_READBACK_STAGES)
@@ -761,12 +943,26 @@ def _read_terminal_readback(
 
 
 def _require_no_unresolved_terminal(
-    directory: int, *, pending_readback: tuple[str, str] | None = None
+    directory: int,
+    *,
+    pending_readback: tuple[str, str] | None = None,
+    pending_repair_readback: tuple[str, str, str] | None = None,
 ) -> None:
     """Only a validated paired readback discharges the corresponding local hold."""
     names = set(os.listdir(directory))
     for name in sorted(names):
         if not (name.startswith("terminal-") and name.endswith(".jsonl")):
+            continue
+        final = _REPAIR_READBACK_NAME.fullmatch(name)
+        if final is not None:
+            before = final.group(1)
+            if (
+                f"terminal-{before}.jsonl" not in names
+                or _terminal_readback_name(before) not in names
+            ):
+                raise ValueError(
+                    "terminal repair readback lacks exact original and repair journals"
+                )
             continue
         readback = _READBACK_NAME.fullmatch(name)
         if readback is not None:
@@ -776,9 +972,32 @@ def _require_no_unresolved_terminal(
         original = _read_terminal_journal(directory, name)
         rows, _ = original
         stage = rows[-1]["stage"]
-        receipt = _terminal_readback_name(rows[0]["intent"]["before_oid"])
+        before = rows[0]["intent"]["before_oid"]
+        receipt = _terminal_readback_name(before)
+        final_name = _repair_readback_name(before)
+        if final_name in names and (
+            stage not in _REPAIR_SOURCE_STAGES or receipt not in names
+        ):
+            raise ValueError("terminal repair readback source journal differs")
         if receipt in names:
-            _read_terminal_readback(directory, original)
+            # The exemption is available only to a fresh separately approved
+            # readback of the exact interrupted repair bytes, never a writer.
+            if (
+                pending_repair_readback is not None
+                and pending_repair_readback[0] == name
+            ):
+                repair = _read_terminal_repair(
+                    directory, original, require_verified=False
+                )
+                repair_stage = repair[0][-1]["stage"]
+                if (
+                    final_name in names
+                    or repair_stage not in _REPAIR_STAGES[1:3]
+                    or pending_repair_readback != (name, repair[1], repair_stage)
+                ):
+                    raise ValueError("terminal repair readback pending journal differs")
+            else:
+                _read_terminal_readback(directory, original)
         elif stage != "VERIFIED":
             # Only the separately approved resolution path uses this exact
             # exemption under the exclusive lock; normal writers never do.
@@ -1669,6 +1888,44 @@ def execute_terminal_projection_repair(
     )
 
 
+def record_terminal_repair_readback(
+    token: str,
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    expected_journal_stage: str,
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, Any]:
+    """Accept the exact after image of an interrupted repair; no remote writes."""
+    return _record_terminal_readback(
+        token,
+        manifest=_repair_readback_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+            expected_journal_stage=expected_journal_stage,
+            expected_repair_sha256=expected_repair_sha256,
+            expected_repair_stage=expected_repair_stage,
+        ),
+        owner_comment_id=owner_comment_id,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        record=record,
+        observed_outcome=False,
+        repair_readback=True,
+    )
+
+
 def _record_terminal_readback(
     token: str,
     *,
@@ -1679,6 +1936,7 @@ def _record_terminal_readback(
     record: bool,
     observed_outcome: bool,
     repair: bool = False,
+    repair_readback: bool = False,
 ) -> dict[str, Any]:
     """Shared exact reviewed recovery context under an exclusive journal lock.
 
@@ -1693,7 +1951,11 @@ def _record_terminal_readback(
     comment = core._positive(owner_comment_id, "terminal ACK readback owner")
     before, candidate = manifest["before_oid"], manifest["candidate_oid"]
     name = f"terminal-{before}.jsonl"
-    readback = _terminal_readback_name(before)
+    readback = (
+        _repair_readback_name(before)
+        if repair_readback
+        else _terminal_readback_name(before)
+    )
     directory = _open_journal_directory(journal_directory, exclusive=True)
     try:
         identity = tx._directory_identity(os.fstat(directory))
@@ -1703,8 +1965,15 @@ def _record_terminal_readback(
             )
         preserved = _preserved_files(directory, exclude=readback)
         first = _read_terminal_journal(directory, name)
+        repair_record = (
+            _read_terminal_repair(directory, first, require_verified=False)
+            if repair_readback
+            else None
+        )
         expected_manifest = (
-            _repair_manifest_from_original(first)
+            _repair_readback_manifest_from_journals(first, repair_record)
+            if repair_record is not None
+            else _repair_manifest_from_original(first)
             if repair
             else _readback_manifest_from_original(
                 first, observed_outcome=observed_outcome
@@ -1725,6 +1994,33 @@ def _record_terminal_readback(
             authorization_body=_readback_body(manifest),
             enabled=False,
         )
+        prior_repair_approval = None
+        if repair_record is not None:
+            prior_repair_intent = repair_record[0][0]["intent"]
+            if comment == prior_repair_intent["owner_comment_id"]:
+                raise ValueError(
+                    "terminal repair readback requires a distinct owner approval"
+                )
+            prior_repair_approval = _WriterApi(
+                token,
+                task_id=obs["task_id"],
+                epoch=obs["epoch"] - 1,
+                candidate_oid=before,
+                source_repository=source_repository,
+                owner_comment_id=prior_repair_intent["owner_comment_id"],
+                authorization_body=_readback_body(prior_repair_intent["manifest"]),
+                enabled=False,
+            )
+
+        def require_recovery_approvals() -> None:
+            if prior_repair_approval is not None:
+                assert repair_record is not None
+                prior = repair_record[0][0]["intent"]
+                prior_repair_approval.require_owner_acceptance(
+                    prior["owner_comment_id"], _readback_body(prior["manifest"])
+                )
+            approval.require_owner_acceptance(comment, _readback_body(manifest))
+
         repair_intent = _repair_intent(directory, first, comment) if repair else None
         api: _TerminalAckReadApi
         if repair_intent is not None:
@@ -1738,7 +2034,7 @@ def _record_terminal_readback(
         else:
             api = _TerminalAckReadApi(token, intent=intent, source=source_repository)
         api.require_approval()
-        approval.require_owner_acceptance(comment, _readback_body(manifest))
+        require_recovery_approvals()
         api.require_terminal_implementation()
         reader = _reader(api)
         old = _read_commit(api, reader, repository=REPOSITORY, oid=before)
@@ -1791,9 +2087,20 @@ def _record_terminal_readback(
                     old_journal,
                 )
             ),
-            pending_terminal_readback=(name, first[0][-1]["stage"]),
+            pending_terminal_readback=(name, first[0][-1]["stage"])
+            if repair_record is None
+            else None,
+            pending_terminal_repair_readback=(
+                (name, repair_record[1], repair_record[0][-1]["stage"])
+                if repair_record is not None
+                else None
+            ),
         )
-        minimum = first[0][-1]["observed_at_us"]
+        minimum = (
+            repair_record[0][-1]["observed_at_us"]
+            if repair_record is not None
+            else first[0][-1]["observed_at_us"]
+        )
 
         def clock() -> int:
             nonlocal minimum
@@ -1810,6 +2117,11 @@ def _record_terminal_readback(
                 or _preserved_files(directory, exclude=readback) != preserved
                 or _read_terminal_journal(directory, name, expected=intent) != first
                 or _ack_rollover(directory, intent, comment) != original
+                or (
+                    repair_record is not None
+                    and _read_terminal_repair(directory, first, require_verified=False)
+                    != repair_record
+                )
             ):
                 raise ValueError("terminal ACK readback journal or directory changed")
             tx._require_resolved_prior_unchanged(
@@ -1827,7 +2139,7 @@ def _record_terminal_readback(
             source=source_repository,
             published=not repair,
         )
-        approval.require_owner_acceptance(comment, _readback_body(manifest))
+        require_recovery_approvals()
         check()
         if repair_intent is not None:
             assert isinstance(api, _TerminalProjectionRepairApi)
@@ -1844,7 +2156,20 @@ def _record_terminal_readback(
                 check_prior=check,
                 clock=clock,
             )
-        proposal = _readback_receipt(directory, first, comment, clock())
+
+        def receipt_at(when: int) -> dict[str, Any]:
+            if repair_record is not None:
+                return _repair_readback_receipt(
+                    directory, first, repair_record, comment, when
+                )
+            return _readback_receipt(directory, first, comment, when)
+
+        def read_receipt() -> dict[str, Any]:
+            if repair_record is not None:
+                return _read_repair_readback(directory, first, repair_record)[0]
+            return _read_terminal_readback(directory, first)[0]
+
+        proposal = receipt_at(clock())
         fd = os.open(
             readback,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -1867,7 +2192,7 @@ def _record_terminal_readback(
             )
             api.require_terminal_implementation()
             api.require_approval()
-            approval.require_owner_acceptance(comment, _readback_body(manifest))
+            require_recovery_approvals()
             image = inspect_terminal_registry_candidate(
                 token,
                 plan,
@@ -1890,13 +2215,11 @@ def _record_terminal_readback(
                 raise ValueError("terminal ACK readback prepared record differs")
             # A completed record follows all material, approval and PREPARED
             # durability checks. An incomplete local record remains a blocker.
-            receipt = _readback_receipt(directory, first, comment, clock())
+            receipt = receipt_at(clock())
             tx._record(log, "READBACK-VERIFIED", receipt=receipt)
             if tx._file_identity(os.fstat(log.fileno())) != tx._file_identity(
                 os.stat(readback, dir_fd=directory, follow_symlinks=False)
-            ) or tx._canonical_record(
-                _read_terminal_readback(directory, first)[0]
-            ) != tx._canonical_record(receipt):
+            ) or tx._canonical_record(read_receipt()) != tx._canonical_record(receipt):
                 raise ValueError("terminal ACK readback durable receipt differs")
         return receipt
     finally:
@@ -1986,10 +2309,19 @@ def inspect_cooperative_terminal_task(
                     directory, first, require_verified=False
                 )
                 repair_stage = repair_rows[-1]["stage"]
-                if repair_stage == _REPAIR_STAGES[-1]:
+                if _repair_readback_name(before_oid) in os.listdir(directory):
+                    readback = _read_repair_readback(
+                        directory, first, (repair_rows, repair_digest)
+                    )
+                elif repair_stage == _REPAIR_STAGES[-1]:
                     readback = repair_rows[-1]["receipt"], repair_digest
             else:
                 readback = _read_terminal_readback(directory, first)
+        if (
+            _repair_readback_name(before_oid) in os.listdir(directory)
+            and repair_stage is None
+        ):
+            raise ValueError("terminal repair readback lacks original repair")
         states = {
             "PREPARED": {"BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"},
             "REF-DISPATCH-INTENT": {
@@ -2040,6 +2372,13 @@ def inspect_cooperative_terminal_task(
             "before_oid": before_oid,
             "candidate_oid": candidate,
             "proposal_reconstructed_from_journal": True,
+            # The observed remote image and durable local resolution are
+            # independent: an AFTER image alone never discharges a hold.
+            # A recorded resolution with a contradictory image is also HOLD.
+            "terminal_journal_resolution_pending": (
+                result["state"] != "AFTER_OBSERVED_UNATTRIBUTED"
+                or (stage != "VERIFIED" and readback is None)
+            ),
             "terminal_ack_readback_recorded": (
                 readback is not None and readback[0]["terminal_ack_readback_verified"]
             ),
@@ -2051,6 +2390,10 @@ def inspect_cooperative_terminal_task(
             "terminal_projection_repair_recorded": (
                 readback is not None
                 and readback[0].get("terminal_projection_repair_verified") is True
+            ),
+            "terminal_repair_readback_recorded": (
+                readback is not None
+                and readback[0].get("terminal_repair_readback_verified") is True
             ),
             **_FLAGS,
         }
@@ -2068,4 +2411,6 @@ __all__ = [
     "record_observed_terminal_outcome",
     "render_terminal_projection_repair_authorization",
     "execute_terminal_projection_repair",
+    "render_terminal_repair_readback_authorization",
+    "record_terminal_repair_readback",
 ]

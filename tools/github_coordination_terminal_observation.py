@@ -102,7 +102,7 @@ class _TerminalReadApi(_WriterApi):
         return result
 
 
-def observe_terminal_task(
+def _observe_terminal_task(
     token: str,
     *,
     task_id: str,
@@ -116,6 +116,7 @@ def observe_terminal_task(
     source_repository: Path,
     journal_directory: Path,
     merge_evidence: dict[str, Any],
+    locked_directory: int | None = None,
 ) -> dict[str, Any]:
     """Verify a merged registered HEAD, without changing refs, journals or status.
 
@@ -148,7 +149,11 @@ def observe_terminal_task(
         raise ValueError("terminal observation requires exactly one Task PR")
     pins = chain[0]
     head, merged = pins["pr_head_sha"], pins["merge_sha"]
-    directory = _open_journal_directory(journal_directory, exclusive=False)
+    directory = (
+        _open_journal_directory(journal_directory, exclusive=False)
+        if locked_directory is None
+        else locked_directory
+    )
     try:
         identity = tx._directory_identity(os.fstat(directory))
         names = tuple(sorted(os.listdir(directory)))
@@ -286,7 +291,14 @@ def observe_terminal_task(
         def material(
             pr_identity: tuple[Any, ...],
         ) -> tuple[
-            dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], str, str
+            dict[str, Any],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            str,
+            str,
+            list[Any],
+            str,
+            dict[str, str],
         ]:
             check_refs()
             inventory, names = tx._observe_visible_after(
@@ -360,6 +372,11 @@ def observe_terminal_task(
                 histories,
                 core._digest(asdict(history)),
                 core._digest([issue, comments]),
+                list(issue[:6]),
+                core._digest(
+                    [row for row in comments if row[0] != preview.old_comment_id]
+                ),
+                affected,
             )
 
         proof = integration()
@@ -389,9 +406,12 @@ def observe_terminal_task(
         # Deliberately not a RegistryTransitionPlan: current enrollment/history
         # must still reject direct planned -> complete without a terminal writer.
         return {
-            "schema": "cooperative_terminal_task_observation_v1",
+            "schema": "cooperative_terminal_task_observation_v2",
             "decision": "HOLD",
             "registry_oid": registry,
+            "registry_root_oid": root,
+            "rollover_before_oid": before,
+            "rollover_verified_at_us": first[0][-1]["observed_at_us"],
             "registry_digest": snapshot.registry_digest,
             "main_sha": main,
             "merge_sha": merged,
@@ -408,6 +428,9 @@ def observe_terminal_task(
             "registry_history_sha256": state[3],
             "inventory_sha256": core._digest(state[0]),
             "issue_roster_sha256": state[4],
+            "issue_identity": state[5],
+            "other_comments_sha256": state[6],
+            "affected_refs": state[7],
             "historical_pr_sha256": core._digest(state[1]),
             "workflow_history_sha256": core._digest(state[2]),
             "previous_status": old.canonical_payload(),
@@ -424,7 +447,40 @@ def observe_terminal_task(
             "retry_authorized": False,
         }
     finally:
-        os.close(directory)
+        if locked_directory is None:
+            os.close(directory)
+
+
+def observe_terminal_task(
+    token: str,
+    *,
+    task_id: str,
+    epoch: int,
+    expected_before_oid: str,
+    expected_registry_oid: str,
+    expected_registry_root_oid: str,
+    expected_rollover_journal_sha256: str,
+    expected_rollover_evidence_sha256: str,
+    expected_main_sha: str,
+    source_repository: Path,
+    journal_directory: Path,
+    merge_evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Read-only post-merge observation under the shared rollover directory lock."""
+    return _observe_terminal_task(
+        token,
+        task_id=task_id,
+        epoch=epoch,
+        expected_before_oid=expected_before_oid,
+        expected_registry_oid=expected_registry_oid,
+        expected_registry_root_oid=expected_registry_root_oid,
+        expected_rollover_journal_sha256=expected_rollover_journal_sha256,
+        expected_rollover_evidence_sha256=expected_rollover_evidence_sha256,
+        expected_main_sha=expected_main_sha,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        merge_evidence=merge_evidence,
+    )
 
 
 __all__ = ["observe_terminal_task"]

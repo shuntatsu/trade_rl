@@ -448,6 +448,11 @@ def _require_other_resolved(
     pins: dict[str, Any],
 ) -> None:
     """Reject orphaned or unrelated unresolved journals under the shared lock."""
+    from tools.github_coordination_terminal_transaction import (
+        _require_no_unresolved_terminal,
+    )
+
+    _require_no_unresolved_terminal(directory)
     tx._require_paired_readbacks(directory)
     tx._read_prepared_archives(directory, schema=core._SCHEMA)
     files = set(os.listdir(directory))

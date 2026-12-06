@@ -706,6 +706,12 @@ def _require_no_prior_intent(
     # A different candidate or expected OID must not bypass uncertainty.
     _read_prepared_archives(directory, schema=schema)
     filenames = set(os.listdir(directory))
+    if schema == "cooperative_expired_rollover_intent_v1":
+        from tools.github_coordination_terminal_transaction import (
+            _require_no_unresolved_terminal,
+        )
+
+        _require_no_unresolved_terminal(directory)
     if name in filenames:
         raise FileExistsError("rollover journal exists; inspect without retry")
     resolved = {}

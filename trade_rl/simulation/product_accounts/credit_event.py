@@ -12,7 +12,7 @@ from fractions import Fraction
 
 from trade_rl._validation import require_sha256
 from trade_rl.artifacts.hashing import content_digest
-from trade_rl.simulation.orders.model import OrderIntent
+from trade_rl.simulation.orders.model import OrderIntent, TimeInForce
 from trade_rl.simulation.product_accounts._values import (
     ONE,
     ZERO,
@@ -25,6 +25,15 @@ from trade_rl.simulation.product_accounts._values import (
     rows,
     symbol,
 )
+from trade_rl.simulation.product_accounts.binance_interest import (
+    HOUR_NS,
+    PRORATED_FROM_NS,
+    SECOND_NS,
+    BinanceFillInterest,
+    first_interest_charge,
+    interest_profile_digest,
+    periodic_charges,
+)
 from trade_rl.simulation.product_accounts.credit_borrowing import (
     CreditBorrowingObservation,
 )
@@ -35,6 +44,7 @@ from trade_rl.simulation.product_accounts.credit_liquidation import (
     _healthy,
     liquidate_credit,
 )
+from trade_rl.simulation.product_accounts.credit_margin import CreditAdmissionError
 from trade_rl.simulation.product_accounts.credit_reservation import (
     CreditCapacityFillResult,
     CreditFillLimits,
@@ -64,8 +74,16 @@ class CreditEventPolicy:
     """Complete ordered base-asset liquidation rules with one maintenance boundary."""
 
     rules: tuple[CreditLiquidationRule, ...]
+    binance_hourly_interest: bool = False
+    binance_order_execution: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.binance_hourly_interest) is not bool:
+            raise ValueError("Binance hourly interest flag must be native bool")
+        if type(self.binance_order_execution) is not bool or (
+            self.binance_order_execution and not self.binance_hourly_interest
+        ):
+            raise ValueError("Binance order execution requires explicit hourly policy")
         roster(self.rules, CreditLiquidationRule, field="credit event rules")
         first = self.rules[0]
         if len({r.asset for r in self.rules}) != len(self.rules) or any(
@@ -80,13 +98,27 @@ class CreditEventPolicy:
             )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_event_policy_v1",
             "rules": [r.payload() for r in self.rules],
             "interest_clock": "previous_observed_rate_simple_act365f",
             "ordering": "mark_expire_accrue_maintenance_then_roster_fills_recheck",
             "liquidation_priority": "largest_coverable_net_debt_then_largest_sellable_net_asset_roster_ties",
         }
+        if self.binance_hourly_interest:
+            payload.update(
+                schema="local_credit_binance_hourly_event_policy_v1",
+                interest_clock="binance_observed_hourly_simple",
+                ordering="mark_periodic_interest_maintenance_explicit_borrow_after_event",
+                interest_profile_digest=interest_profile_digest(),
+            )
+        if self.binance_order_execution:
+            payload.update(
+                schema="local_credit_binance_order_event_policy_v1",
+                ordering="mark_periodic_interest_maintenance_ioc_fills_with_first_charge_recheck",
+                order_interest="observed_full_hour_reservation_actual_first_charge_on_borrow",
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -94,16 +126,29 @@ class CreditEventPolicy:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> CreditEventPolicy:
+        schema = value.get("schema") if type(value) is dict else None
+        orders = (
+            type(schema) is str
+            and schema == "local_credit_binance_order_event_policy_v1"
+        )
+        hourly = orders or (
+            type(schema) is str
+            and schema == "local_credit_binance_hourly_event_policy_v1"
+        )
         p = record(
             value,
-            {"schema", "rules", "interest_clock", "ordering", "liquidation_priority"},
+            {"schema", "rules", "interest_clock", "ordering", "liquidation_priority"}
+            | ({"interest_profile_digest"} if hourly else set())
+            | ({"order_interest"} if orders else set()),
             field="credit event policy",
         )
         policy = cls(
             tuple(
                 CreditLiquidationRule.from_payload(r, expected_digest=content_digest(r))
                 for r in rows(p["rules"], field="credit event rules")
-            )
+            ),
+            binance_hourly_interest=hourly,
+            binance_order_execution=orders,
         )
         require_payload(policy.payload(), value, expected_digest)
         return policy
@@ -124,7 +169,21 @@ class CreditEventPolicy:
             raise ValueError(
                 "credit event policy differs from account roster, time or limits"
             )
+        if (
+            self.binance_hourly_interest
+            and not self.binance_order_execution
+            and (account.order_book.active_orders or account.reservations)
+        ):
+            raise ValueError(
+                "Binance hourly mode requires explicit operations without ordinary pending orders"
+            )
         for order in account.order_book.active_orders:
+            if self.binance_order_execution and (
+                order.intent.time_in_force is not TimeInForce.IOC
+                or order.intent.submit_index != account.mark_index
+                or order.intent.eligible_index != account.mark_index + 1
+            ):
+                raise ValueError("Binance order mode requires next-event IOC")
             lot = self.rules[order.intent.symbol_index].lot_size
             if (_remaining(order) / lot).denominator != 1 or (
                 exact_quantity(order.intent.requested_quantity) / lot
@@ -202,6 +261,7 @@ class CreditMarketEvent:
     rows: tuple[CreditMarketRow, ...]
     next_annual_rates: tuple[Fraction, ...]
     borrowing: CreditBorrowingObservation | None = None
+    hourly_interest_rates: tuple[Fraction, ...] | None = None
 
     def __post_init__(self) -> None:
         for key in ("dataset_id", "policy_digest", "source_sha256"):
@@ -217,6 +277,10 @@ class CreditMarketEvent:
         if len({r.asset for r in self.rows}) != len(self.rows):
             raise ValueError("duplicate credit market asset")
         _rates(self.next_annual_rates, len(self.rows) + 1)
+        if self.hourly_interest_rates is not None:
+            _rates(self.hourly_interest_rates, len(self.rows) + 1)
+            if any(self.next_annual_rates):
+                raise ValueError("hourly interest event refuses annual rate inputs")
         if self.borrowing is not None and (
             type(self.borrowing) is not CreditBorrowingObservation
             or self.borrowing.index != self.index
@@ -242,6 +306,15 @@ class CreditMarketEvent:
             payload["schema"] = "local_credit_dynamic_market_event_v1"
             payload["borrowing"] = self.borrowing.payload()
             payload["borrowing_digest"] = self.borrowing.digest
+        if self.hourly_interest_rates is not None:
+            payload.update(
+                schema="local_credit_binance_dynamic_market_event_v1"
+                if self.borrowing is not None
+                else "local_credit_binance_market_event_v1",
+                hourly_interest_rates=[
+                    str(rate) for rate in self.hourly_interest_rates
+                ],
+            )
         return payload
 
     @property
@@ -250,9 +323,14 @@ class CreditMarketEvent:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> CreditMarketEvent:
-        dynamic = (
-            type(value) is dict
-            and value.get("schema") == "local_credit_dynamic_market_event_v1"
+        schema = value.get("schema") if type(value) is dict else None
+        hourly = type(schema) is str and schema in (
+            "local_credit_binance_market_event_v1",
+            "local_credit_binance_dynamic_market_event_v1",
+        )
+        dynamic = type(schema) is str and schema in (
+            "local_credit_dynamic_market_event_v1",
+            "local_credit_binance_dynamic_market_event_v1",
         )
         p = record(
             value,
@@ -267,7 +345,8 @@ class CreditMarketEvent:
                 "rows",
                 "next_annual_rates",
             }
-            | ({"borrowing", "borrowing_digest"} if dynamic else set()),
+            | ({"borrowing", "borrowing_digest"} if dynamic else set())
+            | ({"hourly_interest_rates"} if hourly else set()),
             field="credit market event",
         )
         event = cls(
@@ -290,6 +369,12 @@ class CreditMarketEvent:
             )
             if dynamic
             else None,
+            tuple(
+                fraction(r, "hourly rate")
+                for r in rows(p["hourly_interest_rates"], field="hourly rates")
+            )
+            if hourly
+            else None,
         )
         require_payload(event.payload(), value, expected_digest)
         return event
@@ -303,6 +388,7 @@ class CreditEventState:
     policy: CreditEventPolicy
     timestamp_ns: int
     annual_rates: tuple[Fraction, ...]
+    hourly_interest_rates: tuple[Fraction, ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.policy) is not CreditEventPolicy:
@@ -310,6 +396,29 @@ class CreditEventState:
         self.policy.validate_account(self.account)
         revision(self.timestamp_ns)
         _rates(self.annual_rates, len(self.account.credit.account.balances))
+        if self.policy.binance_hourly_interest != (
+            self.hourly_interest_rates is not None
+        ):
+            raise ValueError("credit state hourly interest mode differs from policy")
+        if self.hourly_interest_rates is not None:
+            _rates(
+                self.hourly_interest_rates, len(self.account.credit.account.balances)
+            )
+            if any(self.annual_rates):
+                raise ValueError("hourly interest state refuses annual rates")
+            assets = tuple(b.asset for b in self.account.credit.account.balances)
+            if self.timestamp_ns % HOUR_NS:
+                if self.account.accrued_assets:
+                    raise ValueError(
+                        "hourly interest cannot be posted at non-hourly row"
+                    )
+            elif self.account.accrued_assets != assets and (
+                self.account.accrued_assets
+                or any(b.principal for b in self.account.credit.account.balances)
+            ):
+                raise ValueError(
+                    "hourly state requires completed current periodic interest"
+                )
 
     @classmethod
     def open(
@@ -320,6 +429,7 @@ class CreditEventState:
         expected_policy_digest: str,
         timestamp_ns: int,
         annual_rates: tuple[Fraction, ...],
+        hourly_interest_rates: tuple[Fraction, ...] | None = None,
     ) -> CreditEventState:
         _pin(expected_policy_digest, "credit event policy")
         if (
@@ -327,7 +437,14 @@ class CreditEventState:
             or policy.digest != expected_policy_digest
         ):
             raise ValueError("credit event policy digest mismatch")
-        return cls(account, policy, timestamp_ns, annual_rates)
+        return cls(account, policy, timestamp_ns, annual_rates, hourly_interest_rates)
+
+    def hourly_clock_features(self) -> tuple[Fraction, int]:
+        if self.hourly_interest_rates is None:
+            raise ValueError("hourly clock features require observed hourly rates")
+        return Fraction(3600 - self.timestamp_ns // SECOND_NS % 3600), int(
+            self.timestamp_ns >= PRORATED_FROM_NS
+        )
 
     def reserve(
         self,
@@ -338,7 +455,23 @@ class CreditEventState:
         auto_borrow: bool = False,
         auto_repay: bool = False,
     ) -> CreditEventState:
+        if (
+            self.policy.binance_hourly_interest
+            and not self.policy.binance_order_execution
+        ):
+            raise ValueError("Binance hourly mode refuses ordinary orders")
         self.account._validate_intent(intent)
+        fill_interest = None
+        if self.policy.binance_order_execution:
+            if (
+                intent.time_in_force is not TimeInForce.IOC
+                or intent.eligible_index != self.account.mark_index + 1
+            ):
+                raise ValueError("Binance order mode requires next-event IOC")
+            assert self.hourly_interest_rates is not None
+            fill_interest = BinanceFillInterest(
+                self.timestamp_ns, self.hourly_interest_rates
+            )
         if (
             exact_quantity(intent.requested_quantity)
             / self.policy.rules[intent.symbol_index].lot_size
@@ -352,6 +485,7 @@ class CreditEventState:
                 fee_rate_ceiling=fee_rate_ceiling,
                 auto_borrow=auto_borrow,
                 auto_repay=auto_repay,
+                fill_interest=fill_interest,
             ),
         )
 
@@ -364,7 +498,7 @@ class CreditEventState:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_event_state_v1",
             "account": self.account.payload(),
             "account_digest": self.account.digest,
@@ -372,6 +506,14 @@ class CreditEventState:
             "timestamp_ns": self.timestamp_ns,
             "annual_rates": [str(r) for r in self.annual_rates],
         }
+        if self.hourly_interest_rates is not None:
+            payload.update(
+                schema="local_credit_binance_event_state_v1",
+                hourly_interest_rates=[
+                    str(rate) for rate in self.hourly_interest_rates
+                ],
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -386,6 +528,8 @@ class CreditEventState:
         policy: CreditEventPolicy,
         expected_policy_digest: str,
     ) -> CreditEventState:
+        if type(policy) is not CreditEventPolicy:
+            raise ValueError("credit event state requires native policy")
         p = record(
             value,
             {
@@ -395,7 +539,8 @@ class CreditEventState:
                 "policy_digest",
                 "timestamp_ns",
                 "annual_rates",
-            },
+            }
+            | ({"hourly_interest_rates"} if policy.binance_hourly_interest else set()),
             field="credit event state",
         )
         if (
@@ -418,9 +563,117 @@ class CreditEventState:
                 fraction(r, "observed annual rate")
                 for r in rows(p["annual_rates"], field="credit rates")
             ),
+            hourly_interest_rates=tuple(
+                fraction(r, "hourly rate")
+                for r in rows(p["hourly_interest_rates"], field="hourly rates")
+            )
+            if policy.binance_hourly_interest
+            else None,
         )
         require_payload(state.payload(), value, expected_digest)
         return state
+
+
+@dataclass(frozen=True, slots=True)
+class CreditFractionalClose:
+    asset: str
+    quantity: Fraction
+    price: Fraction
+    fee_quote: Fraction
+    before_digest: str
+    after_digest: str
+    net_equity_delta_quote: Fraction
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "asset": self.asset,
+            "quantity": str(self.quantity),
+            "price": str(self.price),
+            "fee_quote": str(self.fee_quote),
+            "before_digest": self.before_digest,
+            "after_digest": self.after_digest,
+            "net_equity_delta_quote": str(self.net_equity_delta_quote),
+        }
+
+
+def _fractional_terminal_close(
+    state: CreditOrderAccount,
+    policy: CreditEventPolicy,
+    event: CreditMarketEvent,
+    capacity: list[Fraction],
+    fee_ceiling: Fraction,
+) -> tuple[CreditOrderAccount, tuple[CreditFractionalClose, ...]]:
+    """Local exact sublot conversion, after ordinary fills and maintenance.
+
+    No new orders, credit, capacity, or assumed price improvement. Close only
+    a complete remaining sublot net position, at the observed side quote.
+    Sell owned residuals before covering residual debt. Failed candidates
+    leave native balances and the row capacity unchanged.
+    """
+    if state.order_book.active_orders or state.reservations:
+        raise ValueError("fractional terminal settlement requires no pending orders")
+    if state.liquidation_attempted or not _healthy(
+        state.credit.account, policy.rules[0]
+    ):
+        return state, ()
+    fills = []
+    for selling in (True, False):
+        for i, (row, rule) in enumerate(zip(event.rows, policy.rules, strict=True)):
+            ledger = state.credit.account
+            balance = ledger.balances[i + 1]
+            q = amount(balance.debt - balance.free, "fractional close quantity")
+            if (
+                not q
+                or (q < ZERO) != selling
+                or abs(q) >= rule.lot_size
+                or abs(q) > capacity[i]
+                or row.taker_fee_rate > fee_ceiling
+            ):
+                continue
+            price = row.sell_price if selling else row.buy_price
+            fee = amount(
+                abs(q) * price * row.taker_fee_rate,
+                "fractional close fee",
+                nonnegative=True,
+            )
+            try:
+                credit = state.credit.trade(
+                    row.asset, q, price, fee, auto_borrow=False, auto_repay=True
+                )
+            except CreditAdmissionError:
+                continue
+            if not _healthy(credit.account, policy.rules[0]):
+                continue
+            after = replace(state, credit=credit)
+            target = credit.account.balance(row.asset)
+            delta = amount(
+                credit.account.equity_quote - ledger.equity_quote,
+                "fractional close equity delta",
+            )
+            if (
+                target.free != target.debt
+                or any(
+                    b.principal > a.principal
+                    for a, b in zip(
+                        ledger.balances, credit.account.balances, strict=True
+                    )
+                )
+                or credit.account.fees_quote - ledger.fees_quote != fee
+                or delta != q * (row.mark_price - price) - fee
+            ):
+                raise ValueError("fractional terminal settlement does not reconcile")
+            fills.append(
+                CreditFractionalClose(
+                    row.asset, q, price, fee, state.digest, after.digest, delta
+                )
+            )
+            capacity[i] = amount(
+                capacity[i] - abs(q),
+                "remaining fractional close capacity",
+                nonnegative=True,
+            )
+            state = after
+    return state, tuple(fills)
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +689,8 @@ class CreditEventResult:
     net_equity_delta_quote: Fraction
     after: CreditEventState
     fill_limits: CreditFillLimits | None = None
+    terminal_fractional_fee_ceiling: Fraction | None = None
+    fractional_fills: tuple[CreditFractionalClose, ...] = ()
 
     def payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -457,6 +712,25 @@ class CreditEventResult:
         }
         if self.fill_limits is not None:
             payload["fill_limits"] = self.fill_limits.payload()
+        if self.after.policy.binance_hourly_interest:
+            payload.update(
+                schema="local_credit_binance_hourly_event_receipt_v1",
+                interest_profile_digest=interest_profile_digest(),
+                interest_charge_kind="PERIODIC"
+                if self.after.timestamp_ns % HOUR_NS == 0
+                else "NONE",
+            )
+        if self.after.policy.binance_order_execution:
+            payload["schema"] = "local_credit_binance_order_event_receipt_v1"
+        if self.terminal_fractional_fee_ceiling is not None:
+            payload["schema"] = (
+                str(payload["schema"]).removesuffix("_v1") + "_fractional_terminal_v1"
+            )
+            payload["fractional_terminal_settlement"] = {
+                "model": "local_observed_sublot_conversion_v1",
+                "fee_rate_ceiling": str(self.terminal_fractional_fee_ceiling),
+                "fills": [fill.payload() for fill in self.fractional_fills],
+            }
         return payload
 
     @property
@@ -506,6 +780,7 @@ def advance_credit_event(
     *,
     expected_event_digest: str,
     fill_limits: CreditFillLimits | None = None,
+    terminal_fractional_fee_ceiling: Fraction | None = None,
 ) -> CreditEventResult:
     """One pure observed transition, with interest and maintenance before orders."""
     if fill_limits is not None and type(fill_limits) is not CreditFillLimits:
@@ -523,11 +798,43 @@ def advance_credit_event(
         != tuple(r.asset for r in before.policy.rules)
     ):
         raise ValueError("credit event identity, clock or ordered roster differs")
+    if terminal_fractional_fee_ceiling is not None:
+        amount(
+            terminal_fractional_fee_ceiling,
+            "fractional terminal fee ceiling",
+            nonnegative=True,
+        )
+        if (
+            terminal_fractional_fee_ceiling > ONE
+            or any(r.auto_borrow for r in before.account.reservations)
+            or (
+                fill_limits is not None
+                and (fill_limits.max_gross or fill_limits.max_abs_weight)
+            )
+        ):
+            raise ValueError(
+                "fractional terminal settlement requires debt-free order financing and zero target risk ceilings"
+            )
     if any(
         not r.valid_from_index <= event.index < r.valid_until_index
         for r in before.policy.rules
     ):
         raise ValueError("credit event falls outside pinned rule validity")
+    hourly = before.policy.binance_hourly_interest
+    if hourly != (event.hourly_interest_rates is not None):
+        raise ValueError("credit event hourly interest mode differs from policy")
+    if hourly and not before.policy.binance_order_execution and fill_limits is not None:
+        raise ValueError("Binance hourly mode refuses ordinary fill risk path")
+    charges: list[Fraction] = []
+    if event.hourly_interest_rates is not None:
+        charges = list(
+            periodic_charges(
+                tuple(b.principal for b in before.account.credit.account.balances),
+                event.hourly_interest_rates,
+                before.timestamp_ns,
+                event.timestamp_ns,
+            )
+        )
     elapsed = amount(
         Fraction(event.timestamp_ns - before.timestamp_ns, _YEAR_NS),
         "credit elapsed ACT/365F",
@@ -544,16 +851,30 @@ def advance_credit_event(
         for o in before.account.order_book.active_orders
         if o.order_id not in active
     )
-    charges = []
-    for b, rate in zip(state.credit.account.balances, before.annual_rates, strict=True):
-        charges.append(
-            amount(
-                b.principal * rate * elapsed,
-                "elapsed credit interest",
-                nonnegative=True,
+    if hourly:
+        if event.timestamp_ns % HOUR_NS == 0:
+            for b, charge in zip(state.credit.account.balances, charges, strict=True):
+                state = state._post_periodic_interest(
+                    b.asset, charge, processing_index=event.index
+                )
+    else:
+        for b, rate in zip(
+            state.credit.account.balances, before.annual_rates, strict=True
+        ):
+            charges.append(
+                amount(
+                    b.principal * rate * elapsed,
+                    "elapsed credit interest",
+                    nonnegative=True,
+                )
             )
+            state = state.accrue(b.asset, rate, elapsed, processing_index=event.index)
+    fill_interest = None
+    if before.policy.binance_order_execution:
+        assert event.hourly_interest_rates is not None
+        fill_interest = BinanceFillInterest(
+            event.timestamp_ns, event.hourly_interest_rates
         )
-        state = state.accrue(b.asset, rate, elapsed, processing_index=event.index)
     capacity = [r.executable_quantity for r in event.rows]
     fills = []
     threshold = before.policy.rules[0]
@@ -576,6 +897,7 @@ def advance_credit_event(
             max_executable_quantity=capacity[i],
             processing_index=event.index,
             fill_limits=fill_limits,
+            fill_interest=fill_interest,
         )
         fills.append(fill)
         capacity[i] -= abs(fill.filled_quantity)
@@ -595,8 +917,17 @@ def advance_credit_event(
         )
         capacity[i] -= abs(liquidation.filled_quantity)
         state = liquidation.after
+    fractional_fills: tuple[CreditFractionalClose, ...] = ()
+    if terminal_fractional_fee_ceiling is not None:
+        state, fractional_fills = _fractional_terminal_close(
+            state, before.policy, event, capacity, terminal_fractional_fee_ceiling
+        )
     after = CreditEventState(
-        state, before.policy, event.timestamp_ns, event.next_annual_rates
+        state,
+        before.policy,
+        event.timestamp_ns,
+        event.next_annual_rates,
+        event.hourly_interest_rates,
     )
     delta = amount(
         state.credit.account.equity_quote - before.account.credit.account.equity_quote,
@@ -614,6 +945,8 @@ def advance_credit_event(
         delta,
         after,
         fill_limits,
+        terminal_fractional_fee_ceiling,
+        fractional_fills,
     )
 
 
@@ -625,12 +958,143 @@ def verify_credit_event(
     expected_event_digest: str,
     expected_digest: str,
     fill_limits: CreditFillLimits | None = None,
+    terminal_fractional_fee_ceiling: Fraction | None = None,
 ) -> CreditEventResult:
     result = advance_credit_event(
         before,
         event,
         expected_event_digest=expected_event_digest,
         fill_limits=fill_limits,
+        terminal_fractional_fee_ceiling=terminal_fractional_fee_ceiling,
     )
     require_payload(result.payload(), value, expected_digest)
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class BinanceCreditBorrowReceipt:
+    before_digest: str
+    event_digest: str
+    asset: str
+    principal_units: Fraction
+    charge_units: Fraction
+    after: CreditEventState
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "schema": "local_credit_binance_on_borrow_receipt_v1",
+            "interest_profile_digest": interest_profile_digest(),
+            "before_digest": self.before_digest,
+            "event_digest": self.event_digest,
+            "asset": self.asset,
+            "principal_units": str(self.principal_units),
+            "charge_units": str(self.charge_units),
+            "after_digest": self.after.digest,
+        }
+
+    @property
+    def digest(self) -> str:
+        return content_digest(self.payload())
+
+
+def borrow_binance_credit(
+    before: CreditEventState,
+    event: CreditMarketEvent,
+    asset: str,
+    units: Fraction,
+    *,
+    expected_event_digest: str,
+) -> BinanceCreditBorrowReceipt:
+    """Explicit observed borrow and first interest, with actual charged admission."""
+    _pin(expected_event_digest, "Binance borrowing observation")
+    symbol(asset)
+    amount(units, "borrowed principal", positive=True)
+    if (
+        type(before) is not CreditEventState
+        or type(event) is not CreditMarketEvent
+        or not before.policy.binance_hourly_interest
+    ):
+        raise ValueError("explicit borrow requires Binance hourly credit mode")
+    rates = event.hourly_interest_rates
+    native = before.account
+    if native.order_book.active_orders or native.reservations:
+        raise ValueError("Binance explicit borrow refuses pending orders")
+    a = native.credit.account
+    if (
+        rates is None
+        or before.hourly_interest_rates != rates
+        or event.digest != expected_event_digest
+        or event.policy_digest != before.policy.digest
+        or event.dataset_id != native.dataset_id
+        or event.index != native.mark_index
+        or event.timestamp_ns != before.timestamp_ns
+        or event.borrowing != native.credit.borrowing
+        or tuple((row.asset, row.mark_price) for row in event.rows)
+        != tuple((b.asset, b.mark_price_quote) for b in a.balances[1:])
+    ):
+        raise ValueError(
+            "Binance borrow requires pinned current observation and hourly rates"
+        )
+    if not _healthy(a, before.policy.rules[0]):
+        raise CreditAdmissionError("maintenance breach refuses Binance borrowing")
+    charge = first_interest_charge(units, rates[a._index(asset)], event.timestamp_ns)
+    borrowed = native.borrow(asset, units)
+    charged = borrowed.credit.account._post_interest_charge(asset, charge)
+    # Admit the actual fee-inclusive liability against the original account;
+    # passing principal-only admission is not enough.
+    credit = native.credit._admit(charged, borrowed=True)
+    if not _healthy(charged, before.policy.rules[0]):
+        raise CreditAdmissionError("initial interest charge leaves maintenance breach")
+    accrued = native.accrued_assets
+    if event.timestamp_ns % HOUR_NS == 0:
+        # Pristine flat openings at a boundary have no prior principal to
+        # settle; mark the zero-charge roster before starting the new loan.
+        accrued = tuple(b.asset for b in a.balances)
+    after = replace(
+        before, account=replace(borrowed, credit=credit, accrued_assets=accrued)
+    )
+    b, c = a.balance(asset), charged.balance(asset)
+    if (
+        c.free != b.free + units
+        or c.principal != b.principal + units
+        or c.interest != b.interest + charge
+        or charged.equity_quote != a.equity_quote - charge * b.mark_price_quote
+        or charged.fees_quote != a.fees_quote
+    ):
+        raise ValueError("Binance first interest does not reconcile")
+    return BinanceCreditBorrowReceipt(
+        before.digest, event.digest, asset, units, charge, after
+    )
+
+
+def verify_binance_credit_borrow(
+    before: CreditEventState,
+    event: CreditMarketEvent,
+    payload: object,
+    *,
+    expected_event_digest: str,
+    expected_digest: str,
+) -> BinanceCreditBorrowReceipt:
+    p = record(
+        payload,
+        {
+            "schema",
+            "interest_profile_digest",
+            "before_digest",
+            "event_digest",
+            "asset",
+            "principal_units",
+            "charge_units",
+            "after_digest",
+        },
+        field="Binance borrow receipt",
+    )
+    result = borrow_binance_credit(
+        before,
+        event,
+        symbol(p["asset"]),
+        fraction(p["principal_units"], "borrowed principal"),
+        expected_event_digest=expected_event_digest,
+    )
+    require_payload(result.payload(), payload, expected_digest)
     return result

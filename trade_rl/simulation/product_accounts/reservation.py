@@ -858,7 +858,9 @@ class FuturesMarginAccount:
             funding_event_digests=tuple(event.digest for event in events),
         )
 
-    def hyperliquid_liquidation_target(self, name: str) -> HyperliquidLiquidationTarget:
+    def hyperliquid_liquidation_target(
+        self, name: str, *, owner_prior_partial_block_ms: int | None = None
+    ) -> HyperliquidLiquidationTarget:
         """Use local marked equity/maintenance, never caller-substituted totals."""
         if self.hyperliquid_rules is None or self.mark_time_ns is None:
             raise ValueError("liquidation target requires Hyperliquid rules")
@@ -872,6 +874,21 @@ class FuturesMarginAccount:
             raise ValueError(
                 "Hyperliquid liquidation attempt already consumed at this event"
             )
+        prior = self.hyperliquid_last_partial_ms
+        if owner_prior_partial_block_ms is not None:
+            stamp = revision(owner_prior_partial_block_ms)
+            if (
+                stamp * 1_000_000 < self.hyperliquid_rules.observed_at_ns
+                or stamp >= self.mark_time_ns // 1_000_000
+            ):
+                raise ValueError(
+                    "owner partial liquidation must be an observed prior block"
+                )
+            if prior is not None and stamp <= prior:
+                raise ValueError(
+                    "owner partial context must be newer than local history"
+                )
+            prior = stamp
         p = self.account.positions[self.account._index(name)]
         margin = self.margin
         return self.hyperliquid_rules.market_liquidation_target(
@@ -881,7 +898,7 @@ class FuturesMarginAccount:
             cross_equity_usdc=margin.equity_quote,
             cross_maintenance_usdc=margin.maintenance_quote,
             observed_block_ms=self.mark_time_ns // 1_000_000,
-            prior_partial_block_ms=self.hyperliquid_last_partial_ms,
+            prior_partial_block_ms=prior,
         )
 
     def fill(

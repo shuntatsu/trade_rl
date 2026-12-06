@@ -679,10 +679,25 @@ def _execute(
         if tx._read_refs(api, preview) != expected:
             raise ValueError("production rollover after fence changed")
 
+    from tools.github_coordination_partial_reconciliation import (
+        _verify_prior_resolution,
+    )
+
     return tx._execute_journaled_rollover(
         preview,
         candidate,
         api=api,
+        verify_resolved_prior=lambda directory, filename, first: (
+            _verify_prior_resolution(
+                api,
+                tx._snapshot(preview, preview.before_oid, after=False),
+                _sha(preview.expected_registry_root_oid, "current registry root"),
+                preview.new_packet.base_sha,
+                directory,
+                filename,
+                first,
+            )
+        ),
         journal_directory=journal_directory,
         intent=intent,
         require_before=before,
@@ -704,6 +719,67 @@ def _execute(
 class _PartialObservationPins:
     main_sha: str
     journal_sha256: str
+
+
+def _reconstruct_recovery_intent(
+    api: _ProductionTransport,
+    intent: dict[str, Any],
+    *,
+    before: str,
+    candidate: str,
+    digest: str,
+) -> tuple[ExpiredRolloverPreview, dict[str, Any]]:
+    """Validate the original immutable proposal without treating it as authority."""
+    if (
+        intent.get("repository") != REPOSITORY
+        or intent.get("candidate_oid") != candidate
+    ):
+        raise ValueError("production recovery target differs")
+    auth = _mapping(
+        intent.get("owner_authorization"),
+        {
+            "evidence_sha256",
+            "owner_comment_id",
+            "owner_body_sha256",
+            "binding",
+            "implementation",
+            "archive_digests",
+            "evidence_manifest",
+        },
+        "recovery owner authorization",
+    )
+    if auth["evidence_sha256"] != digest:
+        raise ValueError("production recovery evidence pin differs")
+    preview = tx._restore_preview_from_intent(api, intent, before, candidate)
+    _target(preview, candidate)
+    manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
+    manifest, digests = _decode_manifest(
+        manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
+    )
+    if (
+        hashlib.sha256(manifest_bytes).hexdigest() != digest
+        or tx._canonical_record(auth["binding"])
+        != tx._canonical_record(manifest["binding"])
+        or tx._canonical_record(auth["implementation"])
+        != tx._canonical_record(manifest["implementation"])
+        or auth["archive_digests"] != sorted(digests)
+    ):
+        raise ValueError(
+            "production recovery evidence manifest differs from approved digest"
+        )
+    _positive(auth["owner_comment_id"], "journal owner approval comment")
+    if tx._canonical_record(intent) != tx._canonical_record(
+        {**_base_intent(preview, candidate), "owner_authorization": auth}
+    ):
+        raise ValueError("production journal intent differs from immutable candidate")
+    body = _render_owner_rollover_authorization(
+        preview, candidate, digest, schema=manifest["schema"]
+    )
+    if hashlib.sha256(body.encode()).hexdigest() != auth["owner_body_sha256"] or auth[
+        "binding"
+    ]["intent_sha256"] != _digest(_base_intent(preview, candidate)):
+        raise ValueError("production journal approval binding differs")
+    return preview, manifest
 
 
 def _recover(
@@ -729,59 +805,9 @@ def _recover(
         ):
             raise ValueError("partial rollover journal digest or stage differs")
         intent = first[0][0]["intent"]
-        if (
-            intent.get("repository") != REPOSITORY
-            or intent.get("candidate_oid") != candidate
-        ):
-            raise ValueError("production recovery target differs")
-        auth = _mapping(
-            intent.get("owner_authorization"),
-            {
-                "evidence_sha256",
-                "owner_comment_id",
-                "owner_body_sha256",
-                "binding",
-                "implementation",
-                "archive_digests",
-                "evidence_manifest",
-            },
-            "recovery owner authorization",
+        preview, _ = _reconstruct_recovery_intent(
+            api, intent, before=before, candidate=candidate, digest=digest
         )
-        if auth["evidence_sha256"] != digest:
-            raise ValueError("production recovery evidence pin differs")
-        preview = tx._restore_preview_from_intent(api, intent, before, candidate)
-        _target(preview, candidate)
-        manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
-        manifest, digests = _decode_manifest(
-            manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
-        )
-        if (
-            hashlib.sha256(manifest_bytes).hexdigest() != digest
-            or tx._canonical_record(auth["binding"])
-            != tx._canonical_record(manifest["binding"])
-            or tx._canonical_record(auth["implementation"])
-            != tx._canonical_record(manifest["implementation"])
-            or auth["archive_digests"] != sorted(digests)
-        ):
-            raise ValueError(
-                "production recovery evidence manifest differs from approved digest"
-            )
-        _positive(auth["owner_comment_id"], "journal owner approval comment")
-        if tx._canonical_record(intent) != tx._canonical_record(
-            {**_base_intent(preview, candidate), "owner_authorization": auth}
-        ):
-            raise ValueError(
-                "production journal intent differs from immutable candidate"
-            )
-        body = _render_owner_rollover_authorization(
-            preview, candidate, digest, schema=manifest["schema"]
-        )
-        if hashlib.sha256(body.encode()).hexdigest() != auth[
-            "owner_body_sha256"
-        ] or auth["binding"]["intent_sha256"] != _digest(
-            _base_intent(preview, candidate)
-        ):
-            raise ValueError("production journal approval binding differs")
         api.require_identity(preview)
         refs = tx._read_refs(api, preview)
         state: object
@@ -992,6 +1018,144 @@ def recover_cooperative_rollover(
     )
 
 
+def archive_prepared_cooperative_rollover(
+    token: str,
+    *,
+    task_id: str,
+    epoch: int,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_current_main_sha: str,
+    source_repository: Path,
+    implementation: dict[str, Any],
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, object]:
+    """Abandon a never-dispatched local intent without changing its bytes.
+
+    The trusted owner explicitly opts in. The exact PREPARED-only durable
+    prefix precedes all dispatch intents in the reviewed protocol. Observe
+    current authenticated before refs and projection, including retained
+    registry history, under the same exclusive local writer lock. An archive
+    is not proof of external writer absence or permission to replay. A new
+    proposal requires fresh evidence, approval, and a different candidate.
+    """
+    if record is not True:
+        raise ValueError("PREPARED archival requires explicit owner record=True")
+    from tools.github_coordination_cooperative_rollover_http import _WriterApi
+    from tools.github_coordination_issue_projection import observe_issue_projection
+    from tools.github_lease_reconciliation import _main_first_parent_chain
+
+    before = _sha(expected_before_oid, "abandoned before")
+    candidate = _sha(expected_candidate_oid, "abandoned candidate")
+    evidence = _digest_pin(expected_evidence_sha256, "abandoned owner evidence")
+    digest = _digest_pin(expected_journal_sha256, "abandoned journal")
+    main = _sha(expected_current_main_sha, "current reviewed main")
+    if type(source_repository) is not type(Path()) or type(implementation) is not dict:
+        raise ValueError("PREPARED archival requires reviewed implementation pins")
+    directory = _open_journal_directory(journal_directory, exclusive=True)
+    name = f"rollover-{before}.jsonl"
+    archive = f"{tx._PREPARED_ARCHIVE_PREFIX}{before}-{digest}.jsonl"
+    try:
+        first = tx._read_journal(directory, name, expected=None, schema=_SCHEMA)
+        identity = tx._directory_identity(os.fstat(directory))
+        if first[1] != digest or len(first[0]) != 1:
+            raise ValueError("archival requires the exact PREPARED-only journal")
+        filenames = set(os.listdir(directory))
+        if (
+            archive in filenames
+            or f"rollover-resolution-{before}.jsonl" in filenames
+            or tx._readback_name(before) in filenames
+        ):
+            raise ValueError("unexpected PREPARED archive or paired resolution")
+        tx._require_paired_readbacks(directory)
+        prior_archives = tx._read_prepared_archives(directory, schema=_SCHEMA)
+        api = _WriterApi(
+            token,
+            task_id=task_id,
+            epoch=epoch,
+            candidate_oid=candidate,
+            source_repository=source_repository,
+            implementation=implementation,
+        )
+        intent = first[0][0]["intent"]
+        preview, _ = _reconstruct_recovery_intent(
+            api, intent, before=before, candidate=candidate, digest=evidence
+        )
+        expected = replace(
+            tx._expected_refs(preview, candidate, after=False), main=main
+        )
+
+        def projection() -> None:
+            observed = observe_issue_projection(
+                api,
+                projection=preview.before_projection,
+                expected_publisher_user_id=preview.publisher_id,
+            )
+            if observed.comment_id != preview.old_comment_id:
+                raise ValueError("PREPARED archival projection comment differs")
+
+        api.require_identity(preview)
+        if tx._read_refs(api, preview) != expected:
+            raise ValueError("PREPARED archival requires exact before refs")
+        _main_first_parent_chain(api, base=preview.new_packet.base_sha, current=main)
+        api.require_reviewed_implementation(main, implementation)
+        projection()
+        _affected_history(api, preview, candidate, after=False)
+        new_branch = preview.after_projection.status.lease_branch
+        if new_branch is None or api.historical_prs((new_branch,)):
+            raise ValueError("PREPARED archival prospective branch has PR history")
+        api.require_expected_new_ci(preview, before_creation=True)
+        projection()
+        api.require_identity(preview)
+        if (
+            tx._read_refs(api, preview) != expected
+            or tx._read_journal(directory, name, expected=intent, schema=_SCHEMA)
+            != first
+            or tx._directory_identity(os.fstat(directory)) != identity
+            or tx._directory_identity(journal_directory.lstat()) != identity
+            or tx._read_prepared_archives(directory, schema=_SCHEMA) != prior_archives
+            or archive in os.listdir(directory)
+            or f"rollover-resolution-{before}.jsonl" in os.listdir(directory)
+            or tx._readback_name(before) in os.listdir(directory)
+        ):
+            raise ValueError("PREPARED archival observations changed")
+        # Single same-directory atomic rename under the cooperative exclusive
+        # lock. No journal bytes are overwritten or deleted; if interrupted,
+        # either the old active blocker or the content-addressed archive exists.
+        os.rename(name, archive, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        archived = tx._read_journal(
+            directory, archive, expected=intent, schema=_SCHEMA, archived_prepared=True
+        )
+        if (
+            archived[:2] != first[:2]
+            or archived[2][:-1] != first[2][:-1]
+            or name in os.listdir(directory)
+            or tx._directory_identity(journal_directory.lstat()) != identity
+        ):
+            raise ValueError(
+                "PREPARED archival readback differs; inspect without retry"
+            )
+        return {
+            "schema": "cooperative_prepared_rollover_archive_v1",
+            "local_archive_created": True,
+            "archive_name": archive,
+            "journal_sha256": digest,
+            "journal_stage": "PREPARED",
+            "protocol_dispatch_intent_recorded": False,
+            "observed_registry_oid": before,
+            "observed_new_branch_oid": None,
+            "observed_main_sha": main,
+            "remote_writes": False,
+            **_FLAGS,
+        }
+    finally:
+        os.close(directory)
+
+
 def observe_partial_cooperative_rollover(
     token: str,
     *,
@@ -1036,4 +1200,5 @@ __all__ = [
     "render_owner_rollover_authorization",
     "execute_cooperative_rollover",
     "recover_cooperative_rollover",
+    "archive_prepared_cooperative_rollover",
 ]

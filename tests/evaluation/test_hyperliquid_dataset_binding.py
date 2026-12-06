@@ -311,6 +311,26 @@ def test_published_isolated_session_uses_independent_tape_and_artifact_pins(tmp_
     session, result = session.advance()
     assert result.results[0].fills[0].quantity == 1
     assert session.portfolio.unallocated_quote == 600
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        verify_collateral_terminal_settlement,
+    )
+
+    settled = session.settle_terminal(
+        price_buffer_rate=F(1, 100), fee_rate_ceiling=F(1, 1000)
+    )
+    assert settled.after.at_end and settled.after.cash_settled
+    assert settled.after.published_dataset_artifact_digest == artifact.artifact_digest
+    assert settled.after.portfolio.unallocated_quote == 600
+    assert settled.after.portfolio.scope_for_symbol("BTC").account.wallet_quote == (
+        400 - 1 - F(2003, 1000) + F(9, 10)
+    )
+    assert settled.reward == -F(1001, 1000000)
+    assert (
+        verify_collateral_terminal_settlement(
+            session, settled.payload(), expected_digest=settled.digest
+        )
+        == settled
+    )
     for changed in (
         {"expected_dataset_artifact_digest": "f" * 64},
         {"expected_tape_digest": "f" * 64},
@@ -318,3 +338,64 @@ def test_published_isolated_session_uses_independent_tape_and_artifact_pins(tmp_
     ):
         with pytest.raises(ValueError):
             build_published_hyperliquid_collateral_session(**(kwargs | changed))
+
+
+def test_published_partition_weight_step_retains_external_context(tmp_path):
+    from trade_rl.evaluation.hyperliquid_dataset import (
+        build_published_hyperliquid_collateral_session,
+    )
+    from trade_rl.risk.pretrade import PreTradeRiskConfig
+    from trade_rl.simulation.product_accounts.isolated import (
+        HyperliquidCollateralPolicy,
+    )
+    from trade_rl.simulation.stateful.hyperliquid_collateral_session import (
+        HyperliquidCollateralSession,
+        HyperliquidPartitionWeightConfig,
+        verify_partition_weight_step,
+    )
+
+    ds, tape, rules = _inputs()
+    artifact = publish_market_dataset_artifact(tmp_path / "data", ds)
+    policy = HyperliquidCollateralPolicy(
+        rules, ds.dataset_id, F(1000), (5,), (("BTC", F(400)),)
+    )
+    s = build_published_hyperliquid_collateral_session(
+        dataset_artifact_root=artifact.root,
+        expected_dataset_artifact_digest=artifact.artifact_digest,
+        tape_payload=tape.payload(),
+        expected_tape_digest=tape.digest,
+        policy=policy,
+        expected_policy_digest=policy.digest,
+    )
+    c = HyperliquidPartitionWeightConfig(
+        PreTradeRiskConfig(max_gross=1.0, max_abs_weight=1.0, max_turnover=None),
+        F(1, 100),
+        F(1, 1000),
+    )
+    r = s.step_weights((0.5,), config=c, drawdown=F(0))
+    assert r.target_quantities == (F(1, 2),)
+    assert r.event.results[0].fills[0].quantity == F(1, 2)
+    assert r.after.portfolio.unallocated_quote == 600
+    assert r.after.published_dataset_artifact_digest == artifact.artifact_digest
+    assert (
+        verify_partition_weight_step(s, r.payload(), config=c, expected_digest=r.digest)
+        == r
+    )
+    restored = HyperliquidCollateralSession.from_payload(
+        r.after.payload(),
+        tape=tape,
+        policy=policy,
+        expected_tape_digest=tape.digest,
+        expected_policy_digest=policy.digest,
+        expected_digest=r.after.digest,
+        expected_dataset_artifact_digest=artifact.artifact_digest,
+    )
+    assert restored == r.after
+    settled = restored.settle_terminal(
+        price_buffer_rate=c.price_buffer_rate, fee_rate_ceiling=c.fee_rate_ceiling
+    )
+    assert settled.after.cash_settled
+    assert (
+        r.reward + settled.reward
+        == (settled.after.portfolio.equity_quote - 1000) / 1000
+    )

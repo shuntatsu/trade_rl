@@ -180,6 +180,13 @@ class CreditComparisonPlan:
             raise ValueError(
                 "credit comparison requires a strictly later separate Dataset"
             )
+        if (
+            self.training.policy.binance_hourly_interest
+            != self.evaluation.policy.binance_hourly_interest
+            or self.training.policy.binance_order_execution
+            != self.evaluation.policy.binance_order_execution
+        ):
+            raise ValueError("credit comparison interest mode differs")
         for name in (
             "bundle_digest",
             "research_context_digest",

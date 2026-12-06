@@ -369,9 +369,10 @@ class HyperliquidBookLiquidationResult:
     residual_debt_quote: Fraction
     backstop_threshold_crossed: bool
     clearance_fee_quote: Fraction = ZERO
+    owner_prior_partial_block_ms: int | None = None
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "hyperliquid_local_book_liquidation_v1",
             "before_digest": self.before_digest,
             "after_digest": self.after.digest,
@@ -389,6 +390,12 @@ class HyperliquidBookLiquidationResult:
             "residual_debt_quote": str(self.residual_debt_quote),
             "backstop_threshold_crossed": self.backstop_threshold_crossed,
         }
+        if self.owner_prior_partial_block_ms is not None:
+            payload.update(
+                schema="hyperliquid_local_owner_cooldown_book_liquidation_v1",
+                owner_prior_partial_block_ms=self.owner_prior_partial_block_ms,
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -402,6 +409,7 @@ def simulate_hyperliquid_book_liquidation(
     execution_price: Fraction,
     max_executable_quantity: Fraction,
     taker_fee_rate: Fraction,
+    owner_prior_partial_block_ms: int | None = None,
 ) -> HyperliquidBookLiquidationResult:
     """Apply one conservative local capacity model at the observed event.
 
@@ -418,7 +426,9 @@ def simulate_hyperliquid_book_liquidation(
     amount(taker_fee_rate, "local liquidation ordinary fee rate", nonnegative=True)
     if taker_fee_rate > 1:
         raise ValueError("local liquidation ordinary fee rate exceeds one")
-    target = state.hyperliquid_liquidation_target(name)
+    target = state.hyperliquid_liquidation_target(
+        name, owner_prior_partial_block_ms=owner_prior_partial_block_ms
+    )
     if not target.requested_quantity:
         raise ValueError("local liquidation requires a maintenance breach")
     position = state.account.positions[state.account._index(name)]
@@ -481,6 +491,7 @@ def simulate_hyperliquid_book_liquidation(
         residual_debt_quote=debt,
         backstop_threshold_crossed=not flat
         and 3 * margin.equity_quote < 2 * margin.maintenance_quote,
+        owner_prior_partial_block_ms=owner_prior_partial_block_ms,
     )
 
 
@@ -488,6 +499,11 @@ def verify_hyperliquid_book_liquidation_receipt(
     before: FuturesMarginAccount, payload: object, *, expected_digest: str
 ) -> HyperliquidBookLiquidationResult:
     """Recompute the local capacity-model event from its pinned prior snapshot."""
+    owner = (
+        type(payload) is dict
+        and type(payload.get("schema")) is str
+        and payload["schema"] == "hyperliquid_local_owner_cooldown_book_liquidation_v1"
+    )
     p = record(
         payload,
         {
@@ -507,17 +523,26 @@ def verify_hyperliquid_book_liquidation_receipt(
             "status",
             "residual_debt_quote",
             "backstop_threshold_crossed",
-        },
+        }
+        | ({"owner_prior_partial_block_ms"} if owner else set()),
         field="Hyperliquid liquidation receipt",
     )
-    text_fields = set(p) - {"cancelled_order_ids", "backstop_threshold_crossed"}
+    text_fields = set(p) - {
+        "cancelled_order_ids",
+        "backstop_threshold_crossed",
+        "owner_prior_partial_block_ms",
+    }
     if (
         any(type(p[name]) is not str for name in text_fields)
         or type(p["backstop_threshold_crossed"]) is not bool
         or type(p["cancelled_order_ids"]) is not list
         or any(type(v) is not str for v in p["cancelled_order_ids"])
         or type(expected_digest) is not str
-        or p["schema"] != "hyperliquid_local_book_liquidation_v1"
+        or p["schema"]
+        not in (
+            "hyperliquid_local_book_liquidation_v1",
+            "hyperliquid_local_owner_cooldown_book_liquidation_v1",
+        )
         or type(before) is not FuturesMarginAccount
         or p["before_digest"] != before.digest
         or p["policy_digest"] != before.policy_digest
@@ -538,6 +563,9 @@ def verify_hyperliquid_book_liquidation_receipt(
             taker_fee_rate=fraction(
                 p["taker_fee_rate"], "liquidation ordinary fee rate"
             ),
+            owner_prior_partial_block_ms=revision(p["owner_prior_partial_block_ms"])
+            if owner
+            else None,
         )
         require_payload(result.payload(), payload, expected_digest)
     except ValueError as error:

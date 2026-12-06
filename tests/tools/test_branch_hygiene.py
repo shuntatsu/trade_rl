@@ -1296,3 +1296,27 @@ def test_invalid_recent_active_ref_is_not_transient_drift(
     )
     with pytest.raises(RuntimeError, match="recent.*head_branch"):
         api.active_workflow_branch_names()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.invalid", "http://api.github.com", "https://api.github.com/path"],
+)
+def test_delete_transport_requires_canonical_api_origin(monkeypatch, url):
+    import subprocess
+
+    from tools.branch_hygiene import GitHubApi
+
+    calls = []
+
+    def record(command, **kwargs):
+        calls.append(tuple(command))
+        return subprocess.CompletedProcess(
+            command, 0, "https://github.com/shuntatsu/trade_rl.git\n", ""
+        )
+
+    monkeypatch.setattr("tools.branch_hygiene.subprocess.run", record)
+    api = GitHubApi(repository="shuntatsu/trade_rl", token="synthetic", api_url=url)
+    with pytest.raises(ValueError, match="exact GitHub API"):
+        api.delete_branches_with_leases((BranchInfo("fix/fixture", "1" * 40, False),))
+    assert calls == []

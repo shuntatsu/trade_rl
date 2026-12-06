@@ -68,6 +68,23 @@ class CreditPPOBundleReceipt:
     optimizer_steps: int
 
 
+def _require_source_runtime(expected: object, stage: str) -> None:
+    if canonical_json_bytes(expected) != canonical_json_bytes(source_runtime()):
+        raise ValueError(f"credit PPO source/runtime drift {stage}")
+
+
+def _require_bound_inputs(
+    manifest: dict[str, Any],
+    training_env: CreditPortfolioGymEnv,
+    evaluation_env: CreditPortfolioGymEnv,
+    expected_evaluation_digest: str,
+    stage: str,
+) -> None:
+    pinned_env(training_env, manifest["training_environment_digest"])
+    pinned_env(evaluation_env, expected_evaluation_digest)
+    _require_source_runtime(manifest["source_runtime"], stage)
+
+
 def _verify_training_evidence(
     root: Path,
     manifest: dict[str, Any],
@@ -203,8 +220,11 @@ def fit_credit_ppo_bundle(
         if len(encoded) > MAX_METADATA:
             raise ValueError("credit PPO manifest exceeds bound")
         with (staging / "manifest.json").open("xb") as stream:
-            stream.write(encoded)
+            if stream.write(encoded) != len(encoded):
+                raise OSError("credit PPO manifest short write")
         digest = content_digest(manifest)
+        pinned_env(env, expected_environment_digest)
+        _require_source_runtime(provenance, "before publication")
         atomic_rename_directory(staging, root)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -264,11 +284,15 @@ def _verify_inputs(
             asdict(expected_training_config)
         ) != canonical_json_bytes(asdict(config)):
             raise ValueError("credit PPO registered training config differs")
-    if canonical_json_bytes(manifest["source_runtime"]) != canonical_json_bytes(
-        source_runtime()
-    ):
-        raise ValueError("credit PPO source/runtime differs")
+    _require_source_runtime(manifest["source_runtime"], "before evidence verification")
     _verify_training_evidence(root, manifest, training_env, config)
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "during evidence verification",
+    )
     digest, size = member_contract(manifest["policy"], max_bytes=MAX_CHECKPOINT)
     return manifest, config, digest, size
 
@@ -284,7 +308,7 @@ def verify_credit_ppo_bundle_inputs(
 ) -> None:
     """Read-only admission, with no pickle deserialization."""
     root = Path(root)
-    _, _, digest, size = _verify_inputs(
+    manifest, _, digest, size = _verify_inputs(
         root,
         expected_digest=expected_digest,
         training_env=training_env,
@@ -299,7 +323,20 @@ def verify_credit_ppo_bundle_inputs(
         field="credit PPO policy",
         filename="policy.zip",
     ):
-        pass
+        _require_bound_inputs(
+            manifest,
+            training_env,
+            evaluation_env,
+            expected_evaluation_digest,
+            "during read-only admission",
+        )
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "after read-only admission",
+    )
 
 
 def _load_policy(path: Path) -> Any:
@@ -309,18 +346,31 @@ def _load_policy(path: Path) -> Any:
 
 
 class CreditFrozenPolicy:
-    def __init__(self, model: Any, env: CreditPortfolioGymEnv, manifest_digest: str):
+    def __init__(
+        self,
+        model: Any,
+        env: CreditPortfolioGymEnv,
+        manifest_digest: str,
+        *,
+        source_runtime_digest: str,
+    ):
+        _pin(manifest_digest, "credit PPO manifest")
+        _pin(source_runtime_digest, "credit PPO source/runtime")
+        self._source_runtime_digest = source_runtime_digest
         self._model = model
         self._env = env.fresh()
         self._environment_digest = env.environment_digest
         self._manifest_digest = manifest_digest
         self._training_state_digest = content_digest(training_state(model))
+        self._require_frozen()
 
     def _predict(self, observation: np.ndarray) -> object:
         return self._model.predict(observation, deterministic=True)[0]
 
     def _require_frozen(self) -> None:
         pinned_env(self._env, self._environment_digest)
+        if content_digest(source_runtime()) != self._source_runtime_digest:
+            raise ValueError("credit PPO frozen source/runtime changed")
         if content_digest(training_state(self._model)) != self._training_state_digest:
             raise ValueError("credit PPO frozen model or optimizer state changed")
 
@@ -366,11 +416,37 @@ def load_credit_ppo_bundle(
         field="credit PPO policy",
         filename="policy.zip",
     ) as verified:
+        _require_bound_inputs(
+            manifest,
+            training_env,
+            evaluation_env,
+            expected_evaluation_digest,
+            "before checkpoint load",
+        )
         model = _load_policy(verified)
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "during checkpoint load",
+    )
     validate_model(model, evaluation_env, config)
     binding = getattr(model, "_trade_rl_credit_checkpoint_binding", None)
     if type(binding) is not str or binding != checkpoint_binding(manifest):
         raise ValueError("credit PPO checkpoint training binding differs")
     if training_state(model) != manifest["final_training_state"]:
         raise ValueError("credit PPO checkpoint final optimizer/policy state differs")
-    return CreditFrozenPolicy(model, evaluation_env, expected_digest)
+    _require_bound_inputs(
+        manifest,
+        training_env,
+        evaluation_env,
+        expected_evaluation_digest,
+        "after checkpoint validation",
+    )
+    return CreditFrozenPolicy(
+        model,
+        evaluation_env,
+        expected_digest,
+        source_runtime_digest=content_digest(manifest["source_runtime"]),
+    )

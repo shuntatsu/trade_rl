@@ -22,7 +22,10 @@ from typing import Any, Protocol
 
 from tools.agent_repo.coordination.leases import LeaseRecord, LeaseTiming, _utc_us
 from tools.github_coordination_cooperative_bootstrap import REGISTRY_REF, REPOSITORY
-from tools.github_coordination_cooperative_projection import _open_journal_directory
+from tools.github_coordination_cooperative_projection import (
+    _open_journal_directory,
+    _read_projection_journal,
+)
 from tools.github_coordination_cooperative_transaction import (
     _canonical_record,
     _file_identity,
@@ -53,6 +56,10 @@ from tools.github_workflow_ref_guard import (
 
 _ZERO = "0" * 40
 _MAX_JOURNAL = 1024 * 1024
+_PREPARED_ARCHIVE_PREFIX = "abandoned-prepared-rollover-"
+_PREPARED_ARCHIVE = re.compile(
+    r"abandoned-prepared-rollover-([0-9a-f]{40})-([0-9a-f]{64})\.jsonl"
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STAGES = (
     "PREPARED",
@@ -370,8 +377,14 @@ def _observe_visible_after(
     *,
     projection_published: bool,
     allow_new_active: bool = False,
+    expected_observed_main_sha: str | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Before PATCH, observe all visible projections in the partial state."""
+    observed_main = (
+        preview.new_packet.base_sha
+        if expected_observed_main_sha is None
+        else _sha(expected_observed_main_sha, "reconciliation inventory main")
+    )
     root = _sha(preview.expected_registry_root_oid, "registry root")
     history = observe_retained_lease_history(
         api,
@@ -393,7 +406,7 @@ def _observe_visible_after(
         or inventory.get("repository") != preview.repository
         or inventory.get("task_scope") != "all_visible_issue_comments"
         or inventory.get("unfinished_workflow_branch_names_checked") is not True
-        or inventory.get("main_sha") != preview.new_packet.base_sha
+        or inventory.get("main_sha") != observed_main
     ):
         raise ValueError("rollover after inventory identity differs")
     for key in (
@@ -420,7 +433,7 @@ def _observe_visible_after(
         frozenset(branch_tips), invalid_message="rollover after branch names differ"
     )
     if (
-        branch_tips.get("main") != preview.new_packet.base_sha
+        branch_tips.get("main") != observed_main
         or branch_tips.get(REGISTRY_REF.removeprefix("refs/heads/")) != candidate_oid
         or branch_tips.get(new_branch) != preview.candidate_head_sha
         or any(branch_tips.get(name) != oid for name, oid in retired.items())
@@ -519,6 +532,7 @@ def _read_journal(
     *,
     expected: dict[str, Any] | None,
     schema: str = "disposable_expired_rollover_intent_v1",
+    archived_prepared: bool = False,
 ) -> tuple[list[dict[str, Any]], str, tuple[int, ...]]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
@@ -566,11 +580,26 @@ def _read_journal(
         ):
             raise ValueError("rollover journal stages or canonical bytes differ")
         intent = rows[0]["intent"]
+        digest = hashlib.sha256(raw).hexdigest()
+        if type(intent) is not dict:
+            raise ValueError("rollover journal intent differs")
+        before = _sha(intent.get("before_oid"), "journal before OID")
+        expected_name = f"rollover-{before}.jsonl"
+        if archived_prepared:
+            expected_name = f"{_PREPARED_ARCHIVE_PREFIX}{before}-{digest}.jsonl"
+            if (
+                schema != "cooperative_expired_rollover_intent_v1"
+                or len(rows) != 1
+                or intent.get("repository") != REPOSITORY
+                or intent.get("registry_ref") != REGISTRY_REF
+            ):
+                raise ValueError(
+                    "abandoned journal must be an exact production PREPARED record"
+                )
+            _sha(intent.get("candidate_oid"), "abandoned candidate OID")
         if (
-            type(intent) is not dict
-            or intent.get("schema") != schema
-            or name
-            != f"rollover-{_sha(intent.get('before_oid'), 'journal before OID')}.jsonl"
+            intent.get("schema") != schema
+            or name != expected_name
             or (
                 expected is not None
                 and _canonical_record(intent) != _canonical_record(expected)
@@ -605,22 +634,156 @@ def _read_journal(
     return rows, hashlib.sha256(raw).hexdigest(), identity
 
 
+_OriginalJournal = tuple[list[dict[str, Any]], str, tuple[int, ...]]
+_ProjectionJournal = tuple[list[dict[str, Any]], str]
+
+
+def _read_prepared_archives(
+    directory: int, *, schema: str
+) -> dict[str, _OriginalJournal]:
+    result = {}
+    for name in sorted(os.listdir(directory)):
+        if name.startswith(_PREPARED_ARCHIVE_PREFIX):
+            if _PREPARED_ARCHIVE.fullmatch(name) is None:
+                raise ValueError("abandoned PREPARED archive name differs")
+            result[name] = _read_journal(
+                directory, name, expected=None, schema=schema, archived_prepared=True
+            )
+    return result
+
+
+@dataclass(frozen=True)
+class _PriorResolution:
+    original: _OriginalJournal
+    resolution: _ProjectionJournal
+    readback: _ProjectionJournal | None
+
+
+def _readback_name(before_oid: str) -> str:
+    return f"projection-readback-rollover-{_sha(before_oid, 'readback before')}.jsonl"
+
+
+def _optional_projection_readback(
+    directory: int, before_oid: str
+) -> _ProjectionJournal | None:
+    name = _readback_name(before_oid)
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _read_projection_journal(directory, name, stages=("READBACK-VERIFIED",))
+
+
+def _require_paired_readbacks(directory: int) -> None:
+    names = set(os.listdir(directory))
+    for name in names:
+        if name.startswith("projection-readback-rollover-"):
+            match = re.fullmatch(
+                r"projection-readback-rollover-([0-9a-f]{40})\.jsonl", name
+            )
+            if (
+                match is None
+                or not {
+                    f"rollover-{match.group(1)}.jsonl",
+                    f"rollover-resolution-{match.group(1)}.jsonl",
+                }
+                <= names
+            ):
+                raise ValueError("projection readback lacks exact paired journals")
+
+
 def _require_no_prior_intent(
-    directory: int, name: str, *, schema: str = "disposable_expired_rollover_intent_v1"
-) -> None:
+    directory: int,
+    name: str,
+    *,
+    schema: str = "disposable_expired_rollover_intent_v1",
+    verify_resolved_prior: Callable[
+        [int, str, tuple[list[dict[str, Any]], str, tuple[int, ...]]], bool
+    ]
+    | None = None,
+) -> dict[str, _PriorResolution]:
     # One unresolved rollover per dedicated repository journal directory.
     # A different candidate or expected OID must not bypass uncertainty.
-    for filename in os.listdir(directory):
-        if filename == name:
-            raise FileExistsError("rollover journal exists; inspect without retry")
-        if re.fullmatch(r"rollover-[0-9a-f]{40}\.jsonl", filename):
-            rows, _, _ = _read_journal(
-                directory, filename, expected=None, schema=schema
+    _read_prepared_archives(directory, schema=schema)
+    filenames = set(os.listdir(directory))
+    if schema == "cooperative_expired_rollover_intent_v1":
+        from tools.github_coordination_terminal_transaction import (
+            _require_no_unresolved_terminal,
+        )
+
+        _require_no_unresolved_terminal(directory)
+    if name in filenames:
+        raise FileExistsError("rollover journal exists; inspect without retry")
+    resolved = {}
+    if schema == "cooperative_expired_rollover_intent_v1":
+        _require_paired_readbacks(directory)
+        for filename in sorted(filenames):
+            resolution = re.fullmatch(
+                r"rollover-resolution-([0-9a-f]{40})\.jsonl", filename
             )
-            if rows[-1]["stage"] != "VERIFIED":
-                raise ValueError(
-                    "unresolved earlier rollover journal; inspect without retry"
-                )
+            if (
+                resolution is not None
+                and f"rollover-{resolution.group(1)}.jsonl" not in filenames
+            ):
+                raise ValueError("resolution journal has no original rollover journal")
+    for filename in sorted(filenames):
+        if re.fullmatch(r"rollover-[0-9a-f]{40}\.jsonl", filename):
+            first = _read_journal(directory, filename, expected=None, schema=schema)
+            resolution_name = filename.replace("rollover-", "rollover-resolution-", 1)
+            if first[0][-1]["stage"] == "VERIFIED":
+                if (
+                    schema == "cooperative_expired_rollover_intent_v1"
+                    and resolution_name in filenames
+                ):
+                    raise ValueError(
+                        "unexpected resolution of completed original rollover"
+                    )
+                continue
+            if (
+                schema == "cooperative_expired_rollover_intent_v1"
+                and verify_resolved_prior is not None
+                and resolution_name in filenames
+            ):
+                prior = _read_projection_journal(directory, resolution_name)
+                before = first[0][0]["intent"]["before_oid"]
+                readback = _optional_projection_readback(directory, before)
+                if verify_resolved_prior(directory, filename, first) is True:
+                    if (
+                        _read_projection_journal(directory, resolution_name) != prior
+                        or _optional_projection_readback(directory, before) != readback
+                    ):
+                        raise ValueError("prior resolution changed during verification")
+                    resolved[filename] = _PriorResolution(first, prior, readback)
+                    continue
+            raise ValueError(
+                "unresolved earlier rollover journal; inspect without retry"
+            )
+    return resolved
+
+
+def _require_resolved_prior_unchanged(
+    directory: int,
+    resolved: dict[str, _PriorResolution],
+    *,
+    schema: str,
+) -> None:
+    for filename, prior in resolved.items():
+        original, resolution = prior.original, prior.resolution
+        if (
+            _read_journal(
+                directory, filename, expected=original[0][0]["intent"], schema=schema
+            )
+            != original
+            or _read_projection_journal(
+                directory, filename.replace("rollover-", "rollover-resolution-", 1)
+            )
+            != resolution
+            or _optional_projection_readback(
+                directory, original[0][0]["intent"]["before_oid"]
+            )
+            != prior.readback
+        ):
+            raise ValueError("verified prior resolution or original journal changed")
 
 
 def execute_disposable_rollover(
@@ -670,6 +833,10 @@ def _execute_journaled_rollover(
     receipt_schema: str,
     flags: dict[str, Any],
     read_clock: Callable[[], int] | None = None,
+    verify_resolved_prior: Callable[
+        [int, str, tuple[list[dict[str, Any]], str, tuple[int, ...]]], bool
+    ]
+    | None = None,
 ) -> dict[str, object]:
     """Shared durability mechanism, not a target or authority decision."""
     if type(preview) is not ExpiredRolloverPreview:
@@ -697,8 +864,19 @@ def _execute_journaled_rollover(
     directory = _open_journal_directory(journal_directory, exclusive=True)
     name = f"rollover-{preview.before_oid}.jsonl"
     try:
-        _require_no_prior_intent(directory, name, schema=schema)
+        resolved_prior = _require_no_prior_intent(
+            directory, name, schema=schema, verify_resolved_prior=verify_resolved_prior
+        )
+        abandoned = _read_prepared_archives(directory, schema=schema)
+        if any(
+            rows[0]["intent"]["candidate_oid"] == candidate
+            for rows, _, _ in abandoned.values()
+        ):
+            raise ValueError("abandoned PREPARED proposal cannot be replayed")
         require_before()
+        _require_resolved_prior_unchanged(directory, resolved_prior, schema=schema)
+        if _read_prepared_archives(directory, schema=schema) != abandoned:
+            raise ValueError("abandoned PREPARED archives changed")
         timing = preview.after_projection.lease_timing
         assert timing is not None
         if (
@@ -752,6 +930,11 @@ def _execute_journaled_rollover(
                 )
 
             def check_journal() -> None:
+                if _read_prepared_archives(directory, schema=schema) != abandoned:
+                    raise ValueError("abandoned PREPARED archives changed")
+                _require_resolved_prior_unchanged(
+                    directory, resolved_prior, schema=schema
+                )
                 rows, _, identity = _read_journal(
                     directory, name, expected=intent, schema=schema
                 )

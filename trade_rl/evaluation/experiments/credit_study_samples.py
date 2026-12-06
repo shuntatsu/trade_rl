@@ -137,6 +137,8 @@ def credit_event_rewards(
         or state.account.dataset_id != last.dataset_id
         or state.timestamp_ns != last.timestamp_ns
         or state.annual_rates != last.next_annual_rates
+        or state.hourly_interest_rates != last.hourly_interest_rates
+        or state.account.credit.borrowing != last.borrowing
         or state.account.credit.policy.digest != limits.digest
         or tuple(b.mark_price_quote for b in balances[1:])
         != tuple(row.mark_price for row in last.rows)
@@ -149,6 +151,16 @@ def credit_event_rewards(
     session_digest = native.digest
     values: list[Fraction] = []
     terminal_started = False
+    step_schema = (
+        "local_credit_binance_weight_step_v1"
+        if policy.binance_order_execution
+        else "local_credit_weight_step_v1"
+    )
+    event_schema = (
+        "local_credit_binance_order_event_receipt_v1"
+        if policy.binance_order_execution
+        else "local_credit_event_risk_receipt_v1"
+    )
     for i, (raw, digest) in enumerate(
         zip(replay.step_receipts, replay.step_digests, strict=True)
     ):
@@ -165,7 +177,7 @@ def credit_event_rewards(
             or canonical != raw
             # The preceding equality proves raw is the canonical byte string.
             or sha256(raw).hexdigest() != digest
-            or receipt.get("schema") != "local_credit_weight_step_v1"
+            or receipt.get("schema") != step_schema
             or receipt.get("session_digest") != session_digest
             or receipt.get("terminated") is not final_step
             or receipt.get("settlement_complete") is not (final_step and settled)
@@ -203,7 +215,13 @@ def credit_event_rewards(
                 or transition.get("before_digest") != previous
                 or transition.get("kind") != expected_kind
                 or (expected_kind == "terminal_settlement" and not final_step)
-                or event.get("schema") != "local_credit_event_risk_receipt_v1"
+                or event.get("schema")
+                != (
+                    event_schema.removesuffix("_v1") + "_fractional_terminal_v1"
+                    if expected_kind == "terminal_settlement"
+                    and config.terminal_fractional_settlement
+                    else event_schema
+                )
                 or event.get("event_digest") != tape.event_digests[offset]
                 or fraction(event.get("elapsed_years"), "event elapsed years")
                 != Fraction(

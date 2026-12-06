@@ -787,6 +787,7 @@ def test_scoped_futures_reuse_native_accounts_and_pinned_event_owner():
         "trade_rl.simulation.product_accounts.isolated",
         "trade_rl.simulation.product_accounts.isolated_event",
         "trade_rl.simulation.product_accounts.event_tape",
+        "trade_rl.risk.pretrade",
     } <= collect_imports(session)
     for path in (directory / "isolated.py", directory / "isolated_event.py", session):
         assert not any(
@@ -837,6 +838,7 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
         "trade_rl.simulation.product_accounts.futures",
         "trade_rl.simulation.product_accounts.reservation",
         "trade_rl.simulation.product_accounts.liquidation",
+        "trade_rl.simulation.product_accounts.event",
     } <= collect_imports(directory / "collateral_event.py")
     assert "trade_rl.simulation.product_accounts.collateral_event" in collect_imports(
         directory / "collateral_tape.py"
@@ -846,6 +848,7 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
         "trade_rl.simulation.product_accounts.collateral_conversion",
         "trade_rl.simulation.product_accounts.collateral_event",
         "trade_rl.simulation.product_accounts.collateral_tape",
+        "trade_rl.risk.pretrade",
     } <= collect_imports(cursor)
     loader = PACKAGE / "evaluation" / "multi_collateral_dataset.py"
     assert {
@@ -872,6 +875,112 @@ def test_multi_collateral_tape_delegates_execution_and_preserves_boundaries():
         )
 
 
+def test_multi_collateral_episode_and_gym_reuse_native_cursor():
+    episode = PACKAGE / "simulation" / "stateful" / "multi_collateral_episode.py"
+    env = PACKAGE / "strategies" / "rl" / "multi_collateral_env.py"
+    assert "trade_rl.simulation.stateful.multi_collateral_session" in collect_imports(
+        episode
+    )
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_episode",
+        "trade_rl.strategies.portfolio_policy_codec",
+    } <= collect_imports(env)
+    for path in (episode, env):
+        assert not any(
+            within_module(name, prefix)
+            for name in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    assert not any(
+        within_module(name, prefix)
+        for name in collect_imports(episode)
+        for prefix in ("gymnasium", "trade_rl.strategies")
+    )
+
+
+def test_multi_collateral_bundle_reuses_native_gym_and_optimizer_evidence():
+    directory = PACKAGE / "strategies" / "rl"
+    assert {
+        "trade_rl.strategies.rl.multi_collateral_env",
+        "trade_rl.strategies.rl.multi_collateral_replay",
+        "trade_rl.strategies.rl.multi_collateral_training_journal",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+        "trade_rl.artifacts.verified_file",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(directory / "multi_collateral_bundle.py")
+    for filename in (
+        "multi_collateral_bundle.py",
+        "multi_collateral_bundle_contract.py",
+        "multi_collateral_training_journal.py",
+        "multi_collateral_replay.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / filename)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies.rl.credit_bundle",
+                "trade_rl.strategies.rl.hyperliquid_bundle",
+            )
+        )
+    command = (
+        "import sys; "
+        "import trade_rl.strategies.rl.multi_collateral_bundle; "
+        "assert 'torch' not in sys.modules; "
+        "assert not any(name.startswith('stable_baselines3') for name in sys.modules)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_multi_collateral_features_and_published_comparison_reuse_native_owners():
+    features = PACKAGE / "strategies" / "rl" / "multi_collateral_features.py"
+    comparison = PACKAGE / "evaluation" / "runs" / "multi_collateral_published.py"
+    assert "trade_rl.strategies.rl.ppo_normalization" in collect_imports(features)
+    assert {
+        "trade_rl.evaluation.multi_collateral_dataset",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.strategies.rl.multi_collateral_bundle",
+        "trade_rl.strategies.rl.multi_collateral_replay",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(comparison)
+    for path in (features, comparison):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )
+    assert not any(
+        within_module(module, "trade_rl.evaluation")
+        for module in collect_imports(features)
+    )
+
+
 def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
     directory = PACKAGE / "simulation" / "product_accounts"
     imports = collect_imports(directory / "credit_borrowing.py")
@@ -894,3 +1003,428 @@ def test_dynamic_credit_borrowing_is_an_observation_not_another_ledger():
             "trade_rl.simulation.product_accounts.credit_borrowing"
             in collect_imports(directory / name)
         )
+
+
+def test_multi_collateral_study_reuses_store_comparison_episode_and_bootstrap():
+    directory = PACKAGE / "evaluation" / "experiments"
+    study = directory / "multi_collateral_study.py"
+    samples = directory / "multi_collateral_study_samples.py"
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.experiments.multi_collateral_study_samples",
+        "trade_rl.evaluation.runs.multi_collateral_published",
+        "trade_rl.strategies.rl.multi_collateral_bundle",
+    } <= collect_imports(study)
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_episode",
+        "trade_rl.simulation.stateful.multi_collateral_session",
+        "trade_rl.evaluation.comparison.bootstrap",
+    } <= collect_imports(samples)
+    for path in (study, samples):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.evaluation.final_test",
+            )
+        )
+
+
+def test_multi_collateral_controlled_experiment_delegates_to_study_and_store():
+    directory = PACKAGE / "evaluation" / "experiments"
+    assert {
+        "trade_rl.evaluation.experiments.multi_collateral_study",
+        "trade_rl.evaluation.experiments.multi_collateral_experiment_contract",
+        "trade_rl.evaluation.experiments.store",
+    } <= collect_imports(directory / "multi_collateral_experiment.py")
+    for name in (
+        "multi_collateral_experiment.py",
+        "multi_collateral_experiment_contract.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / name)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation.final_test",
+                "trade_rl.evaluation.robustness.walk_forward.sealed_test",
+                "trade_rl.integrations",
+                "trade_rl.evaluation.runs",
+            )
+        )
+
+
+def test_partition_episode_and_gym_reuse_native_scope_accounting():
+    episode = PACKAGE / "simulation" / "stateful" / "hyperliquid_partition_episode.py"
+    env = PACKAGE / "strategies" / "rl" / "hyperliquid_partition_env.py"
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_collateral_session",
+        "trade_rl.simulation.product_accounts.isolated",
+    } <= collect_imports(episode)
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+        "trade_rl.strategies.portfolio_policy_codec",
+    } <= collect_imports(env)
+    for path in (episode, env):
+        assert not any(
+            within_module(name, prefix)
+            for name in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    assert not any(
+        within_module(name, prefix)
+        for name in collect_imports(episode)
+        for prefix in ("gymnasium", "trade_rl.strategies")
+    )
+
+
+def test_partition_bundle_reuses_native_gym_and_optimizer_evidence():
+    directory = PACKAGE / "strategies" / "rl"
+    assert {
+        "trade_rl.strategies.rl.hyperliquid_partition_env",
+        "trade_rl.strategies.rl.hyperliquid_partition_replay",
+        "trade_rl.strategies.rl.hyperliquid_partition_training_journal",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_recorder",
+        "trade_rl.strategies.rl.hyperliquid_optimizer_lineage",
+        "trade_rl.artifacts.atomic_write",
+        "trade_rl.artifacts.verified_file",
+    } <= collect_imports(directory / "hyperliquid_partition_bundle.py")
+    for filename in (
+        "hyperliquid_partition_bundle.py",
+        "hyperliquid_partition_bundle_contract.py",
+        "hyperliquid_partition_training_journal.py",
+        "hyperliquid_partition_replay.py",
+    ):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(directory / filename)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies.rl.multi_collateral_bundle",
+                "trade_rl.strategies.rl.credit_bundle",
+                "trade_rl.strategies.rl.hyperliquid_bundle",
+            )
+        )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; import trade_rl.strategies.rl.hyperliquid_partition_bundle; "
+            "assert 'torch' not in sys.modules; "
+            "assert not any(n.startswith('stable_baselines3') for n in sys.modules)",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_partition_features_and_comparison_delegate_to_existing_owners():
+    features = PACKAGE / "strategies" / "rl" / "hyperliquid_partition_features.py"
+    comparison = PACKAGE / "evaluation" / "runs" / "hyperliquid_partition_published.py"
+    assert {
+        "trade_rl.strategies.rl.ppo_normalization",
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+    } <= collect_imports(features)
+    assert {
+        "trade_rl.evaluation.hyperliquid_dataset",
+        "trade_rl.strategies.rl.hyperliquid_partition_bundle",
+        "trade_rl.strategies.rl.hyperliquid_partition_replay",
+        "trade_rl.strategies.rl.hyperliquid_partition_features",
+        "trade_rl.evaluation.runs.provenance",
+        "trade_rl.artifacts.atomic_write",
+    } <= collect_imports(comparison)
+    for path in (features, comparison):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )
+
+
+def test_partition_study_experiment_reuse_native_episode_and_existing_store():
+    root = PACKAGE / "evaluation" / "experiments"
+    study = root / "hyperliquid_partition_study.py"
+    samples = root / "hyperliquid_partition_study_samples.py"
+    experiment = root / "hyperliquid_partition_experiment.py"
+    contract = root / "hyperliquid_partition_experiment_contract.py"
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.runs.hyperliquid_partition_published",
+        "trade_rl.strategies.rl.hyperliquid_partition_bundle",
+    } <= collect_imports(study)
+    assert {
+        "trade_rl.simulation.stateful.hyperliquid_partition_episode",
+        "trade_rl.evaluation.comparison.bootstrap",
+        "trade_rl.evaluation.experiments.credit_study_samples",
+    } <= collect_imports(samples)
+    assert {
+        "trade_rl.evaluation.experiments.store",
+        "trade_rl.evaluation.experiments.hyperliquid_partition_study",
+        "trade_rl.evaluation.experiments.hyperliquid_partition_experiment_contract",
+    } <= collect_imports(experiment)
+    for path in (study, samples, experiment, contract):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "torch",
+                "stable_baselines3",
+                "trade_rl.integrations",
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+            )
+        )
+
+
+def test_owned_collateral_risk_and_allocation_delegate_to_existing_native_owners():
+    product = PACKAGE / "simulation" / "product_accounts"
+    stateful = PACKAGE / "simulation" / "stateful"
+    exposure = product / "collateral_exposure.py"
+    allocation = stateful / "multi_collateral_allocation.py"
+    assert "trade_rl.simulation.product_accounts.reservation" in collect_imports(
+        exposure
+    )
+    assert (
+        "trade_rl.simulation.product_accounts.collateral_exposure"
+        in collect_imports(product / "collateral_event.py")
+    )
+    assert {
+        "trade_rl.simulation.stateful.multi_collateral_session",
+        "trade_rl.simulation.product_accounts.collateral_conversion",
+        "trade_rl.simulation.product_accounts.collateral_exposure",
+    } <= collect_imports(allocation)
+    for path in (exposure, allocation):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.data",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+
+
+def test_joint_allocation_reuses_native_episode_and_actor_journal():
+    episode = PACKAGE / "simulation" / "stateful" / "multi_collateral_episode.py"
+    actions = PACKAGE / "strategies" / "rl" / "multi_collateral_actions.py"
+    gym = PACKAGE / "strategies" / "rl" / "multi_collateral_env.py"
+    samples = (
+        PACKAGE / "evaluation" / "experiments" / "multi_collateral_study_samples.py"
+    )
+    assert (
+        "trade_rl.simulation.stateful.multi_collateral_allocation"
+        in collect_imports(episode)
+    )
+    assert "trade_rl.strategies.portfolio_policy_codec" in collect_imports(actions)
+    assert "trade_rl.strategies.rl.multi_collateral_actions" in collect_imports(gym)
+    assert "trade_rl.strategies.rl.multi_collateral_actions" in collect_imports(samples)
+    for path in (episode, actions, gym, samples):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+
+
+def test_external_clearing_reuses_native_owners_without_automatic_learning_route():
+    product = PACKAGE / "simulation" / "product_accounts"
+    stateful = PACKAGE / "simulation" / "stateful"
+    futures = product / "liquidation_clearing.py"
+    credit = product / "credit_clearing.py"
+    partition = stateful / "hyperliquid_partition_clearing.py"
+    assert {
+        "trade_rl.simulation.product_accounts.futures",
+        "trade_rl.simulation.product_accounts.reservation",
+        "trade_rl.simulation.product_accounts.liquidation",
+        "trade_rl.simulation.product_accounts.event_tape",
+    } <= collect_imports(futures)
+    assert "trade_rl.simulation.product_accounts.credit_reservation" in collect_imports(
+        credit
+    )
+    assert {
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.stateful.hyperliquid_collateral_session",
+    } <= collect_imports(partition)
+    for path in (futures, credit, partition):
+        assert not any(
+            within_module(module, prefix)
+            for module in collect_imports(path)
+            for prefix in (
+                "trade_rl.simulation.accounting",
+                "trade_rl.simulation.execution",
+                "trade_rl.strategies",
+                "trade_rl.evaluation",
+                "trade_rl.integrations",
+                "torch",
+                "stable_baselines3",
+            )
+        )
+    for path in (
+        product / "event.py",
+        product / "isolated_event.py",
+        product / "collateral_event.py",
+        product / "credit_event.py",
+        stateful / "hyperliquid_partition_episode.py",
+        stateful / "multi_collateral_episode.py",
+    ):
+        assert not any(
+            module.endswith(
+                (
+                    "liquidation_clearing",
+                    "credit_clearing",
+                    "hyperliquid_partition_clearing",
+                )
+            )
+            for module in collect_imports(path)
+        )
+
+
+def test_clearing_registry_persists_only_native_replayed_batch_transitions():
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    registry = PACKAGE / "evaluation" / "clearing_registry.py"
+    assert {
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.credit_clearing",
+        "trade_rl.simulation.product_accounts.event",
+        "trade_rl.simulation.product_accounts.event_tape",
+    } <= collect_imports(batch)
+    assert not {"sqlite3", "psycopg"} & collect_imports(batch)
+    assert "sqlite3" not in collect_imports(registry)
+    assert {
+        "psycopg",
+        "trade_rl.simulation.stateful.clearing_batch",
+        "trade_rl.artifacts.canonical",
+    } <= collect_imports(registry)
+    assert not any(
+        within_module(module, prefix)
+        for module in collect_imports(registry)
+        for prefix in (
+            "trade_rl.simulation.accounting",
+            "trade_rl.simulation.execution",
+            "trade_rl.integrations",
+            "trade_rl.strategies",
+            "torch",
+            "stable_baselines3",
+        )
+    )
+    assert not _offenders(
+        PACKAGE / "strategies", ("trade_rl.simulation.stateful.clearing_batch",)
+    )
+
+
+def test_clearing_product_clock_delegates_native_interest_funding_and_liquidation():
+    clock = PACKAGE / "simulation" / "stateful" / "clearing_product_clock.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert {
+        "trade_rl.simulation.product_accounts.credit_event",
+        "trade_rl.simulation.product_accounts.credit_tape",
+        "trade_rl.simulation.product_accounts.collateral_event",
+        "trade_rl.simulation.product_accounts.collateral_tape",
+    } <= collect_imports(clock)
+    assert not {"sqlite3", "psycopg"} & collect_imports(clock)
+    assert {
+        "trade_rl.simulation.stateful.clearing_product_clock",
+        "trade_rl.simulation.product_accounts.collateral_conversion",
+    } <= collect_imports(batch)
+
+
+def test_clearing_capital_uses_paired_native_accounts_and_no_strategy_authority():
+    capital = PACKAGE / "simulation" / "product_accounts" / "clearing_capital.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert {
+        "trade_rl.simulation.product_accounts.credit_clearing",
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.reservation",
+    } <= collect_imports(capital)
+    assert not {"sqlite3", "psycopg"} & collect_imports(capital)
+    assert "trade_rl.simulation.product_accounts.clearing_capital" in collect_imports(
+        batch
+    )
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.clearing_capital",),
+    )
+
+
+def test_documented_priority_is_opt_in_and_uses_native_liquidation_owners():
+    profile = PACKAGE / "simulation" / "product_accounts" / "hyperliquid_documented.py"
+    batch = PACKAGE / "simulation" / "stateful" / "clearing_batch.py"
+    assert "trade_rl.simulation.product_accounts.futures" in collect_imports(profile)
+    assert {
+        "trade_rl.simulation.product_accounts.hyperliquid_documented",
+        "trade_rl.simulation.product_accounts.liquidation_clearing",
+        "trade_rl.simulation.product_accounts.event",
+    } <= collect_imports(batch)
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.hyperliquid_documented",),
+    )
+
+
+def test_binance_interest_clock_keeps_native_credit_ledger_and_opt_in_boundary():
+    clock = PACKAGE / "simulation" / "product_accounts" / "binance_interest.py"
+    event = PACKAGE / "simulation" / "product_accounts" / "credit_event.py"
+    assert "trade_rl.simulation.product_accounts.binance_interest" in collect_imports(
+        event
+    )
+    assert "trade_rl.simulation.product_accounts.credit_reservation" in collect_imports(
+        event
+    )
+    assert not any(
+        within_module(module, prefix)
+        for module in collect_imports(clock)
+        for prefix in (
+            "trade_rl.simulation.stateful",
+            "trade_rl.evaluation",
+            "trade_rl.strategies",
+            "trade_rl.integrations",
+            "psycopg",
+            "sqlite3",
+        )
+    )
+    assert not _offenders(
+        PACKAGE / "strategies",
+        ("trade_rl.simulation.product_accounts.binance_interest",),
+    )

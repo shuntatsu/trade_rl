@@ -205,6 +205,8 @@ class FuturesAccount:
     collateral_scope: Literal["cross", "isolated"] | None = None
     net_collateral_transfers_quote: Fraction = ZERO
     collateral: CollateralInventory | None = None
+    net_external_clearing_quote: Fraction = ZERO
+    external_clearing_operations: int = 0
 
     def __post_init__(self) -> None:
         symbol(self.quote_currency)
@@ -222,6 +224,12 @@ class FuturesAccount:
         _ = self.initial_capital_quote
         _validate_collateral_scope(self.collateral_scope)
         amount(self.net_collateral_transfers_quote, "net internal collateral transfers")
+        amount(self.net_external_clearing_quote, "net external clearing cash")
+        count = revision(self.external_clearing_operations)
+        if count > revision(self.revision) or (
+            self.net_external_clearing_quote and not count
+        ):
+            raise ValueError("external clearing cash or operation history differs")
         if self.collateral_scope is None and self.net_collateral_transfers_quote:
             raise ValueError("internal collateral transfers require an explicit scope")
         if self.collateral is not None and self.collateral_scope is not None:
@@ -293,6 +301,7 @@ class FuturesAccount:
         return amount(
             self.initial_wallet_quote
             + self.net_collateral_transfers_quote
+            + self.net_external_clearing_quote
             + (
                 ZERO
                 if self.collateral is None
@@ -358,6 +367,18 @@ class FuturesAccount:
             if p.contract.symbol == name:
                 return i
         raise ValueError("unknown futures contract")
+
+    def _apply_external_clearing_cash(self, delta: Fraction) -> FuturesAccount:
+        """Cash leg of an explicitly paired clearing receipt, not P&L."""
+        amount(delta, "external clearing cash delta")
+        return replace(
+            self,
+            external_clearing_operations=self.external_clearing_operations + 1,
+            net_external_clearing_quote=amount(
+                self.net_external_clearing_quote + delta, "net external clearing cash"
+            ),
+            revision=self.revision + 1,
+        )
 
     def fill(
         self, name: str, quantity: Fraction, price: Fraction, fee_quote: Fraction
@@ -443,6 +464,14 @@ class FuturesAccount:
                 collateral=self.collateral.payload(),
                 collateral_digest=self.collateral.digest,
             )
+        if self.external_clearing_operations:
+            payload["external_clearing_operations"] = self.external_clearing_operations
+            payload["schema"] = (
+                str(payload["schema"]).removesuffix("_v1") + "_external_clearing_v1"
+            )
+            payload["net_external_clearing_quote"] = str(
+                self.net_external_clearing_quote
+            )
         return payload
 
     @property
@@ -451,14 +480,15 @@ class FuturesAccount:
 
     @classmethod
     def from_payload(cls, value: object, *, expected_digest: str) -> FuturesAccount:
-        scoped = (
-            type(value) is dict
-            and value.get("schema") == "linear_futures_collateral_scope_account_v1"
+        if type(value) is not dict or type(value.get("schema")) is not str:
+            raise ValueError("unsupported futures account schema")
+        schema = value["schema"]
+        external = schema.endswith("_external_clearing_v1")
+        base = (
+            schema.removesuffix("_external_clearing_v1") + "_v1" if external else schema
         )
-        multi = (
-            type(value) is dict
-            and value.get("schema") == "linear_futures_multi_collateral_account_v1"
-        )
+        scoped = base == "linear_futures_collateral_scope_account_v1"
+        multi = base == "linear_futures_multi_collateral_account_v1"
         p = record(
             value,
             {
@@ -475,14 +505,21 @@ class FuturesAccount:
                 if scoped
                 else set()
             )
-            | ({"collateral", "collateral_digest"} if multi else set()),
+            | ({"collateral", "collateral_digest"} if multi else set())
+            | (
+                {"net_external_clearing_quote", "external_clearing_operations"}
+                if external
+                else set()
+            ),
             field="futures account",
         )
-        if (
-            not multi
-            and not scoped
-            and (type(p["schema"]) is not str or p["schema"] != _SCHEMA)
-        ) or (scoped and p["collateral_scope"] not in ("cross", "isolated")):
+        if (not multi and not scoped and base != _SCHEMA) or (
+            scoped
+            and (
+                type(p["collateral_scope"]) is not str
+                or p["collateral_scope"] not in ("cross", "isolated")
+            )
+        ):
             raise ValueError("unsupported futures account schema")
         account = cls(
             symbol(p["quote_currency"]),
@@ -505,6 +542,10 @@ class FuturesAccount:
             )
             if multi
             else None,
+            fraction(p["net_external_clearing_quote"], "external clearing cash")
+            if external
+            else ZERO,
+            revision(p["external_clearing_operations"]) if external else 0,
         )
         require_payload(account.payload(), value, expected_digest)
         return account

@@ -73,7 +73,7 @@ jobs:
         run: uv run mypy trade_rl
 
       - name: Repository tooling types
-        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
+        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_partial_reconciliation.py tools/github_work_inventory.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/github_coordination_terminal_observation.py tools/github_coordination_terminal_history.py tools/github_coordination_terminal_transaction.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
 
       - name: Coordination disposable CAS smoke
         run: |
@@ -93,12 +93,26 @@ jobs:
             tests/tools/test_github_coordination_rollover_source.py \
             tests/tools/test_github_coordination_workflow_history.py \
             tests/tools/test_github_coordination_production_workflow_history.py \
+            tests/tools/test_production_conditional_reads.py \
+            tests/tools/test_rollover_transient_get.py \
+            tests/tools/test_rollover_prepared_archive.py \
+            tests/tools/test_rollover_conditional_capacity.py \
             tests/tools/test_github_coordination_production_rollover_preview.py \
             tests/tools/test_github_coordination_lease_history.py \
+            tests/tools/test_github_coordination_terminal_observation.py::test_postmerge_terminal_observation_uses_verified_historical_lease \
+            tests/tools/test_github_coordination_terminal_history.py::test_terminal_candidate_and_retained_history_with_negative_controls \
+            'tests/tools/test_github_coordination_terminal_transaction.py::test_terminal_transaction_and_get_only_recovery[verified]' \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_optional_historical_archives_do_not_block_current_task_rollover \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_partial_reconciliation_observes_later_main_without_rewriting_intent \
+            tests/tools/test_github_coordination_partial_reconciliation.py::test_expired_projection_repair_only_and_durable_receipt \
+            tests/tools/test_github_coordination_partial_reconciliation.py::test_repair_ack_loss_never_resends \
+            tests/tools/test_reconciliation_late_drift.py \
+            tests/tools/test_next_epoch_independent.py::test_repair_then_fresh_epoch_three_native_git \
+            tests/tools/test_rollover_acknowledged_readback.py::test_acknowledged_readback_preserves_both_journals_and_admits_fresh_epoch \
+            tests/tools/test_work_inventory_bulk_comments.py \
+            'tests/tools/test_rollover_scaled_capacity.py::test_epoch3_capacity_at_observed_roster[True]' \
             tests/tools/test_github_coordination_rollover_transaction.py::test_native_transaction_ref_and_issue_exactly_once \
             tests/tools/test_github_coordination_rollover_transaction.py::test_recovery_reconstructs_from_journal_after_lease_expires \
             tests/tools/test_github_coordination_rollover_http.py::test_wire_transaction_and_independent_recovery \
@@ -226,7 +240,7 @@ jobs:
         run: uv run mypy trade_rl
 
       - name: Repository tooling types
-        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
+        run: uv run mypy tools/agent_repo tests/architecture/distribution.py tools/independent_research_review.py tools/github_lease_reconciliation.py tools/github_coordination_rollover_source.py tools/github_coordination_expired_rollover.py tools/github_coordination_rollover_dispatch.py tools/github_coordination_lease_history.py tools/github_coordination_workflow_history.py tools/github_coordination_production_workflow_history.py tools/github_coordination_production_rollover_preview.py tools/github_coordination_rollover_transaction.py tools/github_coordination_rollover_http.py tools/github_coordination_cooperative_rollover.py tools/github_coordination_cooperative_rollover_http.py tools/github_coordination_partial_reconciliation.py tools/github_work_inventory.py tools/github_coordination_disposable_e2e.py tools/github_coordination_enrollment_audit.py tools/github_coordination_enrollment_transaction.py tools/github_coordination_writer_policy.py tools/github_coordination_cooperative_bootstrap.py tools/github_coordination_cooperative_enrollment.py tools/github_coordination_cooperative_transaction.py tools/github_coordination_cooperative_projection.py tools/github_coordination_terminal_observation.py tools/github_coordination_terminal_history.py tools/github_coordination_terminal_transaction.py tools/prospective_evidence_publication.py tools/docs_source_consistency.py tools/ci_test_shard.py tools/uv_advisory_audit.py tools/uv_lock_proposal.py tools/stage_claims_status.py tools/worktree_hygiene.py tools/branch_compaction_20261202.py
 
       - name: Download completed shard receipts
         uses: actions/download-artifact@484a0b528fb4d7bd804637ccb632e47a0e638317
@@ -340,7 +354,7 @@ jobs:
         run: uv sync --extra dev --extra train-sb3 --extra forecast-gbm --locked
 
       - name: Real SB3 PPO integration
-        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py tests/tools/test_m2_full_study_acceptance.py::test_real_full_study_publishes_and_reloads --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
+        run: uv run pytest -q tests/strategies/rl/ tests/strategies/test_ppo_*.py tests/strategies/test_a2c_*.py tests/integrations/test_ppo_sb3_runtime.py tests/integrations/test_a2c_sb3_runtime.py tests/evaluation/test_portfolio_family_comparison.py tests/evaluation/test_portfolio_family_attempt.py tests/evaluation/test_portfolio_family_scenario_replay_v2.py tests/evaluation/test_portfolio_family_scenario_attempt_v2.py tests/evaluation/experiments/test_four_family_input_manifest.py tests/evaluation/test_hyperliquid_published_comparison.py tests/evaluation/test_hyperliquid_partition_published_comparison.py tests/evaluation/test_credit_published_comparison.py tests/evaluation/test_credit_dynamic_published.py tests/evaluation/test_binance_credit_published.py tests/evaluation/test_multi_collateral_published_comparison.py tests/evaluation/experiments/test_hyperliquid_study.py tests/evaluation/experiments/test_credit_study.py tests/evaluation/experiments/test_multi_collateral_study.py tests/evaluation/experiments/test_hyperliquid_partition_study.py tests/evaluation/experiments/test_hyperliquid_partition_experiment.py tests/evaluation/experiments/test_hyperliquid_experiment.py tests/evaluation/experiments/test_credit_experiment.py tests/evaluation/experiments/test_multi_collateral_experiment.py tests/tools/test_m2_full_study_acceptance.py::test_real_full_study_publishes_and_reloads --junitxml="$RUNNER_TEMP/ppo-runtime.xml"
 
       - name: Require actual dedicated PostgreSQL PPO tests
         shell: bash
@@ -360,10 +374,72 @@ jobs:
           assert len(credit) == 1, "credit Gym actual PPO test missing"
           assert not any(credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit Gym actual PPO test did not pass"
           print("Credit Gym actual PPO: passed, no skips")
+          multi_collateral = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_gym" and case.attrib.get("name") == "test_real_sb3_ppo_learning_and_checkpoint_smoke"]
+          assert len(multi_collateral) == 1, "multi-collateral Gym actual PPO test missing"
+          assert not any(multi_collateral[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral Gym actual PPO test did not pass"
+          print("Multi-collateral Gym actual PPO: passed, no skips")
+          partition_gym = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_gym" and case.attrib.get("name") == "test_real_sb3_partition_ppo_learning_and_checkpoint_smoke"]
+          assert len(partition_gym) == 1, "partition Gym actual PPO test missing"
+          assert not any(partition_gym[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "partition Gym actual PPO test did not pass"
+          print("Partition Gym actual PPO: passed, no skips")
+          partition_bundle_names = {"test_real_partition_bundle_fit_verified_later_replay", "test_real_published_partition_bundle_with_independent_dataset_pins"}
+          partition_bundles = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_bundle" and case.attrib.get("name") in partition_bundle_names]
+          assert len(partition_bundles) == 2 and {case.attrib["name"] for case in partition_bundles} == partition_bundle_names, "partition PPO Bundle roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in partition_bundles), "partition PPO Bundle cases did not all pass"
+          print("Partition raw/published PPO Bundles: 2 passed, no skips")
+          partition_feature = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_features" and case.attrib.get("name") == "test_real_partition_fitted_bundle_and_later_replay"]
+          assert len(partition_feature) == 1, "partition fitted PPO bundle test missing"
+          assert not any(partition_feature[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "partition fitted PPO bundle test did not pass"
+          partition_comparison_names = {"test_real_published_partition_comparison[False]", "test_real_published_partition_comparison[True]"}
+          partition_comparison = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_published_comparison" and case.attrib.get("name") in partition_comparison_names]
+          assert len(partition_comparison) == 2 and {case.attrib["name"] for case in partition_comparison} == partition_comparison_names, "partition published comparison cases missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in partition_comparison), "partition published comparison cases did not all pass"
+          print("Partition fitted PPO and raw/fitted published comparison: 3 passed, no skips")
+          multi_collateral_bundles = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_bundle" and case.attrib.get("name") in {"test_real_multi_collateral_bundle_fit_verified_later_replay", "test_real_published_multi_collateral_bundle_with_independent_dataset_pins"}]
+          assert len(multi_collateral_bundles) == 2 and len({case.attrib["name"] for case in multi_collateral_bundles}) == 2, "multi-collateral PPO bundle test roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_collateral_bundles), "multi-collateral PPO bundle tests did not all pass"
+          print("Multi-collateral raw/published PPO bundles: 2 passed, no skips")
+          owned_risk = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_owned_collateral_risk_runtime" and case.attrib.get("name") == "test_real_owned_collateral_risk_bundle_and_published_later_replay"]
+          assert len(owned_risk) == 1, "owned-collateral risk actual PPO test missing"
+          assert not any(owned_risk[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "owned-collateral risk actual PPO test did not pass"
+          print("Owned-collateral risk published PPO Bundle: passed, no skips")
+          multi_features = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_features" and case.attrib.get("name") == "test_real_published_fitted_bundle_and_frozen_later_replay"]
+          assert len(multi_features) == 1, "multi-collateral fitted PPO bundle test missing"
+          assert not any(multi_features[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral fitted PPO bundle test did not pass"
+          multi_comparison = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_published_comparison" and case.attrib.get("name") in {"test_real_published_multi_collateral_comparison[False]", "test_real_published_multi_collateral_comparison[True]"}]
+          assert len(multi_comparison) == 2 and len({case.attrib["name"] for case in multi_comparison}) == 2, "multi-collateral comparison test roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_comparison), "multi-collateral comparison tests did not all pass"
+          print("Multi-collateral fitted PPO and raw/fitted comparison: 3 passed, no skips")
+          partition_study = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_study" and case.attrib.get("name") == "test_real_partition_seed_study_preparation_run_and_reverification"]
+          assert len(partition_study) == 1, "partition seed Study actual PPO test missing"
+          assert not any(partition_study[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "partition seed Study actual PPO test did not pass"
+          partition_experiment_names = {"test_real_hyperliquid_partition_registered_experiment_and_freeze_replayed[budget]", "test_real_hyperliquid_partition_registered_experiment_and_freeze_replayed[features]", "test_real_hyperliquid_partition_failed_child_prefix_is_retained_without_selection"}
+          partition_experiment = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_hyperliquid_partition_experiment" and case.attrib.get("name") in partition_experiment_names]
+          assert len(partition_experiment) == 3 and {case.attrib["name"] for case in partition_experiment} == partition_experiment_names, "partition Experiment actual PPO test roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in partition_experiment), "partition Experiment actual PPO cases did not all pass"
+          print("Partition seed Study and controlled Experiments: 4 passed, no skips")
+          joint_names = {"test_real_joint_allocation_ppo_published_comparison[False]", "test_real_joint_allocation_ppo_published_comparison[True]", "test_real_joint_fit_refuses_unsettled_new_collateral_and_preserves_receipt", "test_joint_source_drift_and_resealed_allocation_journal", "test_real_joint_allocation_seed_study_and_reverification", "test_joint_cpu_tensor_action_bridge_retains_strict_mask_boundary"}
+          joint = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_joint_allocation" and case.attrib.get("name") in joint_names]
+          assert len(joint) == 6 and {case.attrib["name"] for case in joint} == joint_names, "joint allocation actual PPO evidence roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in joint), "joint allocation actual PPO tests did not all pass"
+          print("Joint collateral/futures PPO Bundle, comparison, failure, Study and Tensor bridge: 6 passed, no skips")
+          multi_study = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_study" and case.attrib.get("name") == "test_real_multi_collateral_seed_study_preparation_run_and_reverification"]
+          assert len(multi_study) == 1, "multi-collateral Study actual PPO test missing"
+          assert not any(multi_study[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "multi-collateral Study actual PPO test did not pass"
+          print("Multi-collateral seed Study: passed, no skips")
           credit_bundle = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_bundle" and case.attrib.get("name") == "test_real_credit_bundle_fit_and_verified_later_replay"]
           assert len(credit_bundle) == 1, "credit PPO bundle test missing"
           assert not any(credit_bundle[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "credit PPO bundle test did not pass"
           print("Credit PPO bundle: passed, no skips")
+          binance_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_binance_credit_runtime" and case.attrib.get("name") == "test_real_binance_hourly_credit_bundle_fit_and_verified_later_replay"]
+          assert len(binance_credit) == 1, "Binance hourly credit actual PPO test missing"
+          assert not any(binance_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "Binance hourly credit PPO test did not pass"
+          print("Binance hourly credit PPO bundle and replay: passed, no skips")
+          hourly_published_names = {"test_real_hourly_published_credit_comparison_and_reverification[False]", "test_real_hourly_published_credit_comparison_and_reverification[True]", "test_real_hourly_published_credit_seed_study_and_reverification", "test_real_hourly_fractional_credit_controlled_experiment"}
+          hourly_published = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_binance_credit_published" and case.attrib.get("name") in hourly_published_names]
+          assert len(hourly_published) == 4 and {case.attrib["name"] for case in hourly_published} == hourly_published_names, "Binance hourly published comparison/Study PPO roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in hourly_published), "Binance hourly published comparison/Study PPO did not pass"
+          print("Binance hourly published raw/fitted comparison, Study and controlled Experiment: 4 passed, no skips")
           published_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_published_comparison" and case.attrib.get("name") in {"test_real_published_credit_feature_fit_comparison_and_verify", "test_published_raw_mode_real_bundle_comparison"}]
           assert len(published_credit) == 2 and len({case.attrib["name"] for case in published_credit}) == 2, "credit published PPO test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in published_credit), "credit published PPO tests did not all pass"
@@ -376,6 +452,11 @@ jobs:
           assert len(credit_experiment) == 2 and len({case.attrib["name"] for case in credit_experiment}) == 2, "credit Experiment actual PPO test roster missing"
           assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in credit_experiment), "credit Experiment actual PPO tests did not all pass"
           print("Credit Experiment: 2 passed, no skips")
+          multi_experiment_names = {"test_real_multi_collateral_registered_experiment_and_freeze_replayed[budget]", "test_real_multi_collateral_registered_experiment_and_freeze_replayed[features]", "test_real_multi_collateral_failed_child_prefix_is_retained_without_selection"}
+          multi_experiment = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_multi_collateral_experiment" and case.attrib.get("name") in multi_experiment_names]
+          assert len(multi_experiment) == 3 and {case.attrib["name"] for case in multi_experiment} == multi_experiment_names, "multi-collateral Experiment actual PPO test roster missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in multi_experiment), "multi-collateral Experiment actual PPO tests did not all pass"
+          print("Multi-collateral Experiment: 3 passed, no skips")
           dynamic_credit = [case for case in suite.iter("testcase") if case.attrib.get("classname", "").split(".")[-1] == "test_credit_dynamic_published" and case.attrib.get("name") == "test_real_dynamic_credit_published_ppo_bundle_and_replay"]
           assert len(dynamic_credit) == 1, "dynamic credit actual PPO test missing"
           assert not any(dynamic_credit[0].find(tag) is not None for tag in ("skipped", "failure", "error")), "dynamic credit actual PPO test did not pass"
@@ -405,7 +486,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      clearing-postgres:
+        image: postgres:16.16-bookworm
+        env:
+          POSTGRES_USER: clearing_registry
+          POSTGRES_PASSWORD: ci-only-throwaway-clearing-service
+          POSTGRES_DB: clearing_registry
+        ports:
+          - 55434:5432
+        options: >-
+          --health-cmd "pg_isready -U clearing_registry -d clearing_registry"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
+      TRADE_RL_TEST_CLEARING_URL: postgresql://clearing_registry:ci-only-throwaway-clearing-service@127.0.0.1:55434/clearing_registry
       TRADE_RL_TEST_POSTGRES_URL: postgresql://postgres:ci-only-throwaway-service-container@localhost:5432/market_store_test
       TRADE_RL_MARKET_STORE_URL: postgresql://postgres:ci-only-throwaway-service-container@localhost:5432/market_store_test
     steps:
@@ -437,6 +532,41 @@ jobs:
           uv run pytest -q -rs tests/integrations/market_store --junitxml="$RUNNER_TEMP/market-store.xml"
           # the PostgreSQL integration tests must really have run, never been skipped
           grep -q 'skipped="0"' "$RUNNER_TEMP/market-store.xml"
+
+      - name: Clearing registry tests against dedicated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run pytest -q -rs tests/evaluation/test_clearing_registry.py --junitxml="$RUNNER_TEMP/clearing-registry.xml"
+          uv run python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          cases = list(ET.parse(Path(os.environ["RUNNER_TEMP"]) / "clearing-registry.xml").iter("testcase"))
+          names = {case.attrib["name"] for case in cases}
+          required = {
+              "test_real_process_concurrency_single_winner",
+              "test_process_exit_before_commit_recovers_both_accounts",
+              "test_process_exit_after_commit_exact_retry_is_idempotent",
+              "test_database_global_capital_claims_and_atomic_creation",
+              "test_independent_batch_not_blocked_by_frontier_lock",
+              "test_atomic_frontier_and_journal_abort_after_insert",
+              "test_clock_registry_native_history_restart_and_tamper",
+              "test_clock_and_payment_share_one_postgres_frontier",
+              "test_clock_postgres_process_exit_before_commit_rolls_back_all_members",
+              "test_credit_clock_postgres_repayment_interest_and_restart",
+              "test_multi_clock_postgres_collateral_sale_shared_capacity_and_recovery",
+              "test_capital_lifecycle_postgres_topup_retirement_replay_and_claims",
+              "test_capital_lifecycle_postgres_activation_topup_race_and_crash",
+              "test_credit_capital_lifecycle_postgres_clock_and_in_kind_replenishment",
+              "test_documented_owner_cooldown_postgres_replay",
+              "test_binance_hourly_clearing_postgres_replay_and_repayment",
+              "test_documented_ranked_adl_postgres_race_and_resealed_rank_refusal",
+          }
+          assert required <= names, "mandatory PostgreSQL clearing cases missing"
+          assert all(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in cases)
+          print("Dedicated PostgreSQL clearing registry tests passed without skips")
+          PY
 
       - name: Market store CLI smoke (migrate twice, status)
         run: |

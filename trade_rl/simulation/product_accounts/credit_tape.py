@@ -7,6 +7,9 @@ from fractions import Fraction
 
 from trade_rl.artifacts.hashing import content_digest
 from trade_rl.simulation.product_accounts._values import record, require_payload
+from trade_rl.simulation.product_accounts.binance_interest import (
+    require_hourly_interval,
+)
 from trade_rl.simulation.product_accounts.credit import CreditAccount
 from trade_rl.simulation.product_accounts.credit_event import (
     CreditEventPolicy,
@@ -45,6 +48,8 @@ class CreditEventTape:
                 event.dataset_id != first.dataset_id
                 or event.policy_digest != first.policy_digest
                 or tuple(row.asset for row in event.rows) != roster
+                or (event.hourly_interest_rates is None)
+                != (first.hourly_interest_rates is None)
                 or (event.borrowing is None) != (first.borrowing is None)
                 or (
                     event.borrowing is not None
@@ -55,6 +60,8 @@ class CreditEventTape:
                 or event.timestamp_ns <= prior.timestamp_ns
             ):
                 raise ValueError("credit tape identity, roster or clock discontinuity")
+            if first.hourly_interest_rates is not None:
+                require_hourly_interval(prior.timestamp_ns, event.timestamp_ns)
         object.__setattr__(self, "event_digests", tuple(e.digest for e in self.events))
         object.__setattr__(self, "digest", content_digest(self.payload()))
 
@@ -63,6 +70,8 @@ class CreditEventTape:
         if (
             type(policy) is not CreditEventPolicy
             or first.policy_digest != policy.digest
+            or policy.binance_hourly_interest
+            != (first.hourly_interest_rates is not None)
             or tuple(row.asset for row in first.rows)
             != tuple(r.asset for r in policy.rules)
             or any(
@@ -114,13 +123,24 @@ class CreditEventTape:
             expected_policy_digest=expected_policy_digest,
             timestamp_ns=first.timestamp_ns,
             annual_rates=first.next_annual_rates,
+            hourly_interest_rates=first.hourly_interest_rates,
         )
 
     def payload(self) -> dict[str, object]:
+        first = self.events[0]
+        schema = (
+            "local_credit_event_tape_v1"
+            if first.borrowing is None
+            else "local_credit_dynamic_event_tape_v1"
+        )
+        if first.hourly_interest_rates is not None:
+            schema = (
+                "local_credit_binance_event_tape_v1"
+                if first.borrowing is None
+                else "local_credit_binance_dynamic_event_tape_v1"
+            )
         return {
-            "schema": "local_credit_event_tape_v1"
-            if self.events[0].borrowing is None
-            else "local_credit_dynamic_event_tape_v1",
+            "schema": schema,
             "events": [event.payload() for event in self.events],
             "event_digests": list(self.event_digests),
         }
@@ -131,7 +151,12 @@ class CreditEventTape:
         p = record(value, {"schema", "events", "event_digests"}, field="credit tape")
         if (
             p["schema"]
-            not in ("local_credit_event_tape_v1", "local_credit_dynamic_event_tape_v1")
+            not in (
+                "local_credit_event_tape_v1",
+                "local_credit_dynamic_event_tape_v1",
+                "local_credit_binance_event_tape_v1",
+                "local_credit_binance_dynamic_event_tape_v1",
+            )
             or type(p["events"]) is not list
             or not 3 <= len(p["events"]) <= _MAX_EVENTS
             or type(p["event_digests"]) is not list

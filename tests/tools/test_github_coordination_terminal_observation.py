@@ -29,13 +29,25 @@ def merged_task(env, monkeypatch):
     wire, directory = env
     wire.new_ci = False
     assert wire.execute(directory)["projection_published"] is True
+    return finish_task_merge(wire, directory, monkeypatch)
+
+
+def finish_task_merge(wire, directory, monkeypatch):
+    """Normally merge the actual current fixture epoch and preserve its history."""
     base, head = wire.main, wire.merge
     tree = wire.oid("rev-parse", head + "^{tree}")
     merged = wire.commit(tree, "ordinary task merge", base, head)
     wire.git("update-ref", "refs/heads/main", merged, base)
     wire.main = wire.refs["main"] = merged
-    number = 2002
-    merged_at = (NOW + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    from datetime import UTC, datetime
+
+    number = max([wire.impl_pr, *wire.successor_prs]) + 1
+    timing = wire.plan.after_projection.lease_timing
+    assert timing is not None
+    heartbeat = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+        microseconds=timing.heartbeat_us
+    )
+    merged_at = (heartbeat + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     pr = dict(
         number=number,
         id=12346,
@@ -122,11 +134,11 @@ def merged_task(env, monkeypatch):
         return original(path, query)
 
     monkeypatch.setattr(wire, "response", response)
-    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    monkeypatch.setattr(tx, "_clock", lambda: heartbeat + timedelta(hours=2))
     journal = directory / f"rollover-{wire.registry_oid}.jsonl"
     pins = dict(
         task_id=TASK,
-        epoch=2,
+        epoch=wire.plan.after_projection.status.lease_epoch,
         expected_before_oid=wire.registry_oid,
         expected_registry_oid=wire.candidate,
         expected_registry_root_oid=wire.registry_root,

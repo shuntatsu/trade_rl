@@ -716,6 +716,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         if read() != first:
             raise ValueError("implementation CI run changed")
 
+    def _require_anchor_coverage(self, changed: set[str]) -> None:
+        if not set(_RUNTIME_WRITER_PATHS) <= changed:
+            raise ValueError(
+                "implementation review did not cover the production writer"
+            )
+
     def _require_reviewed_merge(
         self, evidence: dict[str, Any], *, previous: str | None
     ) -> str:
@@ -764,10 +770,7 @@ class _WriterApi(_ProductionRolloverReadApi):
                 .decode("utf-8", errors="strict")
                 .split("\0")
             ) - {""}
-            if not set(_RUNTIME_WRITER_PATHS) <= changed:
-                raise ValueError(
-                    "implementation review did not cover the production writer"
-                )
+            self._require_anchor_coverage(changed)
         elif parents[0] != previous:
             raise ValueError("reviewed implementation successor is not contiguous")
         reviews = []

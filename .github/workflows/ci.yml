@@ -102,6 +102,7 @@ jobs:
             tests/tools/test_github_coordination_terminal_observation.py::test_postmerge_terminal_observation_uses_verified_historical_lease \
             tests/tools/test_github_coordination_terminal_history.py::test_terminal_candidate_and_retained_history_with_negative_controls \
             'tests/tools/test_github_coordination_terminal_transaction.py::test_terminal_transaction_and_get_only_recovery[verified]' \
+            tests/tools/test_github_coordination_terminal_epoch3_acceptance.py::test_terminal_implementation_has_own_native_review_anchor \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_optional_historical_archives_do_not_block_current_task_rollover \

@@ -40,12 +40,20 @@ def build_terminal_tx(merged_task, monkeypatch):
     )
     implementation = deepcopy(wire.impl_pins)
     implementation["reviewed_successors"] = [
-        {k: v for k, v in pins["merge_evidence"].items() if k != "integrated_run_id"}
+        *implementation.get("reviewed_successors", []),
+        {k: v for k, v in pins["merge_evidence"].items() if k != "integrated_run_id"},
     ]
     implementation["integrated_run_id"] = pins["merge_evidence"]["integrated_run_id"]
     body, digest = render_terminal_owner_authorization(
         plan, candidate_oid=candidate, implementation=implementation
     )
+    # A newly posted authorization does not replace the historical owner row.
+    if getattr(wire, "approvals", None) is not None:
+        wire.approvals = [*wire.approvals, deepcopy(wire.approval)]
+        if getattr(wire, "scaled", False):
+            wire.parent_count += 1
+        else:
+            wire.parent_issue["comments"] += 1
     wire.approval_id += 1
     wire.approval = dict(wire.approval, id=wire.approval_id, body=body)
     directory = pins["journal_directory"]
@@ -80,8 +88,11 @@ def build_terminal_tx(merged_task, monkeypatch):
                 assert variables["repositoryId"] == REPOSITORY_NODE_ID
                 expected = {
                     ("refs/heads/main", wire.main, wire.main),
-                    ("refs/heads/" + wire.branch, wire.old, wire.old),
-                    ("refs/heads/" + wire.new_branch, wire.merge, wire.merge),
+                    *(
+                        ("refs/heads/" + name, oid, oid)
+                        for name, oid in wire.refs.items()
+                        if name.startswith("agent/")
+                    ),
                     (REGISTRY_REF, plan.before_oid, candidate),
                 }
                 rows = variables["refUpdates"]

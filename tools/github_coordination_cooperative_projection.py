@@ -568,7 +568,7 @@ _FALSE_RECEIPT_FLAGS = (
 
 
 def _read_projection_journal(
-    directory: int, name: str
+    directory: int, name: str, *, stages: tuple[str, ...] = _JOURNAL_STAGES
 ) -> tuple[list[dict[str, Any]], str]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
@@ -614,8 +614,8 @@ def _read_projection_journal(
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TypeError):
         raise ValueError("projection journal is invalid") from None
     if (
-        not 1 <= len(rows) <= len(_JOURNAL_STAGES)
-        or tuple(row.get("stage") for row in rows) != _JOURNAL_STAGES[: len(rows)]
+        not 1 <= len(rows) <= len(stages)
+        or tuple(row.get("stage") for row in rows) != stages[: len(rows)]
         or raw != canonical
     ):
         raise ValueError("projection journal stages or bytes differ")

@@ -318,6 +318,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         if self._count > _MAX_REQUESTS:
             raise RuntimeError("production writer observation request bound exceeded")
 
+    def _retry_get_budget(self) -> bool:
+        if not super()._retry_get_budget():
+            return False
+        self._budget()
+        return True
+
     def _read_response(
         self,
         suffix: str,
@@ -412,6 +418,10 @@ class _WriterApi(_ProductionRolloverReadApi):
             self._projection_sent = True
         else:
             raise ValueError("production HTTP write scope differs")
+        return self._send_scoped(method, url, raw)
+
+    def _send_scoped(self, method: str, url: str, raw: bytes) -> dict[str, Any]:
+        """Send a body already restricted by the calling exact protocol."""
         self._budget()
         request = urllib.request.Request(
             url,
@@ -509,7 +519,10 @@ class _WriterApi(_ProductionRolloverReadApi):
     def inventory(self) -> dict[str, Any]:
         self.identity()
         result = build_inventory(
-            _Inventory(self), include_closed_issues=True, include_workflow_refs=True
+            _Inventory(self),
+            include_closed_issues=True,
+            include_workflow_refs=True,
+            bulk_comments=True,
         )
         self.identity()
         return result
@@ -562,6 +575,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         budget = self._budget
 
         class _CountedHistoryReader(_ProductionHistoryReadApi):
+            def _retry_get_budget(self) -> bool:
+                if not super()._retry_get_budget():
+                    return False
+                budget()
+                return True
+
             def _read_response(
                 self,
                 suffix: str,

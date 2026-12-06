@@ -1430,3 +1430,201 @@ def test_recovery_of_legacy_full_archive_journal_keeps_original_approval_hash(en
     assert result["retry_authorized"] is False
     assert path.read_bytes() == raw
     assert [x[0] for x in wire.writes] == ["refs"]
+
+
+def _partial_reconciliation_observation(wire, directory, main, **overrides):
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    params = dict(
+        task_id=TASK,
+        epoch=1,
+        expected_before_oid=wire.registry_oid,
+        expected_candidate_oid=wire.candidate,
+        expected_evidence_sha256=wire.evidence_digest,
+        expected_journal_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        expected_current_main_sha=main,
+        journal_directory=directory,
+    )
+    params.update(overrides)
+    return core.observe_partial_cooperative_rollover(TOKEN, **params)
+
+
+def _advance_fixture_main(wire, *, first_parent=True):
+    original = wire.main
+    tree = wire.oid("rev-parse", original + "^{tree}")
+    head = wire.commit(tree, "reconciliation source", original)
+    parents = (original, head) if first_parent else (wire.base, original)
+    main = wire.commit(tree, "later merge", *parents)
+    wire.git("update-ref", "refs/heads/main", main, original)
+    wire.main = wire.refs["main"] = main
+    return original, main
+
+
+def test_partial_reconciliation_observes_later_main_without_rewriting_intent(
+    env, monkeypatch
+):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    old_main, main = _advance_fixture_main(wire)
+    assert wire.recover(directory)["state"] == "CONFLICTING_REFS_HOLD"
+    result = _partial_reconciliation_observation(wire, directory, main)
+    assert result["schema"] == "cooperative_partial_rollover_observation_v1"
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["journal_stage"] == "REF-ACKNOWLEDGED"
+    assert result["proposal_main_sha"] == old_main
+    assert result["observed_main_sha"] == main
+    assert result["journal_sha256"] == hashlib.sha256(original).hexdigest()
+    assert result["proposal_reconstructed_from_journal"] is True
+    for key in (
+        "retry_authorized",
+        "rollback_authorized",
+        "cleanup_authorized",
+        "worker_execution_authorized",
+        "authoritative_registry_established",
+        "task_registry_complete",
+        "lease_reassignment_authorized",
+        "write_attribution_verified",
+        "server_clock_fence_verified",
+        "server_comment_cas_verified",
+    ):
+        assert result[key] is False
+    assert path.read_bytes() == original
+    assert wire.comment["body"] == wire.plan.old_comment_body
+    assert [kind for kind, _ in wire.writes] == ["refs"]
+    assert wire.oid("rev-parse", REGISTRY_REF) == wire.candidate
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("journal-pin", "journal"),
+        ("main-pin", "ref"),
+        ("second-parent-only", "first-parent"),
+        ("registry-drift", "ref"),
+        ("new-tip-drift", "ref"),
+        ("comment-drift", "comment|roster"),
+        ("already-projected", "partial"),
+        ("unexpired", "expired"),
+        ("no-ack", "journal"),
+    ],
+)
+def test_partial_reconciliation_refuses_conflicts_without_mutation(
+    env, monkeypatch, fault, reason
+):
+    wire, directory = env
+    wire.write_fault = "ref-ack-loss" if fault == "no-ack" else "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    if fault != "unexpired":
+        monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    old_main, main = _advance_fixture_main(
+        wire, first_parent=fault != "second-parent-only"
+    )
+    overrides = {}
+    if fault == "journal-pin":
+        overrides["expected_journal_sha256"] = "1" * 64
+    elif fault == "main-pin":
+        main = old_main
+    elif fault == "registry-drift":
+        wire.git("update-ref", REGISTRY_REF, wire.registry_oid, wire.candidate)
+        wire.refs[REGISTRY_REF.removeprefix("refs/heads/")] = wire.registry_oid
+    elif fault == "new-tip-drift":
+        wire.git("update-ref", "refs/heads/" + wire.new_branch, wire.old, wire.merge)
+        wire.refs[wire.new_branch] = wire.old
+    elif fault == "comment-drift":
+        wire.comment["body"] += "unexpected edit"
+    elif fault == "already-projected":
+        wire.comment["body"] = wire.plan.new_comment_body
+        wire.comment["updated_at"] = "2026-12-01T12:00:01Z"
+        wire.issue["updated_at"] = wire.comment["updated_at"]
+    with pytest.raises(ValueError, match=reason):
+        _partial_reconciliation_observation(wire, directory, main, **overrides)
+    assert path.read_bytes() == original
+    assert [kind for kind, _ in wire.writes] == ["refs"]
+
+
+def test_partial_reconciliation_same_main_is_still_non_authorizing(env, monkeypatch):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    original = (directory / f"rollover-{wire.registry_oid}.jsonl").read_bytes()
+    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    result = _partial_reconciliation_observation(wire, directory, wire.main)
+    assert result["state"] == "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    assert result["observed_main_sha"] == result["proposal_main_sha"] == wire.main
+    assert result["material_activity_reconciled"] is False
+    assert result["expired_at_owner_clock"] is True
+    assert result["worker_execution_authorized"] is False
+    assert result["retry_authorized"] is False
+    assert (directory / f"rollover-{wire.registry_oid}.jsonl").read_bytes() == original
+    assert [kind for kind, _ in wire.writes] == ["refs"]
+
+
+def test_partial_reconciliation_rejects_clock_regression(env, monkeypatch):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    _, main = _advance_fixture_main(wire)
+    times = iter([NOW + timedelta(hours=3), NOW + timedelta(hours=2)])
+    monkeypatch.setattr(tx, "_clock", lambda: next(times))
+    with pytest.raises(ValueError, match="clock regressed"):
+        _partial_reconciliation_observation(wire, directory, main)
+    assert path.read_bytes() == original
+    assert [kind for kind, _ in wire.writes] == ["refs"]
+
+
+def test_partial_reconciliation_rejects_existing_projection_dispatch_intent(
+    env, monkeypatch
+):
+    wire, directory = env
+    wire.write_fault = "projection-ack-loss"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    _, main = _advance_fixture_main(wire)
+    with pytest.raises(ValueError, match="journal digest or stage"):
+        _partial_reconciliation_observation(wire, directory, main)
+    assert path.read_bytes() == original
+    assert [kind for kind, _ in wire.writes] == ["refs", "projection"]
+
+
+def test_partial_reconciliation_rejects_main_drift_during_final_readback(
+    env, monkeypatch
+):
+    wire, directory = env
+    wire.write_fault = "revoked-after-cas"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    original = path.read_bytes()
+    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    _, main = _advance_fixture_main(wire)
+    original_read = http._WriterApi.observe_refs
+    reads = 0
+
+    def changed_read(api, preview):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            _advance_fixture_main(wire)
+        return original_read(api, preview)
+
+    monkeypatch.setattr(http._WriterApi, "observe_refs", changed_read)
+    with pytest.raises(ValueError, match="recovery observation changed"):
+        _partial_reconciliation_observation(wire, directory, main)
+    assert reads == 2
+    assert path.read_bytes() == original
+    assert wire.comment["body"] == wire.plan.old_comment_body
+    assert [kind for kind, _ in wire.writes] == ["refs"]

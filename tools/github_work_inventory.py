@@ -21,6 +21,7 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 _TASK_MARKER = "<!-- agent-coordination:"
 _MAX_TASK_ISSUE_COMMENTS = 1000
 _MAX_ALL_ISSUE_PAGES = 100
+_MAX_BULK_COMMENT_PAGES = 400
 
 
 def _mapping(value: Any, name: str) -> dict[str, Any]:
@@ -101,7 +102,14 @@ def _comment_snapshot(
 ) -> tuple[tuple[int, int, str, str], ...]:
     """Require exact comment cardinality and unchanged identity, author and body."""
 
-    comments = api.issue_comments(issue_number)
+    return _comment_rows_snapshot(
+        api, issue_number, expected_count, api.issue_comments(issue_number)
+    )
+
+
+def _comment_rows_snapshot(
+    api: GitHubWorkApi, issue_number: int, expected_count: int, comments: list[Any]
+) -> tuple[tuple[int, int, str, str], ...]:
     if type(comments) is not list or len(comments) != expected_count:
         raise RuntimeError(f"Issue #{issue_number} comments count differs from Issue")
     identities: list[tuple[int, int, str, str]] = []
@@ -113,18 +121,20 @@ def _comment_snapshot(
         if comment_id in seen:
             raise RuntimeError(f"Issue #{issue_number} contains duplicate comment IDs")
         seen.add(comment_id)
-        publisher = _mapping(comment.get("user"), "Issue comment publisher")
-        publisher_id = _number(publisher.get("id"), "Issue comment publisher id")
-        body = comment.get("body")
-        updated_at = comment.get("updated_at")
-        if (
-            not _scalar_text(body)
-            or not _scalar_text(updated_at)
-            or not updated_at.strip()
-        ):
-            raise ValueError("Issue comment body or updated_at is malformed")
-        identities.append((comment_id, publisher_id, body, updated_at))
+        identities.append(_comment_identity(comment, comment_id))
     return tuple(identities)
+
+
+def _comment_identity(
+    comment: dict[str, Any], comment_id: int
+) -> tuple[int, int, str, str]:
+    publisher = _mapping(comment.get("user"), "Issue comment publisher")
+    publisher_id = _number(publisher.get("id"), "Issue comment publisher id")
+    body = comment.get("body")
+    updated_at = comment.get("updated_at")
+    if not _scalar_text(body) or not _scalar_text(updated_at) or not updated_at.strip():
+        raise ValueError("Issue comment body or updated_at is malformed")
+    return comment_id, publisher_id, body, updated_at
 
 
 def classify_ancestry(compare: dict[str, Any]) -> str:
@@ -270,6 +280,23 @@ class GitHubWorkApi:
                 return items
         raise RuntimeError("Issue comment enumeration is incomplete")
 
+    def repository_comment_page(self, page: int) -> list[Any]:
+        if type(page) is not int or not 1 <= page <= _MAX_BULK_COMMENT_PAGES:
+            raise ValueError("repository comment page outside bounded scope")
+        response = self._reader._request_json(
+            "GET",
+            "issues/comments",
+            query={
+                "sort": "created",
+                "direction": "asc",
+                "per_page": "100",
+                "page": str(page),
+            },
+        )
+        if type(response) is not list or len(response) > 100:
+            raise RuntimeError("repository comment page malformed")
+        return response
+
     def unfinished_workflow_branch_names(self) -> frozenset[str]:
         return self._reader.active_workflow_branch_names()
 
@@ -344,16 +371,111 @@ def _branch_snapshot(value: Any) -> tuple[BranchInfo, ...]:
     return value
 
 
+def _bulk_comment_plan(
+    roster: list[Any],
+    issues: dict[int, tuple[int, int, str, str, int, str]],
+) -> tuple[set[int], int] | None:
+    """Use the complete combined roster only to select a cheaper bounded route.
+
+    The old per-Issue route is unchanged when the estimate is unavailable or
+    bulk pagination is not cheaper. Actual Issue counts are checked separately.
+    """
+    individual_pages = sum(row[4] // 100 + 1 for row in issues.values())
+    if individual_pages < 32:
+        return None
+    prs: set[int] = set()
+    total = sum(row[4] for row in issues.values())
+    for row in roster:
+        if "pull_request" not in row:
+            continue
+        number, count = row.get("number"), row.get("comments")
+        if (
+            type(number) is not int
+            or number < 1
+            or number in prs
+            or number in issues
+            or type(count) is not int
+            or count < 0
+        ):
+            return None
+        prs.add(number)
+        total += count
+    bound = min(individual_pages - 1, _MAX_BULK_COMMENT_PAGES)
+    if total // 100 + 1 > bound:
+        return None
+    return prs, bound
+
+
+def _bulk_comment_snapshots(
+    api: GitHubWorkApi,
+    issues: dict[int, tuple[int, int, str, str, int, str]],
+    prs: set[int],
+    max_pages: int,
+) -> dict[int, tuple[tuple[int, int, str, str], ...]]:
+    """Exhaust a bounded repository listing, retain exactly the Issue rows.
+
+    PR issue comments are not Task projections. Their bodies are discarded;
+    every returned identity must belong to the known combined roster. No
+    partial page, duplicate comment or missing Issue count is accepted.
+    """
+    grouped: dict[int, list[tuple[int, int, str, str]]] = {
+        number: [] for number in issues
+    }
+    seen: set[int] = set()
+    prefix = f"https://api.github.com/repos/{api.repository}/issues/".casefold()
+    for page in range(1, max_pages + 1):
+        rows = api.repository_comment_page(page)
+        if type(rows) is not list or len(rows) > 100:
+            raise RuntimeError("repository comment page malformed")
+        for raw in rows:
+            row = _mapping(raw, "repository comment")
+            url = row.get("issue_url")
+            if (
+                type(url) is not str
+                or not url.isascii()
+                or not url.casefold().startswith(prefix)
+            ):
+                raise ValueError("repository comment Issue identity differs")
+            number_raw = url[len(prefix) :]
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", number_raw):
+                raise ValueError("repository comment Issue number differs")
+            number = int(number_raw)
+            _require_comment_issue_identity(row, api.repository, number)
+            if number not in issues and number not in prs:
+                raise ValueError("repository comment belongs to unknown Issue/PR")
+            cid = _number(row.get("id"), "repository comment id")
+            if cid in seen:
+                raise RuntimeError("duplicate repository comment ID")
+            seen.add(cid)
+            if number in grouped:
+                grouped[number].append(_comment_identity(row, cid))
+                if len(grouped[number]) > issues[number][4]:
+                    raise RuntimeError(
+                        f"Issue #{number} comments count differs from Issue"
+                    )
+        if len(rows) < 100:
+            for number, comments in grouped.items():
+                if len(comments) != issues[number][4]:
+                    raise RuntimeError(
+                        f"Issue #{number} comments count differs from Issue"
+                    )
+            return {number: tuple(comments) for number, comments in grouped.items()}
+    raise RuntimeError("repository comment enumeration is incomplete")
+
+
 def build_inventory(
     api: GitHubWorkApi,
     *,
     compare_prs: bool = False,
     include_workflow_refs: bool = False,
     include_closed_issues: bool = False,
+    bulk_comments: bool = False,
 ) -> dict[str, Any]:
     """Make a deterministic, non-authoritative snapshot. Never return delete eligibility."""
-    if type(include_closed_issues) is not bool:
-        raise ValueError("include_closed_issues must be a native boolean")
+    if type(include_closed_issues) is not bool or type(bulk_comments) is not bool:
+        raise ValueError("inventory scope options must be native booleans")
+    if bulk_comments and not include_closed_issues:
+        raise ValueError("bulk comments require all visible Issues and PRs")
     repository = api.repository
     if not valid_repository_full_name(repository):
         raise ValueError(
@@ -430,7 +552,8 @@ def build_inventory(
     seen_issue_ids: set[int] = set()
     seen_issue_node_ids: set[str] = set()
     seen_comment_ids: set[int] = set()
-    for item in issue_roster():
+    roster = issue_roster()
+    for item in roster:
         issue = _mapping(item, "open Issue")
         if "pull_request" in issue:
             continue
@@ -452,7 +575,19 @@ def build_inventory(
             open_issues += 1
         else:
             closed_issues += 1
-        comments = _comment_snapshot(api, issue_number, issue_identity[4])
+    bulk = _bulk_comment_plan(roster, issue_identities) if bulk_comments else None
+
+    def read_comments() -> dict[int, tuple[tuple[int, int, str, str], ...]]:
+        if bulk is not None:
+            return _bulk_comment_snapshots(api, issue_identities, *bulk)
+        return {
+            number: _comment_snapshot(api, number, identity[4])
+            for number, identity in issue_identities.items()
+        }
+
+    first_comments = read_comments()
+    for issue_number, issue_identity in issue_identities.items():
+        comments = first_comments[issue_number]
         for comment_id, _author, _body, _timestamp in comments:
             if comment_id in seen_comment_ids:
                 raise RuntimeError("duplicate Issue comment ID across open Issues")
@@ -513,9 +648,9 @@ def build_inventory(
 
     if reread_issue_identities() != expected_issues:
         raise RuntimeError("open Issue roster or metadata changed during inventory")
+    second_comments = read_comments()
     for issue_number, first in sorted(issue_comments.items()):
-        second = _comment_snapshot(api, issue_number, issue_identities[issue_number][4])
-        if first != second:
+        if first != second_comments[issue_number]:
             raise RuntimeError(
                 f"Issue #{issue_number} comments changed during inventory"
             )

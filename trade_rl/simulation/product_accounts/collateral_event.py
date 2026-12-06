@@ -29,6 +29,11 @@ from trade_rl.simulation.product_accounts.collateral import (
     CollateralPolicy,
     _pin,
 )
+from trade_rl.simulation.product_accounts.collateral_exposure import (
+    OwnedCollateralExposure,
+    OwnedCollateralRiskLimits,
+)
+from trade_rl.simulation.product_accounts.event import HyperliquidFillLimits
 from trade_rl.simulation.product_accounts.futures import FuturesAccount, LinearContract
 from trade_rl.simulation.product_accounts.liquidation import (
     LiquidationResult,
@@ -52,8 +57,23 @@ class MultiCollateralEventPolicy:
     initial_quote: Fraction
     contracts: tuple[LinearContract, ...]
     liquidation_rules: tuple[LiquidationRule, ...]
+    affordable_ioc_lot_limit: int | None = None
+    liquidation_capacity_fallback: bool = False
+    owned_collateral_risk: OwnedCollateralRiskLimits | None = None
 
     def __post_init__(self) -> None:
+        if (
+            self.owned_collateral_risk is not None
+            and type(self.owned_collateral_risk) is not OwnedCollateralRiskLimits
+        ):
+            raise ValueError("owned collateral risk must be native limits")
+        if type(self.liquidation_capacity_fallback) is not bool:
+            raise ValueError("liquidation capacity fallback must be boolean")
+        if self.affordable_ioc_lot_limit is not None and (
+            type(self.affordable_ioc_lot_limit) is not int
+            or not 1 <= self.affordable_ioc_lot_limit <= 1024
+        ):
+            raise ValueError("invalid affordable IOC lot search bound")
         if type(self.collateral) is not CollateralPolicy:
             raise ValueError(
                 "multi-collateral event policy requires native collateral policy"
@@ -85,7 +105,7 @@ class MultiCollateralEventPolicy:
         return self.collateral.dataset_id
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_event_policy_v1",
             "collateral_policy": self.collateral.payload(),
             "initial_quote": str(self.initial_quote),
@@ -94,6 +114,22 @@ class MultiCollateralEventPolicy:
             "clock": "mark_prior_orders_close_funding_one_forced_reduction",
             "conversion": "explicit_current_mark_only_no_auto_sale",
         }
+        if self.affordable_ioc_lot_limit is not None:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v2",
+                affordable_ioc_lot_limit=self.affordable_ioc_lot_limit,
+            )
+        if self.liquidation_capacity_fallback:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v3",
+                liquidation_capacity_fallback=True,
+            )
+        if self.owned_collateral_risk is not None:
+            payload.update(
+                schema="local_multi_collateral_event_policy_v4",
+                owned_collateral_risk=self.owned_collateral_risk.payload(),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -383,6 +419,8 @@ class MultiCollateralEventResult:
     remaining_capacity: tuple[Fraction, ...]
     liquidation: LiquidationResult | None
     net_equity_delta_quote: Fraction
+    fill_limits: HyperliquidFillLimits | None = None
+    owned_collateral_exposure: OwnedCollateralExposure | None = None
 
     @property
     def reward(self) -> Fraction:
@@ -392,7 +430,7 @@ class MultiCollateralEventResult:
         )
 
     def payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_multi_collateral_event_receipt_v1",
             "before_digest": self.before_digest,
             "policy_digest": self.policy_digest,
@@ -407,6 +445,17 @@ class MultiCollateralEventResult:
             "net_equity_delta_quote": str(self.net_equity_delta_quote),
             "reward": str(self.reward),
         }
+        if self.fill_limits is not None:
+            payload.update(
+                schema="local_multi_collateral_risk_event_receipt_v1",
+                fill_limits=self.fill_limits.payload(),
+            )
+        if self.owned_collateral_exposure is not None:
+            payload.update(
+                schema="local_multi_collateral_owned_risk_event_receipt_v1",
+                owned_collateral_exposure=self.owned_collateral_exposure.payload(),
+            )
+        return payload
 
     @property
     def digest(self) -> str:
@@ -420,6 +469,7 @@ def advance_multi_collateral_event(
     *,
     expected_policy_digest: str,
     expected_event_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> MultiCollateralEventResult:
     """One consecutive observed index; the tape cursor owns timestamp ordering."""
     _pin(expected_policy_digest, "multi-collateral event policy")
@@ -432,6 +482,16 @@ def advance_multi_collateral_event(
     policy.require_event(event, expected_event_digest)
     if event.index != before.mark_index + 1:
         raise ValueError("multi-collateral event must advance one index")
+    if fill_limits is not None:
+        if type(fill_limits) is not HyperliquidFillLimits:
+            raise ValueError("fill risk limits must be native")
+        if any(
+            order.intent.time_in_force is not TimeInForce.IOC
+            or order.intent.submit_index != before.mark_index
+            or order.intent.eligible_index != event.index
+            for order in before.order_book.active_orders
+        ):
+            raise ValueError("risk-bound fills require next-event IOC orders")
     state = before.mark(
         tuple(r.mark_price for r in event.rows),
         processing_index=event.index,
@@ -457,40 +517,67 @@ def advance_multi_collateral_event(
         lots = min(abs(remaining), capacity[i]) // rule.lot_size
         if lots > _MAX_LOTS:
             raise ValueError("ordinary fill exceeds bounded lot count")
-        count = lots if remaining > ZERO else -lots
-        quantity = amount(count * rule.lot_size, "ordinary fill contracts")
+        sign = 1 if remaining > ZERO else -1
+        count = sign * lots
         price = row.buy_price if remaining > ZERO else row.sell_price
-        fee = amount(
-            abs(quantity)
-            * policy.contracts[i].multiplier
-            * price
-            * rule.execution_fee_rate,
-            "ordinary fee",
-            nonnegative=True,
-        )
+        quantity = fee = ZERO
         outcome: Literal["filled", "no_capacity"] | AdmissionCode = "no_capacity"
-        if quantity:
-            try:
-                state = state.fill(
-                    order.order_id,
-                    quantity=project_quantity(quantity),
-                    price=price,
-                    fee_quote=fee,
-                    processing_index=event.index,
-                    lot_size=project_quantity(rule.lot_size),
-                    lot_count=count,
+        if count:
+            while True:
+                quantity = amount(count * rule.lot_size, "ordinary fill contracts")
+                fee = amount(
+                    abs(quantity)
+                    * policy.contracts[i].multiplier
+                    * price
+                    * rule.execution_fee_rate,
+                    "ordinary fee",
+                    nonnegative=True,
                 )
-            except FuturesAdmissionError as error:
-                state = state.cancel(order.order_id, processing_index=event.index)
-                outcome = error.code
-                quantity = fee = ZERO
-            else:
-                outcome = "filled"
-                capacity[i] -= abs(quantity)
-                if order.intent.time_in_force is TimeInForce.IOC and abs(
-                    quantity
-                ) < abs(remaining):
-                    expired.append(order.order_id)
+                try:
+                    candidate = state.fill(
+                        order.order_id,
+                        quantity=project_quantity(quantity),
+                        price=price,
+                        fee_quote=fee,
+                        processing_index=event.index,
+                        lot_size=project_quantity(rule.lot_size),
+                        lot_count=count,
+                    )
+                    if not order.intent.reduce_only:
+                        if fill_limits is not None:
+                            fill_limits.require(candidate)
+                        if policy.owned_collateral_risk is not None:
+                            policy.owned_collateral_risk.require(candidate)
+                except FuturesAdmissionError as error:
+                    # Only an IOC with a released remainder can safely search
+                    # smaller quantities after an actual initial-margin refusal.
+                    # All candidates use the same immutable pre-fill account.
+                    limit = policy.affordable_ioc_lot_limit
+                    if (
+                        limit is not None
+                        and order.intent.time_in_force is TimeInForce.IOC
+                        and not order.intent.reduce_only
+                        and error.code == "initial_margin"
+                        and abs(count) > 1
+                    ):
+                        if lots > limit:
+                            raise ValueError(
+                                "affordable IOC lot search exceeds explicit bound"
+                            ) from error
+                        count -= sign
+                        continue
+                    state = state.cancel(order.order_id, processing_index=event.index)
+                    outcome = error.code
+                    quantity = fee = ZERO
+                else:
+                    state = candidate
+                    outcome = "filled"
+                    capacity[i] -= abs(quantity)
+                    if order.intent.time_in_force is TimeInForce.IOC and abs(
+                        quantity
+                    ) < abs(remaining):
+                        expired.append(order.order_id)
+                break
         elif order.intent.time_in_force is TimeInForce.IOC:
             state = state._replace_order(
                 order.expire(processing_index=event.index, reason="ioc_no_capacity")
@@ -504,9 +591,23 @@ def advance_multi_collateral_event(
     state = _fund(state, event)
     liquidation = None
     if state.margin.maintenance_breached:
-        # Fixed roster tie-break, not an inferred venue priority.
+        # Fixed roster tie-break, not an inferred venue priority. The opt-in
+        # policy may bypass positions for which even one whole lot cannot be
+        # executed. If all are blocked, keep the original zero-fill attempt
+        # (and its native order cancellation and residual-breach evidence).
+        candidates = range(len(event.rows))
+        executable = (
+            tuple(
+                j
+                for j in candidates
+                if min(abs(state.account.positions[j].quantity), capacity[j])
+                >= policy.liquidation_rules[j].lot_size
+            )
+            if policy.liquidation_capacity_fallback
+            else ()
+        )
         i = max(
-            range(len(event.rows)),
+            executable or candidates,
             key=lambda j: abs(state.account.positions[j].mark_notional),
         )
         row, rule = event.rows[i], policy.liquidation_rules[i]
@@ -535,6 +636,10 @@ def advance_multi_collateral_event(
             state.account.equity_quote - before.account.equity_quote,
             "multi-collateral equity increment",
         ),
+        fill_limits,
+        None
+        if policy.owned_collateral_risk is None
+        else policy.owned_collateral_risk.exposure(state),
     )
     _ = result.reward
     return result
@@ -549,6 +654,7 @@ def verify_multi_collateral_event(
     expected_policy_digest: str,
     expected_event_digest: str,
     expected_digest: str,
+    fill_limits: HyperliquidFillLimits | None = None,
 ) -> MultiCollateralEventResult:
     result = advance_multi_collateral_event(
         before,
@@ -556,6 +662,7 @@ def verify_multi_collateral_event(
         event,
         expected_policy_digest=expected_policy_digest,
         expected_event_digest=expected_event_digest,
+        fill_limits=fill_limits,
     )
     require_payload(result.payload(), value, expected_digest)
     return result

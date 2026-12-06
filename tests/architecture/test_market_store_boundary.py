@@ -5,6 +5,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tools.agent_repo.source_index import ImportCollector, within_module
 
@@ -157,9 +158,40 @@ def test_ci_runs_the_postgres_integration_tests_in_a_service_container() -> None
     compose = (DEPLOY / "compose.yml").read_text(encoding="utf-8")
     image_pattern = r"postgres:16\.\d+(?:-bookworm)?"
     compose_images = re.findall(rf"(?m)^    image: ({image_pattern})$", compose)
-    ci_images = re.findall(rf"(?m)^        image: ({image_pattern})$", job)
+    services = re.split(
+        r"(?m)^    env:\n", job.split("    services:\n", 1)[1], maxsplit=1
+    )[0]
+    assert re.findall(r"(?m)^      ([a-z-]+):$", services) == [
+        "postgres",
+        "clearing-postgres",
+    ]
+    market, clearing = services.split("      clearing-postgres:\n", 1)
     assert compose_images == ["postgres:16.16-bookworm"]
-    assert ci_images == compose_images
+    assert (
+        re.findall(rf"(?m)^        image: ({image_pattern})$", market) == compose_images
+    )
+    assert (
+        re.findall(rf"(?m)^        image: ({image_pattern})$", clearing)
+        == compose_images
+    )
+    assert "POSTGRES_DB: market_store_test" in market
+    assert "POSTGRES_DB: clearing_registry" in clearing
+    assert "          - 5432:5432" in market
+    assert "          - 55434:5432" in clearing
+    assert "pg_isready -U postgres -d market_store_test" in market
+    assert "pg_isready -U clearing_registry -d clearing_registry" in clearing
+    for name, port, database in (
+        ("TRADE_RL_TEST_POSTGRES_URL", 5432, "market_store_test"),
+        ("TRADE_RL_MARKET_STORE_URL", 5432, "market_store_test"),
+        ("TRADE_RL_TEST_CLEARING_URL", 55434, "clearing_registry"),
+    ):
+        matches = re.findall(rf"(?m)^      {name}: ([^\n]+)$", job)
+        assert len(matches) == 1
+        target = urlsplit(matches[0])
+        assert target.scheme == "postgresql"
+        assert target.hostname in ("localhost", "127.0.0.1")
+        assert (target.port, target.path) == (port, f"/{database}")
+    assert "tests/evaluation/test_clearing_registry.py" in job
     docs = (ROOT / "docs" / "architecture" / "package-boundaries.md").read_text(
         encoding="utf-8"
     )

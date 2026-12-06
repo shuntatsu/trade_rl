@@ -271,3 +271,221 @@ def test_journal_short_write_poisoning_preserves_native_commit():
         wrapped.step([0, 0])
     with pytest.raises(RuntimeError):
         wrapped.reset()
+
+
+@pytest.mark.parametrize("entry", ["load", "verify"])
+def test_credit_source_drift_during_native_evidence_is_refused_before_deserialization(
+    bundle, monkeypatch, entry
+):
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    root, train, receipt = bundle
+    evaluation = _later()
+    original = api._verify_training_evidence
+    drift = api.source_runtime() | {"unexpected_change": True}
+
+    def verify_with_drift(*args):
+        original(*args)
+        monkeypatch.setattr(api, "source_runtime", lambda: drift)
+
+    monkeypatch.setattr(api, "_verify_training_evidence", verify_with_drift)
+    monkeypatch.setattr(
+        api,
+        "_load_policy",
+        lambda *args: pytest.fail("deserialized after source drift"),
+    )
+    method = (
+        api.load_credit_ppo_bundle
+        if entry == "load"
+        else api.verify_credit_ppo_bundle_inputs
+    )
+    with pytest.raises(ValueError, match="source/runtime"):
+        method(
+            root,
+            expected_digest=receipt.manifest_digest,
+            training_env=train,
+            evaluation_env=evaluation,
+            expected_evaluation_digest=evaluation.environment_digest,
+        )
+
+
+@pytest.mark.parametrize("entry", ["load", "verify"])
+def test_credit_source_drift_during_verified_copy_is_refused(
+    bundle, monkeypatch, entry
+):
+    from contextlib import contextmanager
+
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    root, train, receipt = bundle
+    evaluation = _later()
+    original = api.verified_private_copy
+    drift = api.source_runtime() | {"unexpected_change": True}
+
+    @contextmanager
+    def copy_with_drift(*args, **kwargs):
+        with original(*args, **kwargs) as path:
+            monkeypatch.setattr(api, "source_runtime", lambda: drift)
+            yield path
+
+    monkeypatch.setattr(api, "verified_private_copy", copy_with_drift)
+    monkeypatch.setattr(
+        api,
+        "_load_policy",
+        lambda *args: pytest.fail("deserialized after source drift"),
+    )
+    method = (
+        api.load_credit_ppo_bundle
+        if entry == "load"
+        else api.verify_credit_ppo_bundle_inputs
+    )
+    with pytest.raises(ValueError, match="source/runtime"):
+        method(
+            root,
+            expected_digest=receipt.manifest_digest,
+            training_env=train,
+            evaluation_env=evaluation,
+            expected_evaluation_digest=evaluation.environment_digest,
+        )
+
+
+def test_credit_source_drift_during_checkpoint_load_is_refused(bundle, monkeypatch):
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    root, train, receipt = bundle
+    original = api._load_policy
+    drift = api.source_runtime() | {"unexpected_change": True}
+
+    def load_with_drift(path):
+        model = original(path)
+        monkeypatch.setattr(api, "source_runtime", lambda: drift)
+        return model
+
+    monkeypatch.setattr(api, "_load_policy", load_with_drift)
+    with pytest.raises(ValueError, match="source/runtime"):
+        _load(root, train, _later(), receipt.manifest_digest)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_credit_frozen_source_drift_is_refused(bundle, monkeypatch, when):
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    root, train, receipt = bundle
+    loaded = _load(root, train, _later(), receipt.manifest_digest)
+    drift = api.source_runtime() | {"unexpected_change": True}
+    if when == "before":
+        monkeypatch.setattr(api, "source_runtime", lambda: drift)
+        monkeypatch.setattr(
+            api,
+            "replay_credit_actor",
+            lambda *args, **kw: pytest.fail("replay started after source drift"),
+        )
+    else:
+        original = api.replay_credit_actor
+
+        def replay_with_drift(*args, **kwargs):
+            result = original(*args, **kwargs)
+            monkeypatch.setattr(api, "source_runtime", lambda: drift)
+            return result
+
+        monkeypatch.setattr(api, "replay_credit_actor", replay_with_drift)
+    with pytest.raises(ValueError, match="source/runtime"):
+        loaded.replay()
+
+
+def test_credit_fit_source_drift_during_final_evidence_does_not_publish(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    train = _env(*_tape(count=6))
+    root = tmp_path / "bundle"
+    original = api._verify_training_evidence
+    drift = api.source_runtime() | {"unexpected_change": True}
+
+    def verify_with_drift(*args):
+        original(*args)
+        monkeypatch.setattr(api, "source_runtime", lambda: drift)
+
+    monkeypatch.setattr(api, "_verify_training_evidence", verify_with_drift)
+    with pytest.raises(ValueError, match="source/runtime"):
+        _fit(root, train)
+    assert not root.exists()
+    assert not list(tmp_path.glob(".bundle.staging-*"))
+
+
+@pytest.mark.parametrize("entry", ["load", "verify"])
+def test_credit_environment_drift_during_verified_copy_is_refused(
+    bundle, monkeypatch, entry
+):
+    from contextlib import contextmanager
+
+    from trade_rl.strategies.rl import credit_bundle as api
+
+    root, train, receipt = bundle
+    evaluation = _later()
+    original = api.verified_private_copy
+
+    @contextmanager
+    def copy_with_drift(*args, **kwargs):
+        with original(*args, **kwargs) as path:
+            # Actual environment identity mutation, not an altered receipt or
+            # a replacement validator.
+            monkeypatch.setattr(evaluation, "_expected_tape_digest", "f" * 64)
+            yield path
+
+    monkeypatch.setattr(api, "verified_private_copy", copy_with_drift)
+    monkeypatch.setattr(
+        api,
+        "_load_policy",
+        lambda *args: pytest.fail("deserialized after environment drift"),
+    )
+    method = (
+        api.load_credit_ppo_bundle
+        if entry == "load"
+        else api.verify_credit_ppo_bundle_inputs
+    )
+    with pytest.raises(ValueError, match="context drift|environment digest"):
+        method(
+            root,
+            expected_digest=receipt.manifest_digest,
+            training_env=train,
+            evaluation_env=evaluation,
+            expected_evaluation_digest=evaluation.environment_digest,
+        )
+
+
+def test_credit_manifest_short_write_does_not_publish(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("stable_baselines3")
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    train = _env(*_tape(count=6))
+    root = tmp_path / "bundle"
+    original = Path.open
+
+    class ShortManifest:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def write(self, data):
+            return self.stream.write(data[:-1])
+
+    @contextmanager
+    def short_open(path, *args, **kwargs):
+        with original(path, *args, **kwargs) as stream:
+            yield ShortManifest(stream)
+
+    def open_file(path, *args, **kwargs):
+        if path.name == "manifest.json" and args == ("xb",):
+            return short_open(path, *args, **kwargs)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises(OSError, match="manifest short write"):
+        _fit(root, train)
+    assert not root.exists()
+    assert not list(tmp_path.glob(".bundle.staging-*"))

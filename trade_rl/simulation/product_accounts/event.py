@@ -239,6 +239,11 @@ class HyperliquidFillLimits:
     def require(self, state: FuturesMarginAccount) -> None:
         equity = state.account.equity_quote
         notionals = tuple(abs(p.mark_notional) for p in state.account.positions)
+        self._require_exposures(equity, notionals)
+
+    def _require_exposures(
+        self, equity: Fraction, notionals: tuple[Fraction, ...]
+    ) -> None:
         if (
             equity <= 0
             or sum(notionals, ZERO) > equity * self.max_gross
@@ -279,6 +284,38 @@ class HyperliquidOrdinaryFill:
 
 
 @dataclass(frozen=True, slots=True)
+class _PartitionFillContext:
+    """Exact outside-scope marked equity and gross components at scope entry.
+
+    The partition event owner constructs this from all current marked scopes;
+    a standalone child receipt cannot authenticate its parent context.
+    """
+
+    limits: HyperliquidFillLimits
+    outside_equity_quote: Fraction
+    outside_abs_notionals_quote: tuple[Fraction, ...]
+
+    def require(self, candidate: FuturesMarginAccount) -> None:
+        equity = amount(
+            self.outside_equity_quote + candidate.account.equity_quote,
+            "actual partition equity",
+        )
+        notionals = self.outside_abs_notionals_quote + tuple(
+            abs(p.mark_notional) for p in candidate.account.positions
+        )
+        self.limits._require_exposures(equity, notionals)
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "limits": self.limits.payload(),
+            "outside_equity_quote": str(self.outside_equity_quote),
+            "outside_abs_notionals_quote": [
+                str(n) for n in self.outside_abs_notionals_quote
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class HyperliquidEventResult:
     before_digest: str
     event_digest: str
@@ -289,6 +326,7 @@ class HyperliquidEventResult:
     liquidation: HyperliquidBookLiquidationResult | None
     net_equity_delta_quote: Fraction
     fill_limits: HyperliquidFillLimits | None = None
+    partition_fill_context: _PartitionFillContext | None = None
 
     @property
     def reward(self) -> Fraction:
@@ -317,6 +355,9 @@ class HyperliquidEventResult:
         }
         if self.fill_limits is not None:
             payload["fill_limits"] = self.fill_limits.payload()
+        if self.partition_fill_context is not None:
+            payload["schema"] = "hyperliquid_local_partition_scope_risk_receipt_v1"
+            payload["partition_fill_context"] = self.partition_fill_context.payload()
         return payload
 
     @property
@@ -338,24 +379,55 @@ def advance_hyperliquid_event(
     admission refusal cancels the order; structural/numerical errors abort the
     entire immutable transition. No search for an alternative affordable fill.
     """
+    if fill_limits is not None and type(fill_limits) is not HyperliquidFillLimits:
+        raise ValueError("fill risk limits must be native")
+    state = _mark_hyperliquid_event(
+        before, event, expected_event_digest=expected_event_digest
+    )
+    return _advance_marked_hyperliquid_event(
+        before, event, state, fill_limits=fill_limits
+    )
+
+
+def _mark_hyperliquid_event(
+    before: FuturesMarginAccount,
+    event: HyperliquidMarketEvent,
+    *,
+    expected_event_digest: str,
+) -> FuturesMarginAccount:
+    """Validate and mark once, before any ordinary fill."""
     if type(before) is not FuturesMarginAccount or before.hyperliquid_rules is None:
         raise ValueError("event requires a native Hyperliquid margin account")
     if type(event) is not HyperliquidMarketEvent:
         raise ValueError("event requires a native market event")
     if type(expected_event_digest) is not str or event.digest != expected_event_digest:
         raise ValueError("pinned event digest mismatch")
-    if fill_limits is not None and type(fill_limits) is not HyperliquidFillLimits:
-        raise ValueError("fill risk limits must be native")
     rules = before.hyperliquid_rules
     if event.dataset_id != before.dataset_id or event.rules_digest != rules.digest:
         raise ValueError("event dataset or rule binding mismatch")
     if tuple(r.symbol for r in event.rows) != tuple(a.name for a in rules.assets):
         raise ValueError("event market roster differs from account")
-    state = before.mark(
+    return before.mark(
         tuple(r.mark_price for r in event.rows),
         processing_index=event.index,
         mark_time_ns=event.timestamp_ns,
     )
+
+
+def _advance_marked_hyperliquid_event(
+    before: FuturesMarginAccount,
+    event: HyperliquidMarketEvent,
+    state: FuturesMarginAccount,
+    *,
+    fill_limits: HyperliquidFillLimits | None = None,
+    partition_fill_context: _PartitionFillContext | None = None,
+    owner_prior_partial_block_ms: int | None = None,
+) -> HyperliquidEventResult:
+    """Native fill/funding/liquidation after the already verified mark."""
+    if fill_limits is not None and partition_fill_context is not None:
+        raise ValueError("cannot mix local and parent risk limits")
+    rules = before.hyperliquid_rules
+    assert rules is not None
     survivors = {o.order_id for o in state.order_book.active_orders}
     expired = [
         o.order_id
@@ -396,8 +468,11 @@ def advance_hyperliquid_event(
                     lot_size=float(lot),
                     lot_count=count,
                 )
-                if fill_limits is not None and not order.intent.reduce_only:
-                    fill_limits.require(candidate)
+                if not order.intent.reduce_only:
+                    if fill_limits is not None:
+                        fill_limits.require(candidate)
+                    if partition_fill_context is not None:
+                        partition_fill_context.require(candidate)
             except FuturesAdmissionError as error:
                 # Only explicitly classified admission refusals are economic outcomes.
                 state = state.cancel(order.order_id, processing_index=event.index)
@@ -438,6 +513,7 @@ def advance_hyperliquid_event(
             execution_price=row.sell_price if position.quantity > 0 else row.buy_price,
             max_executable_quantity=capacities[index],
             taker_fee_rate=row.taker_fee_rate,
+            owner_prior_partial_block_ms=owner_prior_partial_block_ms,
         )
         state = liquidation.after
         capacities[index] -= abs(liquidation.filled_quantity)
@@ -454,6 +530,7 @@ def advance_hyperliquid_event(
             "net equity increment",
         ),
         fill_limits,
+        partition_fill_context,
     )
     _ = result.reward
     return result

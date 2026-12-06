@@ -66,6 +66,18 @@ ACCOUNT_FIELDS = (
 )
 
 
+BINANCE_ASSET_FIELDS = tuple(
+    "observed_hourly_borrow_rate" if name == "next_annual_borrow_rate" else name
+    for name in ASSET_FIELDS
+)
+BINANCE_ACCOUNT_FIELDS = tuple(
+    "quote_observed_hourly_borrow_rate"
+    if name == "quote_next_annual_borrow_rate"
+    else name
+    for name in ACCOUNT_FIELDS
+) + ("seconds_to_next_hour", "prorated_first_charge_regime")
+
+
 DYNAMIC_ASSET_FIELDS = (
     "observed_base_debt_ceiling_units",
     "effective_base_debt_headroom_units",
@@ -85,6 +97,14 @@ class IncompleteCreditSettlement(RuntimeError):
         super().__init__(
             "credit terminal settlement incomplete; residual ledger retained"
         )
+        self.result = result
+
+
+class UnrepresentableCreditObservation(ValueError):
+    """An observation cannot be projected; retain any committed native step."""
+
+    def __init__(self, result: CreditTargetStep | None = None) -> None:
+        super().__init__("credit observation is not representable in Gym schema")
         self.result = result
 
 
@@ -159,7 +179,14 @@ class CreditPortfolioGymEnv(gym.Env):
         ):
             raise ValueError("credit feature view differs from Gym context")
 
+    def _binance_schema(self, kind: str) -> str:
+        dynamic = "_dynamic" if self._limits.dynamic_borrowing else ""
+        feature = "_feature" if self._feature_view is not None else ""
+        return f"local_credit_binance{dynamic}{feature}_gym_{kind}_v1"
+
     def _resolved_observation_schema(self) -> str:
+        if self._policy.binance_order_execution:
+            return self._binance_schema("observation")
         if self._limits.dynamic_borrowing:
             return (
                 "local_credit_dynamic_gym_observation_v1"
@@ -174,6 +201,8 @@ class CreditPortfolioGymEnv(gym.Env):
 
     def _observation_shape(self) -> tuple[int]:
         base = len(ASSET_FIELDS) * len(self._grid.symbols) + len(ACCOUNT_FIELDS)
+        if self._policy.binance_order_execution:
+            base += len(BINANCE_ACCOUNT_FIELDS) - len(ACCOUNT_FIELDS)
         if self._limits.dynamic_borrowing:
             base += len(DYNAMIC_ASSET_FIELDS) * len(self._grid.symbols) + len(
                 DYNAMIC_ACCOUNT_FIELDS
@@ -215,6 +244,12 @@ class CreditPortfolioGymEnv(gym.Env):
             )
             payload["dynamic_asset_fields"] = list(DYNAMIC_ASSET_FIELDS)
             payload["dynamic_account_fields"] = list(DYNAMIC_ACCOUNT_FIELDS)
+        if self._policy.binance_order_execution:
+            payload.update(
+                schema=self._binance_schema("context"),
+                asset_fields=list(BINANCE_ASSET_FIELDS),
+                account_fields=list(BINANCE_ACCOUNT_FIELDS),
+            )
         return payload
 
     def semantic_payload(self) -> dict[str, object]:
@@ -247,6 +282,8 @@ class CreditPortfolioGymEnv(gym.Env):
                 if self._feature_view is not None
                 else "local_credit_dynamic_gym_semantics_v1"
             )
+        if self._policy.binance_order_execution:
+            context["schema"] = self._binance_schema("semantics")
         return context
 
     @property
@@ -347,12 +384,17 @@ class CreditPortfolioGymEnv(gym.Env):
         capital = self._config.initial_quote
         limits = state.account.credit.policy
         values: list[Fraction | int] = []
+        rates = (
+            state.annual_rates
+            if state.hourly_interest_rates is None
+            else state.hourly_interest_rates
+        )
         for b, row, rule, cap, rate in zip(
             account.balances[1:],
             event.rows,
             state.policy.rules,
             limits.limits[1:],
-            state.annual_rates[1:],
+            rates[1:],
             strict=True,
         ):
             values.extend(
@@ -384,7 +426,7 @@ class CreditPortfolioGymEnv(gym.Env):
                 quote.interest / capital,
                 max(Fraction(0), limits.limits[0].max_debt_units - quote.debt)
                 / capital,
-                state.annual_rates[0],
+                rates[0],
                 equity / capital,
                 liability / capital,
                 max(Fraction(0), limits.max_debt_to_equity * equity - liability)
@@ -401,6 +443,8 @@ class CreditPortfolioGymEnv(gym.Env):
                 int(terminated),
             )
         )
+        if state.policy.binance_order_execution:
+            values.extend(state.hourly_clock_features())
         observed = state.account.credit.borrowing
         if observed is not None:
             headroom = state.account.credit.borrow_headroom_units
@@ -418,18 +462,17 @@ class CreditPortfolioGymEnv(gym.Env):
             with np.errstate(over="ignore", invalid="ignore", under="ignore"):
                 observation = np.asarray([float(v) for v in values], dtype=np.float32)
         except OverflowError as error:
-            raise ValueError("credit observation is not representable") from error
+            raise UnrepresentableCreditObservation() from error
         if any(v != 0 and x == 0 for v, x in zip(values, observation, strict=True)):
-            raise ValueError("credit observation is not representable in Gym schema")
+            raise UnrepresentableCreditObservation()
         if self._feature_view is not None:
-            observation = np.concatenate(
-                (
-                    observation,
-                    self._feature_view.observe(event.index, terminated=terminated),
-                )
-            )
+            try:
+                suffix = self._feature_view.observe(event.index, terminated=terminated)
+            except (ValueError, OverflowError, FloatingPointError) as error:
+                raise UnrepresentableCreditObservation() from error
+            observation = np.concatenate((observation, suffix))
         if not self.observation_space.contains(observation):
-            raise ValueError("credit observation is not representable in Gym schema")
+            raise UnrepresentableCreditObservation()
         return observation
 
     def reset(
@@ -465,7 +508,10 @@ class CreditPortfolioGymEnv(gym.Env):
         self._done = True
         if result.terminated and not result.objective_endpoint_valid:
             raise IncompleteCreditSettlement(result)
-        observation = self._observe(terminated=result.terminated)
+        try:
+            observation = self._observe(terminated=result.terminated)
+        except UnrepresentableCreditObservation as error:
+            raise UnrepresentableCreditObservation(result) from error
         info: dict[str, object] = {
             "step_digest": result.digest,
             "state_digest": result.after.digest,

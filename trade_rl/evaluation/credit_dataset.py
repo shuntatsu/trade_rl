@@ -47,6 +47,10 @@ def credit_tape_provenance(
     if type(tape) is not CreditEventTape:
         raise ValueError("expected native credit tape")
     tape.require_policy(policy)
+    if policy.binance_hourly_interest and not policy.binance_order_execution:
+        raise ValueError(
+            "published credit Dataset requires ACT/365F or Binance hourly order execution"
+        )
     policy_payload = policy.payload()
     rules = []
     for rule in policy.rules:
@@ -62,10 +66,16 @@ def credit_tape_provenance(
         events.append(p)
     return {
         _BINDING: {
-            "schema": "local_credit_dataset_binding_v1",
+            "schema": "local_credit_binance_hourly_dataset_binding_v1"
+            if policy.binance_order_execution
+            else "local_credit_dataset_binding_v1",
             "normalized_policy_digest": content_digest(policy_payload),
             "events_digest": content_digest(events),
-            "rate_semantics": "observed_annual_base_borrow_and_separate_quote_borrow_act365f",
+            "rate_semantics": (
+                "exact_quote_first_hourly_tape_only_annual_dataset_borrow_rate_zero"
+                if policy.binance_order_execution
+                else "observed_annual_base_borrow_and_separate_quote_borrow_act365f"
+            ),
         }
     }
 
@@ -159,6 +169,10 @@ def _verify(
     legacy_fees = dataset.resolved_array("fee_rate")
     lots = dataset.resolved_array("lot_size")
     rates = dataset.resolved_array("borrow_rate")
+    if policy.binance_order_execution and (rates[window] != 0).any():
+        raise ValueError(
+            "Binance hourly credit Dataset requires zero annual borrow_rate"
+        )
     for event in tape.events:
         i = event.index
         if (

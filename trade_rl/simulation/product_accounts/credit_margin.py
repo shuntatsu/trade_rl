@@ -23,6 +23,7 @@ from trade_rl.simulation.product_accounts._values import (
     rows,
     symbol,
 )
+from trade_rl.simulation.product_accounts.binance_interest import BinanceFillInterest
 from trade_rl.simulation.product_accounts.credit import CreditAccount
 from trade_rl.simulation.product_accounts.credit_borrowing import (
     CreditBorrowingObservation,
@@ -271,6 +272,24 @@ class CreditMarginAccount:
             raise ValueError("borrowing observation must advance with the mark")
         return replace(self, account=self.account.mark(marks), borrowing=borrowing)
 
+    def _fill_financing(
+        self, base_asset: str, quantity: Fraction, price: Fraction, fee_quote: Fraction
+    ) -> tuple[Fraction, ...]:
+        """Exact actual debit deficits, not a loan against future proceeds."""
+        base_index = self.account._index(base_asset)
+        if base_index == 0:
+            raise ValueError("trade requires base asset")
+        base = self.account.balances[base_index]
+        quote = self.account.balances[0]
+        return tuple(
+            max(ZERO, quantity * price + fee_quote - quote.free)
+            if i == 0
+            else max(ZERO, -quantity - base.free)
+            if i == base_index
+            else ZERO
+            for i in range(len(self.account.balances))
+        )
+
     def trade(
         self,
         base_asset: str,
@@ -280,6 +299,7 @@ class CreditMarginAccount:
         *,
         auto_borrow: bool = False,
         auto_repay: bool = False,
+        fill_interest: BinanceFillInterest | None = None,
     ) -> CreditMarginAccount:
         """Admit one actual fill with optional exact deficit financing and repayment.
 
@@ -297,8 +317,16 @@ class CreditMarginAccount:
             raise ValueError("trade requires nonzero base quantity")
         quote = self.account.balances[0]
         quote_change = amount(-quantity * price - fee_quote, "net quote fill")
-        base_shortfall = max(ZERO, -quantity - base.free)
-        quote_shortfall = max(ZERO, -quote_change - quote.free)
+        financing = self._fill_financing(base_asset, quantity, price, fee_quote)
+        base_shortfall = financing[self.account._index(base_asset)]
+        quote_shortfall = financing[0]
+        if fill_interest is not None and type(fill_interest) is not BinanceFillInterest:
+            raise ValueError("credit fill interest context must be native")
+        charges = (
+            fill_interest.charges(financing)
+            if fill_interest is not None
+            else (ZERO,) * len(financing)
+        )
         if not auto_borrow and (base_shortfall or quote_shortfall):
             raise CreditAdmissionError("insufficient asset balance for credit trade")
         if self.borrowing is not None and (base_shortfall or quote_shortfall):
@@ -308,7 +336,10 @@ class CreditMarginAccount:
                 )
             headroom = self.borrow_headroom_units
             base_index = self.borrowing.assets.index(base_asset)
-            if base_shortfall > headroom[base_index] or quote_shortfall > headroom[0]:
+            if (
+                base_shortfall + charges[base_index] > headroom[base_index]
+                or quote_shortfall + charges[0] > headroom[0]
+            ):
                 raise CreditAdmissionError(
                     "new borrowing exceeds observed debt headroom"
                 )
@@ -321,6 +352,10 @@ class CreditMarginAccount:
             ):
                 if shortfall:
                     candidate = candidate.borrow(asset, shortfall)
+                    if fill_interest is not None:
+                        candidate = candidate._post_interest_charge(
+                            asset, charges[self.account._index(asset)]
+                        )
                     borrowed = True
         candidate = candidate.trade(base_asset, quantity, price, fee_quote)
         if auto_repay:

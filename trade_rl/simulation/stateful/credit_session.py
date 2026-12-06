@@ -55,6 +55,7 @@ class CreditTargetSessionConfig:
     terminal_reserve_events: int
     max_order_lots: int
     risk_config: PreTradeRiskConfig | None = None
+    terminal_fractional_settlement: bool = False
 
     def __post_init__(self) -> None:
         amount(self.initial_quote, "initial quote", positive=True)
@@ -62,6 +63,7 @@ class CreditTargetSessionConfig:
         amount(self.fee_rate_ceiling, "credit fee ceiling", nonnegative=True)
         if (
             type(self.allow_borrow) is not bool
+            or type(self.terminal_fractional_settlement) is not bool
             or self.price_buffer_rate >= ONE
             or self.fee_rate_ceiling > ONE
             or type(self.terminal_reserve_events) is not int
@@ -89,6 +91,13 @@ class CreditTargetSessionConfig:
         }
         if self.risk_config is not None:
             payload["risk_config"] = asdict(self.risk_config)
+        if self.terminal_fractional_settlement:
+            payload["schema"] = (
+                str(payload["schema"]).removesuffix("_v1") + "_fractional_terminal_v1"
+            )
+            payload["terminal_fractional_settlement"] = (
+                "local_observed_sublot_conversion_v1"
+            )
         return payload
 
     @property
@@ -174,6 +183,12 @@ class CreditTargetStep:
             "settlement_complete": self.settlement_complete,
             "objective_endpoint_valid": self.objective_endpoint_valid,
         }
+        if self.after.policy.binance_order_execution:
+            payload["schema"] = (
+                "local_credit_binance_target_step_v1"
+                if self.weight_decision is None
+                else "local_credit_binance_weight_step_v1"
+            )
         if self.weight_decision is not None:
             payload["weight_decision"] = self.weight_decision.payload()
             payload["peak_equity"] = str(self.peak_equity)
@@ -204,6 +219,14 @@ class CreditTargetSession:
             or type(config) is not CreditTargetSessionConfig
         ):
             raise ValueError("credit target session requires native tape and config")
+        if (
+            type(policy) is CreditEventPolicy
+            and policy.binance_hourly_interest
+            and not policy.binance_order_execution
+        ):
+            raise ValueError(
+                "Binance hourly interest requires explicit borrow/repay path, not target session"
+            )
         if config.terminal_reserve_events >= len(tape.events) - 1:
             raise ValueError("credit target session has no actor window")
         if published_dataset_artifact_digest is not None:
@@ -226,7 +249,7 @@ class CreditTargetSession:
         self._session_digest = content_digest(self.context_payload())
 
     def context_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema": "local_credit_target_session_v1"
             if self._config.risk_config is None
             else "local_credit_weight_session_v1",
@@ -236,6 +259,13 @@ class CreditTargetSession:
             "config": self._config.payload(),
             "published_dataset_artifact_digest": self._published_dataset_artifact_digest,
         }
+        if self._state.policy.binance_order_execution:
+            payload["schema"] = (
+                "local_credit_binance_target_session_v1"
+                if self._config.risk_config is None
+                else "local_credit_binance_weight_session_v1"
+            )
+        return payload
 
     def _require_context(self) -> None:
         if (
@@ -268,6 +298,7 @@ class CreditTargetSession:
             or self._state.account.mark_index != event.index
             or self._state.timestamp_ns != event.timestamp_ns
             or self._state.annual_rates != event.next_annual_rates
+            or self._state.hourly_interest_rates != event.hourly_interest_rates
             or tuple(
                 b.mark_price_quote
                 for b in self._state.account.credit.account.balances[1:]
@@ -409,6 +440,9 @@ class CreditTargetSession:
             self._tape.events[offset + 1],
             expected_event_digest=self._tape.event_digests[offset + 1],
             fill_limits=fill_limits,
+            terminal_fractional_fee_ceiling=self._config.fee_rate_ceiling
+            if terminal and self._config.terminal_fractional_settlement
+            else None,
         )
         after = result.after
         if after.account.order_book.active_orders:

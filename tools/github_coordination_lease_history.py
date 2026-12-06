@@ -248,6 +248,8 @@ def _verify_edge(
     api: GitObjectReadApi,
     before: _HistoryCommit,
     after: _HistoryCommit,
+    *,
+    expected_root_oid: str,
 ) -> RetainedLeaseEpoch | None:
     if after.parent != before.oid:
         raise ValueError("registry history parent edge differs")
@@ -260,6 +262,14 @@ def _verify_edge(
         raise ValueError("registry history edge must change exactly one Task")
     task = changed[0]
     previous, candidate = old.get(task), new[task]
+    from tools.github_coordination_terminal_history import (
+        TERMINAL_PREFIX,
+        _verify_terminal_edge,
+    )
+
+    if after.message.startswith(TERMINAL_PREFIX):
+        _verify_terminal_edge(api, before, after, expected_root_oid=expected_root_oid)
+        return None
     if (
         previous is not None
         and previous.status.lease_epoch != candidate.status.lease_epoch
@@ -340,8 +350,12 @@ def observe_retained_lease_history(
         if commit.parent is None:
             if commit.oid != root or commit.registry.entries:
                 raise ValueError("registry history does not end at pinned empty root")
-            if commit.message.startswith(_PREFIX):
-                raise ValueError("empty registry root cannot contain rollover witness")
+            from tools.github_coordination_terminal_history import TERMINAL_PREFIX
+
+            if commit.message.startswith((_PREFIX, TERMINAL_PREFIX)):
+                raise ValueError(
+                    "empty registry root cannot contain a transition witness"
+                )
             break
         if current == root:
             raise ValueError("pinned registry root has a parent")
@@ -354,7 +368,7 @@ def observe_retained_lease_history(
     retained: list[RetainedLeaseEpoch] = []
     branches: dict[str, str] = {}
     for before, after in zip(chain, chain[1:]):
-        epoch = _verify_edge(api, before, after)
+        epoch = _verify_edge(api, before, after, expected_root_oid=root)
         if epoch is None:
             continue
         branch = epoch.projection.status.lease_branch

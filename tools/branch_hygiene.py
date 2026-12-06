@@ -157,6 +157,10 @@ class GitHubApi:
             payload = self._request_json("GET", suffix, query=query)
             if not isinstance(payload, list):
                 raise RuntimeError(f"GitHub API {suffix} did not return a list")
+            # Allow a final empty sentinel after 100 full pages, but never
+            # accept a partial roster when the bounded inventory is exceeded.
+            if len(payload) > 100 or (page > 100 and payload):
+                raise RuntimeError(f"GitHub API {suffix} pagination budget exceeded")
             items.extend(payload)
             if len(payload) < 100:
                 return items

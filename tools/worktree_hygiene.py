@@ -44,6 +44,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
+# Preserve the existing direct-script entrypoint as well as module execution.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.local_workspace_budget import (
+    BudgetError,
+    read_complete_worktree_roster,
+    require_native_git_repository,
+)
+
 ORIGIN_REF = "origin/main"
 SCOPE_PARTS = (".claude", "worktrees")
 PR_LIST_LIMIT = 200
@@ -118,7 +128,17 @@ class ApplyResult:
 PrHeadsProvider = Callable[[], Sequence[OpenPullRequest]]
 
 
+def _require_native_git_environment() -> None:
+    try:
+        require_native_git_repository()
+    except BudgetError as exc:
+        raise WorktreeHygieneError(str(exc)) from exc
+    if "GIT_INDEX_FILE" in os.environ:
+        raise WorktreeHygieneError("Git index environment overrides are not supported")
+
+
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+    _require_native_git_environment()
     env = dict(os.environ)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
@@ -203,6 +223,7 @@ def parse_worktree_list(text: str, *, nul_terminated: bool = False) -> list[Work
 
 
 def _git_exact_text(cwd: Path, *args: str) -> str:
+    _require_native_git_environment()
     # Text-mode subprocess decoding normalizes CR/CRLF. Path identity
     # requires preserving every byte until explicit record framing.
     try:
@@ -219,6 +240,8 @@ def _git_exact_text(cwd: Path, *args: str) -> str:
         raise WorktreeHygieneError(
             f"git {' '.join(args)} failed: {process.stderr.decode('utf-8', errors='replace').strip()}"
         )
+    if process.stderr:
+        raise WorktreeHygieneError(f"git {' '.join(args)} emitted diagnostics")
     try:
         return process.stdout.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -226,7 +249,14 @@ def _git_exact_text(cwd: Path, *args: str) -> str:
 
 
 def list_worktrees(cwd: Path) -> list[Worktree]:
-    text = _git_exact_text(cwd, "worktree", "list", "--porcelain", "-z")
+    _require_native_git_environment()
+    try:
+        raw = read_complete_worktree_roster(cwd)
+        text = raw.decode("utf-8", errors="strict")
+    except BudgetError as exc:
+        raise WorktreeHygieneError(str(exc)) from exc
+    except UnicodeDecodeError as exc:
+        raise WorktreeHygieneError("Git path output is not valid UTF-8") from exc
     worktrees = parse_worktree_list(text, nul_terminated=True)
     if not worktrees:
         raise WorktreeHygieneError("git reported no worktrees")
@@ -338,8 +368,22 @@ def _is_regenerable(entry: str) -> bool:
 
 
 def _status(worktree: Path) -> _Status:
+    # Native Git status and even non-force worktree removal can omit modified
+    # tracked files marked assume-unchanged or skip-worktree.
+    flags = _git_exact_text(worktree, "ls-files", "-v", "-z")
+    if flags and (
+        not flags.endswith("\0")
+        or any(
+            not row.startswith("H ") or len(row) <= 2 for row in flags[:-1].split("\0")
+        )
+    ):
+        raise WorktreeHygieneError("special index flags or incomplete index roster")
     output = _git_ok(
         worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
         "status",
         "--porcelain",
         "--untracked-files=all",

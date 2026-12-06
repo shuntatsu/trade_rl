@@ -142,6 +142,8 @@ def build_terminal_tx(merged_task, monkeypatch):
                 == "PROJECTION-DISPATCH-INTENT"
             )
             sends.append("projection")
+            if fault["kind"] == "projection_not_applied":
+                raise urllib.error.URLError("synthetic failed projection response")
             wire.comment["body"] = new_body
             wire.comment["updated_at"] = "2026-12-01T14:00:00Z"
             wire.issue["updated_at"] = wire.comment["updated_at"]
@@ -480,3 +482,479 @@ def test_terminal_capacity_with_server_revalidated_reads(merged_task, monkeypatc
             sort_keys=True,
         ),
     )
+
+
+@pytest.mark.parametrize("drift", ["review", "thread", "ci"])
+def test_terminal_writer_review_revoked_after_ref_intent_blocks_cas(
+    terminal_tx, monkeypatch, drift
+):
+    wire, _, args, sends, _, journal, original = terminal_tx
+    old_journal = original.read_bytes()
+    old_refs = wire.git("for-each-ref")
+    old_comment = deepcopy(wire.comment)
+    record = tx._record
+
+    def changed(stream, stage, **fields):
+        record(stream, stage, **fields)
+        if stage == "REF-DISPATCH-INTENT":
+            # Revoke evidence for the writer anchor, not the Task PR.
+            if drift == "review":
+                wire.block_review_pr = wire.impl_pr
+            elif drift == "thread":
+                wire.block_thread_pr = wire.impl_pr
+            else:
+                wire.fail_ci_run = wire.impl_pins["full_run_id"]
+
+    monkeypatch.setattr(tx, "_record", changed)
+    with pytest.raises((ValueError, tx.RolloverReconciliationRequired)):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert sends == []
+    assert wire.git("for-each-ref") == old_refs
+    assert wire.comment == old_comment
+    assert original.read_bytes() == old_journal
+    assert (
+        json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+        == "REF-DISPATCH-INTENT"
+    )
+
+
+def test_terminal_writer_review_revoked_after_projection_material_blocks_patch(
+    terminal_tx, monkeypatch
+):
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, _, args, sends, _, journal, original = terminal_tx
+    old_journal = original.read_bytes()
+    old_comment = deepcopy(wire.comment)
+    material = terminal._material_state
+
+    def changed(*pos, **kw):
+        material(*pos, **kw)
+        if (
+            json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+            == "PROJECTION-DISPATCH-INTENT"
+        ):
+            wire.block_review_pr = wire.impl_pr
+
+    monkeypatch.setattr(terminal, "_material_state", changed)
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert sends == ["refs"]
+    assert wire.refs[REGISTRY_REF.removeprefix("refs/heads/")] == args["candidate_oid"]
+    assert wire.comment == old_comment
+    assert original.read_bytes() == old_journal
+    assert (
+        json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+        == "PROJECTION-DISPATCH-INTENT"
+    )
+
+
+def _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch):
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, _, args, sends, _, journal, _ = terminal_tx
+    material = terminal._material_state
+
+    def interrupted(*pos, **kw):
+        if kw["published"]:
+            raise RuntimeError("fixture interruption after durable terminal PATCH ACK")
+        return material(*pos, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(terminal, "_material_state", interrupted)
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            execute_cooperative_terminal_task(TOKEN, **args)
+    assert sends == ["refs", "projection"]
+    assert (
+        json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+        == "PROJECTION-ACKNOWLEDGED"
+    )
+    assert wire.refs[REGISTRY_REF.removeprefix("refs/heads/")] == args["candidate_oid"]
+
+
+def _terminal_ack_readback_args(terminal_tx, monkeypatch, *, observed_outcome=False):
+    import hashlib
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, _, _, journal, _ = terminal_tx
+    readback_pins = dict(
+        expected_before_oid=args["plan"].before_oid,
+        expected_candidate_oid=args["candidate_oid"],
+        expected_evidence_sha256=args["expected_evidence_sha256"],
+        expected_journal_sha256=hashlib.sha256(journal.read_bytes()).hexdigest(),
+        expected_main_sha=pins["expected_main_sha"],
+    )
+    render = (
+        terminal.render_terminal_observed_outcome_authorization
+        if observed_outcome
+        else terminal.render_terminal_ack_readback_authorization
+    )
+    body = render(**readback_pins)
+    old_approval = deepcopy(wire.approval)
+    new_id = wire.approval_id + 1
+    new_approval = dict(old_approval, id=new_id, body=body)
+    if getattr(wire, "approvals", None) is not None:
+        wire.approvals = [*wire.approvals, old_approval]
+        if getattr(wire, "scaled", False):
+            wire.parent_count += 1
+        else:
+            wire.parent_issue["comments"] += 1
+        wire.approval_id = new_id
+        wire.approval = new_approval
+    else:
+        response = wire.response
+
+        def with_new_approval(path, query):
+            suffix = path.removeprefix(f"/repos/{REPOSITORY}/")
+            if suffix == "issues/1057/comments":
+                return [deepcopy(old_approval), deepcopy(new_approval)]
+            if suffix == f"issues/comments/{new_id}":
+                return deepcopy(new_approval)
+            return response(path, query)
+
+        monkeypatch.setattr(wire, "response", with_new_approval)
+        wire.parent_issue["comments"] += 1
+    return dict(
+        **readback_pins,
+        owner_comment_id=new_id,
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        record=True,
+    ), new_approval
+
+
+def test_terminal_ack_readback_resolves_only_exact_durable_ack(
+    terminal_tx, monkeypatch
+):
+    import os
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, sends, _, journal, original = terminal_tx
+    _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch)
+    before_files = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+
+    def guard():
+        directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+        try:
+            terminal._require_no_unresolved_terminal(directory)
+            tx._require_no_prior_intent(
+                directory,
+                f"rollover-{args['candidate_oid']}.jsonl",
+                schema="cooperative_expired_rollover_intent_v1",
+            )
+        finally:
+            os.close(directory)
+
+    with pytest.raises(ValueError, match="unresolved terminal journal"):
+        guard()
+    recovery_args, approval = _terminal_ack_readback_args(terminal_tx, monkeypatch)
+    for invalid in (
+        {"record": False},
+        {"expected_journal_sha256": "f" * 64},
+        {"expected_main_sha": "a" * 40},
+        {"owner_comment_id": args["owner_comment_id"]},
+    ):
+        with pytest.raises(ValueError):
+            terminal.record_acknowledged_terminal_readback(
+                TOKEN, **(recovery_args | invalid)
+            )
+    old_body = approval["body"]
+    approval["body"] += " revoked"
+    with pytest.raises(ValueError):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    approval["body"] = old_body
+    assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == before_files
+    with pytest.raises(ValueError, match="exact terminal projection dispatch intent"):
+        terminal.record_observed_terminal_outcome(TOKEN, **recovery_args)
+    receipt = terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    assert receipt["terminal_ack_readback_verified"] is True
+    assert receipt["remote_writes"] is receipt["retry_authorized"] is False
+    assert (
+        receipt["worker_execution_authorized"]
+        is receipt["parent_acceptance_established"]
+        is False
+    )
+    assert (
+        receipt["original_journal_sha256"] == recovery_args["expected_journal_sha256"]
+    )
+    readback = journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
+    assert readback.is_file()
+    assert {
+        name: (journal.parent / name).read_bytes() for name in before_files
+    } == before_files
+    assert wire.git("for-each-ref") == refs and wire.comment == comment
+    assert sends == ["refs", "projection"]
+    guard()
+    with pytest.raises(FileExistsError):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    with pytest.raises(FileExistsError):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    observed = inspect_cooperative_terminal_task(
+        TOKEN,
+        expected_before_oid=args["plan"].before_oid,
+        expected_candidate_oid=args["candidate_oid"],
+        expected_evidence_sha256=args["expected_evidence_sha256"],
+        expected_main_sha=pins["expected_main_sha"],
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+    )
+    assert observed["journal_stage"] == "PROJECTION-ACKNOWLEDGED"
+    assert observed["terminal_ack_readback_recorded"] is True
+    assert observed["retry_authorized"] is False
+    verified_bytes = readback.read_bytes()
+    rows = [json.loads(line) for line in verified_bytes.splitlines()]
+    assert [row["stage"] for row in rows] == ["READBACK-PREPARED", "READBACK-VERIFIED"]
+    readback.write_bytes(tx._canonical_record(rows[0]) + b"\n")
+    with pytest.raises(ValueError, match="not durably verified"):
+        guard()
+    assert rows[1]["receipt"]["verified_at_us"] >= rows[0]["proposal"]["verified_at_us"]
+    rows[-1]["receipt"]["original_journal_sha256"] = "e" * 64
+    readback.write_bytes(b"".join(tx._canonical_record(row) + b"\n" for row in rows))
+    with pytest.raises(ValueError, match="receipt differs"):
+        guard()
+    readback.write_bytes(verified_bytes)
+    guard()
+    # An orphaned receipt is never a substitute for its original journal.
+    moved = journal.with_suffix(".fixture-held")
+    journal.rename(moved)
+    try:
+        with pytest.raises(ValueError, match="lacks exact original journal"):
+            guard()
+    finally:
+        moved.rename(journal)
+    guard()
+    assert sends == ["refs", "projection"]
+    assert original.read_bytes() == before_files[original.name]
+
+
+def test_terminal_ack_loss_is_not_a_durable_ack_for_local_resolution(
+    terminal_tx, monkeypatch
+):
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, _, args, sends, fault, journal, original = terminal_tx
+    fault["kind"] = "projection_ack_loss"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert (
+        json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+        == "PROJECTION-DISPATCH-INTENT"
+    )
+    before_files = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+    recovery_args, _ = _terminal_ack_readback_args(terminal_tx, monkeypatch)
+    with pytest.raises(ValueError, match="exact durable terminal projection ACK"):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == before_files
+    assert wire.git("for-each-ref") == refs and wire.comment == comment
+    assert sends == ["refs", "projection"]
+
+
+@pytest.mark.parametrize(
+    "local_fault", ["interrupted", "approval_revoked", "inventory_drift"]
+)
+def test_terminal_ack_readback_refuses_material_or_writer_review_drift(
+    terminal_tx, monkeypatch, local_fault
+):
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, _, args, sends, _, journal, _ = terminal_tx
+    _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch)
+    before_files = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    recovery_args, approval = _terminal_ack_readback_args(terminal_tx, monkeypatch)
+    complete_comment = deepcopy(wire.comment)
+    wire.block_review_pr = wire.impl_pr
+    with pytest.raises(ValueError, match="exact-head review"):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    wire.block_review_pr = None
+    wire.comment["body"] = wire.plan.new_comment_body
+    with pytest.raises(ValueError):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    wire.comment = complete_comment
+    assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == before_files
+    assert wire.git("for-each-ref") == refs
+    assert sends == ["refs", "projection"]
+
+    import os
+
+    original_record = tx._record
+
+    def interrupted_local_record(stream, stage, **fields):
+        original_record(stream, stage, **fields)
+        if stage == "READBACK-PREPARED":
+            if local_fault == "interrupted":
+                raise RuntimeError("fixture local readback interrupted")
+            if local_fault == "approval_revoked":
+                approval["body"] += " revoked after durable PREPARED"
+            else:
+                # A new unrelated ref is a different material inventory.
+                wire.refs["fixture/unrelated-after-readback-prepared"] = wire.main
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx, "_record", interrupted_local_record)
+        error = RuntimeError if local_fault == "interrupted" else ValueError
+        message = (
+            "fixture local readback interrupted"
+            if local_fault == "interrupted"
+            else (
+                "owner acceptance"
+                if local_fault == "approval_revoked"
+                else "inventory differs beyond authorized change"
+            )
+        )
+        with pytest.raises(error, match=message):
+            terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    readback = journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
+    assert json.loads(readback.read_bytes())["stage"] == "READBACK-PREPARED"
+    directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+    try:
+        with pytest.raises(ValueError, match="not durably verified"):
+            terminal._require_no_unresolved_terminal(directory)
+    finally:
+        os.close(directory)
+    with pytest.raises(FileExistsError):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+    assert {
+        name: (journal.parent / name).read_bytes() for name in before_files
+    } == before_files
+    if local_fault == "inventory_drift":
+        assert wire.refs.pop("fixture/unrelated-after-readback-prepared") == wire.main
+    assert wire.git("for-each-ref") == refs and wire.comment == complete_comment
+    assert sends == ["refs", "projection"]
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_terminal_lost_projection_ack_observed_outcome_is_not_ack_or_replay(
+    terminal_tx, monkeypatch, applied
+):
+    import os
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, sends, fault, journal, _ = terminal_tx
+    fault["kind"] = "projection_ack_loss" if applied else "projection_not_applied"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert (
+        json.loads(journal.read_bytes().splitlines()[-1])["stage"]
+        == "PROJECTION-DISPATCH-INTENT"
+    )
+    assert sends == ["refs", "projection"]
+    before_files = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+    recovery_args, approval = _terminal_ack_readback_args(
+        terminal_tx, monkeypatch, observed_outcome=True
+    )
+
+    def guard():
+        directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+        try:
+            tx._require_no_prior_intent(
+                directory,
+                f"rollover-{args['candidate_oid']}.jsonl",
+                schema="cooperative_expired_rollover_intent_v1",
+            )
+        finally:
+            os.close(directory)
+
+    def observe():
+        return inspect_cooperative_terminal_task(
+            TOKEN,
+            expected_before_oid=args["plan"].before_oid,
+            expected_candidate_oid=args["candidate_oid"],
+            expected_evidence_sha256=args["expected_evidence_sha256"],
+            expected_main_sha=pins["expected_main_sha"],
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+        )
+
+    with pytest.raises(ValueError, match="unresolved terminal journal"):
+        guard()
+    assert observe()["state"] == (
+        "AFTER_OBSERVED_UNATTRIBUTED"
+        if applied
+        else "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+    )
+    readback = journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
+    with pytest.raises(ValueError, match="exact durable terminal projection ACK"):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery_args)
+
+    if not applied:
+        with pytest.raises(ValueError, match="projection or registry image differs"):
+            terminal.record_observed_terminal_outcome(TOKEN, **recovery_args)
+        assert not readback.exists()
+        with pytest.raises(ValueError, match="unresolved terminal journal"):
+            guard()
+    else:
+        old_body = approval["body"]
+        approval["body"] = terminal.render_terminal_ack_readback_authorization(
+            **{
+                key: value
+                for key, value in recovery_args.items()
+                if key.startswith("expected_")
+            }
+        )
+        with pytest.raises(ValueError, match="owner acceptance"):
+            terminal.record_observed_terminal_outcome(TOKEN, **recovery_args)
+        approval["body"] = old_body
+        assert not readback.exists()
+        receipt = terminal.record_observed_terminal_outcome(TOKEN, **recovery_args)
+        assert receipt["schema"] == "cooperative_terminal_observed_outcome_v1"
+        assert receipt["terminal_outcome_readback_verified"] is True
+        assert (
+            receipt["terminal_ack_readback_verified"]
+            is receipt["write_attribution_verified"]
+            is receipt["projection_ack_observed"]
+            is receipt["remote_writes"]
+            is receipt["retry_authorized"]
+            is receipt["parent_acceptance_established"]
+            is False
+        )
+        assert (
+            receipt["manifest"]["original_journal_stage"]
+            == "PROJECTION-DISPATCH-INTENT"
+        )
+        assert receipt["manifest"]["observed_state"] == "AFTER_OBSERVED_UNATTRIBUTED"
+        assert (
+            receipt["original_journal_sha256"]
+            == recovery_args["expected_journal_sha256"]
+        )
+        guard()
+        observed = observe()
+        assert observed["terminal_outcome_readback_recorded"] is True
+        assert observed["terminal_ack_readback_recorded"] is False
+        assert observed["journal_stage"] == "PROJECTION-DISPATCH-INTENT"
+        assert observed["write_attribution_verified"] is False
+        with pytest.raises(FileExistsError):
+            terminal.record_observed_terminal_outcome(TOKEN, **recovery_args)
+        with pytest.raises(FileExistsError):
+            execute_cooperative_terminal_task(TOKEN, **args)
+        # A later contradictory remote image cannot inherit this local proof.
+        wire.comment["body"] = wire.plan.new_comment_body
+        wire.comment["updated_at"] = "2026-12-01T13:00:00Z"
+        # The exact former projection may also have a differing roster digest;
+        # either way the inspection must not report an accepted after image.
+        assert observe()["state"] == "CONFLICTING_TERMINAL_JOURNAL_HOLD"
+        wire.comment = comment
+        raw = readback.read_bytes()
+        rows = [json.loads(line) for line in raw.splitlines()]
+        rows[-1]["receipt"]["terminal_ack_readback_verified"] = True
+        readback.write_bytes(
+            b"".join(tx._canonical_record(row) + b"\n" for row in rows)
+        )
+        with pytest.raises(ValueError, match="receipt differs"):
+            guard()
+        readback.write_bytes(raw)
+        guard()
+    assert {
+        name: (journal.parent / name).read_bytes() for name in before_files
+    } == before_files
+    assert wire.git("for-each-ref") == refs and wire.comment == comment
+    assert sends == ["refs", "projection"]

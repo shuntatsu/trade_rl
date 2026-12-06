@@ -77,6 +77,25 @@ _OWNER_STATEMENT = (
     "new leases, worker execution, parent Issue closure, deletion, economic execution, retry or rollback."
 )
 _NAME = re.compile(r"terminal-([0-9a-f]{40})\.jsonl")
+_READBACK_NAME = re.compile(r"terminal-readback-([0-9a-f]{40})\.jsonl")
+_READBACK_STAGES = ("READBACK-PREPARED", "READBACK-VERIFIED")
+_ACK_STAGE = "PROJECTION-ACKNOWLEDGED"
+_OUTCOME_STAGE = "PROJECTION-DISPATCH-INTENT"
+_OUTCOME_STATEMENT = (
+    "I authorize only a separate local record of the exact terminal after image "
+    "following an uncertain projection dispatch. I accept the observed "
+    "registry and projection outcome, the original intent and current reviewed "
+    "implementation; other writers remain quiescent. No projection acknowledgement "
+    "or write attribution is established. This does not authorize a remote write, "
+    "retry, rollback, new lease, worker execution, parent Issue closure or cleanup."
+)
+_READBACK_STATEMENT = (
+    "I authorize only a separate local readback record for the exact durable "
+    "terminal projection acknowledgement. I accept the original terminal "
+    "intent and current reviewed implementation; other writers remain "
+    "quiescent. This does not authorize a remote write, retry, rollback, "
+    "new lease, worker execution, parent Issue closure or cleanup."
+)
 _FLAGS = {
     "worker_execution_authorized": False,
     "parent_acceptance_established": False,
@@ -320,12 +339,283 @@ def _read_terminal_journal(
     return rows, digest
 
 
-def _require_no_unresolved_terminal(directory: int) -> None:
-    """Shared rollover-directory guard; never infer that an intent is absent."""
-    for name in sorted(os.listdir(directory)):
-        if name.startswith("terminal-") and name.endswith(".jsonl"):
-            rows, _ = _read_terminal_journal(directory, name)
-            if rows[-1]["stage"] != "VERIFIED":
+def _terminal_readback_name(before: str) -> str:
+    return f"terminal-readback-{_sha(before, 'terminal readback before')}.jsonl"
+
+
+def _ack_manifest(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+) -> dict[str, Any]:
+    before = _sha(expected_before_oid, "terminal readback before")
+    after = _sha(expected_candidate_oid, "terminal readback candidate")
+    if before == after:
+        raise ValueError("terminal readback candidate differs")
+    return {
+        "schema": "cooperative_terminal_ack_readback_authorization_v1",
+        "repository": REPOSITORY,
+        "before_oid": before,
+        "candidate_oid": after,
+        "original_terminal_evidence_sha256": core._digest_pin(
+            expected_evidence_sha256, "terminal original owner evidence"
+        ),
+        "original_journal_sha256": core._digest_pin(
+            expected_journal_sha256, "terminal original journal"
+        ),
+        "main_sha": _sha(expected_main_sha, "terminal readback main"),
+        "owner_statement": _READBACK_STATEMENT,
+    }
+
+
+def _outcome_manifest(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+) -> dict[str, Any]:
+    return {
+        **_ack_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+        ),
+        "schema": "cooperative_terminal_observed_outcome_authorization_v1",
+        "original_journal_stage": _OUTCOME_STAGE,
+        "observed_state": "AFTER_OBSERVED_UNATTRIBUTED",
+        "owner_statement": _OUTCOME_STATEMENT,
+    }
+
+
+def _readback_body(manifest: dict[str, Any]) -> str:
+    raw = tx._canonical_record(manifest)
+    if manifest["schema"] == "cooperative_terminal_ack_readback_authorization_v1":
+        marker, statement = (
+            "cooperative-terminal-ack-readback-authorization-v1",
+            _READBACK_STATEMENT,
+        )
+    elif manifest["schema"] == "cooperative_terminal_observed_outcome_authorization_v1":
+        marker, statement = (
+            "cooperative-terminal-observed-outcome-authorization-v1",
+            _OUTCOME_STATEMENT,
+        )
+    else:
+        raise ValueError("terminal readback authorization schema differs")
+    return (
+        f"<!-- {marker} -->\n"
+        + statement
+        + "\n\nEvidence SHA256: "
+        + _hash(raw)
+        + "\n\n"
+        + raw.decode()
+    )
+
+
+def render_terminal_ack_readback_authorization(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+) -> str:
+    """Render proposed authorization for local ACK readback only, not a grant."""
+    return _readback_body(
+        _ack_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+        )
+    )
+
+
+def render_terminal_observed_outcome_authorization(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+) -> str:
+    """Render a proposed outcome-only authorization, not an ACK or a grant."""
+    return _readback_body(
+        _outcome_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+        )
+    )
+
+
+def _readback_manifest_from_original(
+    original: tuple[list[dict[str, Any]], str], *, observed_outcome: bool
+) -> dict[str, Any]:
+    rows, digest = original
+    expected_stage = _OUTCOME_STAGE if observed_outcome else _ACK_STAGE
+    if rows[-1]["stage"] != expected_stage:
+        if observed_outcome:
+            raise ValueError(
+                "outcome readback requires exact terminal projection dispatch intent"
+            )
+        raise ValueError("readback requires exact durable terminal projection ACK")
+    intent = rows[0]["intent"]
+    render = _outcome_manifest if observed_outcome else _ack_manifest
+    return render(
+        expected_before_oid=intent["before_oid"],
+        expected_candidate_oid=intent["candidate_oid"],
+        expected_evidence_sha256=intent["evidence_sha256"],
+        expected_journal_sha256=digest,
+        expected_main_sha=intent["manifest"]["main_sha"],
+    )
+
+
+def _ack_rollover(
+    directory: int, intent: dict[str, Any], owner_comment_id: int
+) -> tuple[list[dict[str, Any]], str, tuple[int, ...]]:
+    _, obs = _witness(intent["history_message"])
+    original = tx._read_journal(
+        directory,
+        f"rollover-{obs['rollover_before_oid']}.jsonl",
+        expected=None,
+        schema=core._SCHEMA,
+    )
+    old_owner = core._positive(
+        original[0][0]["intent"]["owner_authorization"]["owner_comment_id"],
+        "terminal original rollover owner",
+    )
+    if (
+        original[1] != obs["rollover_journal_sha256"]
+        or original[0][-1]["stage"] != "VERIFIED"
+        or intent["owner_comment_id"] == old_owner
+        or owner_comment_id in (intent["owner_comment_id"], old_owner)
+    ):
+        raise ValueError(
+            "terminal ACK readback requires preserved rollover and distinct owner approval"
+        )
+    return original
+
+
+def _readback_receipt(
+    directory: int,
+    original: tuple[list[dict[str, Any]], str],
+    owner_comment_id: object,
+    verified_at_us: object,
+) -> dict[str, Any]:
+    # Determine the receipt kind from the original immutable journal, never
+    # from a caller-supplied flag or a potentially altered receipt.
+    observed_outcome = original[0][-1]["stage"] == _OUTCOME_STAGE
+    manifest = _readback_manifest_from_original(
+        original, observed_outcome=observed_outcome
+    )
+    comment = core._positive(owner_comment_id, "terminal ACK readback owner")
+    _ack_rollover(directory, original[0][0]["intent"], comment)
+    when = core._positive(verified_at_us, "terminal ACK readback time")
+    if when < original[0][-1]["observed_at_us"]:
+        raise ValueError("terminal ACK readback clock regressed")
+    return {
+        **_FLAGS,
+        "schema": (
+            "cooperative_terminal_observed_outcome_v1"
+            if observed_outcome
+            else "cooperative_terminal_ack_readback_v1"
+        ),
+        "terminal_ack_readback_verified": not observed_outcome,
+        **(
+            {
+                "terminal_outcome_readback_verified": True,
+                "write_attribution_verified": False,
+                "projection_ack_observed": False,
+            }
+            if observed_outcome
+            else {}
+        ),
+        "remote_writes": False,
+        "original_journal_sha256": original[1],
+        "manifest": manifest,
+        "evidence_sha256": _hash(tx._canonical_record(manifest)),
+        "owner_comment_id": comment,
+        "verified_at_us": when,
+    }
+
+
+def _read_terminal_readback(
+    directory: int, original: tuple[list[dict[str, Any]], str]
+) -> tuple[dict[str, Any], str]:
+    intent = original[0][0]["intent"]
+    name = _terminal_readback_name(intent["before_oid"])
+    rows, digest = _read_projection_journal(directory, name, stages=_READBACK_STAGES)
+    if len(rows) != len(_READBACK_STAGES):
+        raise ValueError("terminal ACK readback is not durably verified")
+    first = core._mapping(
+        rows[0], {"stage", "proposal"}, "terminal ACK readback PREPARED row"
+    )
+    last = core._mapping(
+        rows[1], {"stage", "receipt"}, "terminal ACK readback VERIFIED row"
+    )
+    proposal = _object(first["proposal"], "terminal ACK readback proposal")
+    receipt = _object(last["receipt"], "terminal ACK readback receipt")
+    expected = _readback_receipt(
+        directory,
+        original,
+        receipt.get("owner_comment_id"),
+        receipt.get("verified_at_us"),
+    )
+    expected_proposal = _readback_receipt(
+        directory,
+        original,
+        expected["owner_comment_id"],
+        proposal.get("verified_at_us"),
+    )
+    if (
+        expected["verified_at_us"] < expected_proposal["verified_at_us"]
+        or tx._canonical_record(first)
+        != tx._canonical_record(
+            {"stage": "READBACK-PREPARED", "proposal": expected_proposal}
+        )
+        or tx._canonical_record(last)
+        != tx._canonical_record({"stage": "READBACK-VERIFIED", "receipt": expected})
+    ):
+        raise ValueError("terminal ACK readback receipt differs")
+    return expected, digest
+
+
+def _require_no_unresolved_terminal(
+    directory: int, *, pending_readback: tuple[str, str] | None = None
+) -> None:
+    """Only a validated paired readback discharges the corresponding local hold."""
+    names = set(os.listdir(directory))
+    for name in sorted(names):
+        if not (name.startswith("terminal-") and name.endswith(".jsonl")):
+            continue
+        readback = _READBACK_NAME.fullmatch(name)
+        if readback is not None:
+            if f"terminal-{readback.group(1)}.jsonl" not in names:
+                raise ValueError("terminal readback lacks exact original journal")
+            continue
+        original = _read_terminal_journal(directory, name)
+        rows, _ = original
+        stage = rows[-1]["stage"]
+        receipt = _terminal_readback_name(rows[0]["intent"]["before_oid"])
+        if receipt in names:
+            _read_terminal_readback(directory, original)
+        elif stage != "VERIFIED":
+            # Only the local readback function uses this exact exemption
+            # while holding the exclusive lock; normal writers never do.
+            if stage not in (_ACK_STAGE, _OUTCOME_STAGE) or pending_readback != (
+                name,
+                stage,
+            ):
                 raise ValueError("unresolved terminal journal; inspect without retry")
 
 
@@ -509,6 +799,7 @@ class _TerminalDispatchApi(_WriterApi):
                 or not self._implementation_observed
             ):
                 raise ValueError("terminal CAS not enabled")
+            self.require_terminal_implementation()
             self.require_refs(preview, after=False)
             self.require_approval()
             check()
@@ -545,6 +836,7 @@ class _TerminalDispatchApi(_WriterApi):
                 or not self._implementation_observed
             ):
                 raise ValueError("terminal projection not enabled")
+            self.require_terminal_implementation()
             self.require_refs(preview, after=True)
             self.require_approval()
             check()
@@ -881,7 +1173,6 @@ def execute_cooperative_terminal_task(
                 check()
                 record("REF-VERIFIED")
                 record("PROJECTION-DISPATCH-INTENT")
-                api.require_terminal_implementation()
                 _material_state(
                     token,
                     api,
@@ -922,6 +1213,277 @@ def execute_cooperative_terminal_task(
             "owner_authorization_observed": True,
             **_FLAGS,
         }
+    finally:
+        os.close(directory)
+
+
+class _TerminalAckReadApi(_TerminalDispatchApi):
+    """Same exact material/review reader; terminal write routes are disabled."""
+
+    def _exchange(self, method: str, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        # Never use the terminal mutation dispatcher for a local readback.
+        return _WriterApi._exchange(self, method, url, body)
+
+
+def record_acknowledged_terminal_readback(
+    token: str,
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, Any]:
+    """Resolve only a durable PATCH ACK by fresh readback; no remote writes."""
+    return _record_terminal_readback(
+        token,
+        manifest=_ack_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+        ),
+        owner_comment_id=owner_comment_id,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        record=record,
+        observed_outcome=False,
+    )
+
+
+def record_observed_terminal_outcome(
+    token: str,
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, Any]:
+    """Accept an exact observed after image, without inferring the missing ACK."""
+    return _record_terminal_readback(
+        token,
+        manifest=_outcome_manifest(
+            expected_before_oid=expected_before_oid,
+            expected_candidate_oid=expected_candidate_oid,
+            expected_evidence_sha256=expected_evidence_sha256,
+            expected_journal_sha256=expected_journal_sha256,
+            expected_main_sha=expected_main_sha,
+        ),
+        owner_comment_id=owner_comment_id,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        record=record,
+        observed_outcome=True,
+    )
+
+
+def _record_terminal_readback(
+    token: str,
+    *,
+    manifest: dict[str, Any],
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    record: bool,
+    observed_outcome: bool,
+) -> dict[str, Any]:
+    """Read-only remote reconciliation with a separate exclusive local record.
+
+    Only the exact approved main and material after image are supported.
+    Registry-only states, unrelated stages and changed material remain HOLD.
+    Original terminal and rollover journals are immutable.
+    """
+    if record is not True or type(source_repository) is not type(Path()):
+        raise ValueError(
+            "terminal readback requires explicit local record and native source"
+        )
+    comment = core._positive(owner_comment_id, "terminal ACK readback owner")
+    before, candidate = manifest["before_oid"], manifest["candidate_oid"]
+    name = f"terminal-{before}.jsonl"
+    readback = _terminal_readback_name(before)
+    directory = _open_journal_directory(journal_directory, exclusive=True)
+    try:
+        identity = tx._directory_identity(os.fstat(directory))
+        if readback in os.listdir(directory):
+            raise FileExistsError(
+                "terminal ACK readback exists; inspect without overwrite"
+            )
+        preserved = _preserved_files(directory, exclude=readback)
+        first = _read_terminal_journal(directory, name)
+        if tx._canonical_record(
+            _readback_manifest_from_original(first, observed_outcome=observed_outcome)
+        ) != tx._canonical_record(manifest):
+            raise ValueError("terminal ACK readback pins differ from exact durable ACK")
+        intent = first[0][0]["intent"]
+        original = _ack_rollover(directory, intent, comment)
+        _, obs = _witness(intent["history_message"])
+        api = _TerminalAckReadApi(token, intent=intent, source=source_repository)
+        approval = _WriterApi(
+            token,
+            task_id=obs["task_id"],
+            epoch=obs["epoch"] - 1,
+            candidate_oid=before,
+            source_repository=source_repository,
+            owner_comment_id=comment,
+            authorization_body=_readback_body(manifest),
+            enabled=False,
+        )
+        api.require_approval()
+        approval.require_owner_acceptance(comment, _readback_body(manifest))
+        api.require_terminal_implementation()
+        reader = _reader(api)
+        old = _read_commit(api, reader, repository=REPOSITORY, oid=before)
+        new = _read_commit(api, reader, repository=REPOSITORY, oid=candidate)
+        plan = _verify_terminal_edge(
+            api, old, new, expected_root_oid=obs["registry_root_oid"]
+        )
+        if tx._canonical_record(
+            _intent(
+                plan.history_message,
+                candidate,
+                intent["manifest"]["implementation"],
+                intent["owner_comment_id"],
+            )
+        ) != tx._canonical_record(intent):
+            raise ValueError("terminal ACK readback immutable intent differs")
+        preview, _ = core._reconstruct_recovery_intent(
+            api,
+            original[0][0]["intent"],
+            before=obs["rollover_before_oid"],
+            candidate=before,
+            digest=obs["rollover_evidence_sha256"],
+        )
+
+        from tools.github_coordination_partial_reconciliation import (
+            _verify_prior_resolution,
+        )
+
+        snapshot = replace(
+            tx._snapshot(preview, before, after=True),
+            ref_oid=candidate,
+            registry=plan.after_registry,
+            registry_digest=plan.after_registry.digest(),
+        )
+        # Reuse the existing prior-rollover validator. The one exact ACK being
+        # resolved is exempt only from its local journal blocker, not from
+        # source/material/ref/owner checks. No normal writer uses this option.
+        resolved = tx._require_no_prior_intent(
+            directory,
+            f"rollover-{candidate}.jsonl",
+            schema=core._SCHEMA,
+            verify_resolved_prior=lambda fd, filename, old_journal: (
+                _verify_prior_resolution(
+                    api,
+                    snapshot,
+                    plan.registry_root_oid,
+                    manifest["main_sha"],
+                    fd,
+                    filename,
+                    old_journal,
+                )
+            ),
+            pending_terminal_readback=(name, first[0][-1]["stage"]),
+        )
+        minimum = first[0][-1]["observed_at_us"]
+
+        def clock() -> int:
+            nonlocal minimum
+            now = _utc_us(tx._clock())
+            if type(now) is not int or now < minimum:
+                raise ValueError("terminal ACK readback clock regressed")
+            minimum = now
+            return now
+
+        def check() -> None:
+            if (
+                tx._directory_identity(os.fstat(directory)) != identity
+                or tx._directory_identity(journal_directory.lstat()) != identity
+                or _preserved_files(directory, exclude=readback) != preserved
+                or _read_terminal_journal(directory, name, expected=intent) != first
+                or _ack_rollover(directory, intent, comment) != original
+            ):
+                raise ValueError("terminal ACK readback journal or directory changed")
+            tx._require_resolved_prior_unchanged(
+                directory, resolved, schema=core._SCHEMA
+            )
+            clock()
+
+        check()
+        _material_state(
+            token,
+            api,
+            preview,
+            plan,
+            candidate=candidate,
+            source=source_repository,
+            published=True,
+        )
+        check()
+        proposal = _readback_receipt(directory, first, comment, clock())
+        fd = os.open(
+            readback,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(fd, "wb") as log:
+            tx._record(log, "READBACK-PREPARED", proposal=proposal)
+            os.fsync(directory)
+            # Check all material again after PREPARED, not just the
+            # affected projection/ref image and review receipt.
+            _material_state(
+                token,
+                api,
+                preview,
+                plan,
+                candidate=candidate,
+                source=source_repository,
+                published=True,
+            )
+            api.require_terminal_implementation()
+            api.require_approval()
+            approval.require_owner_acceptance(comment, _readback_body(manifest))
+            image = inspect_terminal_registry_candidate(
+                token,
+                plan,
+                candidate_oid=candidate,
+                expected_main_sha=manifest["main_sha"],
+                source_repository=source_repository,
+            )
+            if image["state"] != "AFTER_OBSERVED_UNATTRIBUTED":
+                raise ValueError("terminal ACK readback after image differs")
+            api.require_refs(preview, after=True)
+            check()
+            prepared, _ = _read_projection_journal(
+                directory, readback, stages=_READBACK_STAGES
+            )
+            if tx._file_identity(os.fstat(log.fileno())) != tx._file_identity(
+                os.stat(readback, dir_fd=directory, follow_symlinks=False)
+            ) or tx._canonical_record({"rows": prepared}) != tx._canonical_record(
+                {"rows": [{"stage": "READBACK-PREPARED", "proposal": proposal}]}
+            ):
+                raise ValueError("terminal ACK readback prepared record differs")
+            # A completed record follows all material, approval and PREPARED
+            # durability checks. An incomplete local record remains a blocker.
+            receipt = _readback_receipt(directory, first, comment, clock())
+            tx._record(log, "READBACK-VERIFIED", receipt=receipt)
+            if tx._file_identity(os.fstat(log.fileno())) != tx._file_identity(
+                os.stat(readback, dir_fd=directory, follow_symlinks=False)
+            ) or tx._canonical_record(
+                _read_terminal_readback(directory, first)[0]
+            ) != tx._canonical_record(receipt):
+                raise ValueError("terminal ACK readback durable receipt differs")
+        return receipt
     finally:
         os.close(directory)
 
@@ -1000,6 +1562,12 @@ def inspect_cooperative_terminal_task(
             source_repository=source_repository,
         )
         stage = first[0][-1]["stage"]
+        readback_name = _terminal_readback_name(before_oid)
+        readback = (
+            _read_terminal_readback(directory, first)
+            if readback_name in os.listdir(directory)
+            else None
+        )
         states = {
             "PREPARED": {"BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED"},
             "REF-DISPATCH-INTENT": {
@@ -1016,7 +1584,9 @@ def inspect_cooperative_terminal_task(
             "VERIFIED": {"AFTER_OBSERVED_UNATTRIBUTED"},
         }
         observed = result["state"]
-        if observed not in states[stage]:
+        if observed not in states[stage] or (
+            readback is not None and observed != "AFTER_OBSERVED_UNATTRIBUTED"
+        ):
             result = {
                 **result,
                 "observed_image_state": observed,
@@ -1037,6 +1607,13 @@ def inspect_cooperative_terminal_task(
             "before_oid": before_oid,
             "candidate_oid": candidate,
             "proposal_reconstructed_from_journal": True,
+            "terminal_ack_readback_recorded": (
+                readback is not None and readback[0]["terminal_ack_readback_verified"]
+            ),
+            "terminal_outcome_readback_recorded": (
+                readback is not None
+                and readback[0].get("terminal_outcome_readback_verified") is True
+            ),
             **_FLAGS,
         }
     finally:
@@ -1047,4 +1624,8 @@ __all__ = [
     "render_terminal_owner_authorization",
     "execute_cooperative_terminal_task",
     "inspect_cooperative_terminal_task",
+    "render_terminal_ack_readback_authorization",
+    "record_acknowledged_terminal_readback",
+    "render_terminal_observed_outcome_authorization",
+    "record_observed_terminal_outcome",
 ]

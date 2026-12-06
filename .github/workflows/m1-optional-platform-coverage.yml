@@ -9,6 +9,7 @@ on:
       - tests/architecture/test_worktree_windows_coverage.py
       - tests/tools/test_worktree_hygiene.py
       - tools/worktree_hygiene.py
+      - tools/local_workspace_budget.py
       - tests/tools/tier_d_nonrl/test_process_containment.py
       - tools/tier_d_nonrl/tier_d_process_containment.py
       - tests/tools/tier_d_nonrl/test_task18_recovery_native.py
@@ -66,6 +67,7 @@ on:
       - tests/architecture/test_worktree_windows_coverage.py
       - tests/tools/test_worktree_hygiene.py
       - tools/worktree_hygiene.py
+      - tools/local_workspace_budget.py
       - tests/tools/tier_d_nonrl/test_process_containment.py
       - tools/tier_d_nonrl/tier_d_process_containment.py
       - tests/tools/tier_d_nonrl/test_task18_recovery_native.py

@@ -23,7 +23,11 @@ from tests.tools.test_github_coordination_terminal_observation import finish_tas
 from tests.tools.test_github_coordination_terminal_observation import (
     merged_task as merged_task,
 )
-from tests.tools.test_github_coordination_terminal_transaction import build_terminal_tx
+from tests.tools.test_github_coordination_terminal_transaction import (
+    _interrupt_after_terminal_projection_ack,
+    _terminal_ack_readback_args,
+    build_terminal_tx,
+)
 from tools.github_coordination_cooperative_bootstrap import REGISTRY_REF
 from tools.github_coordination_production_workflow_history import (
     production_conditional_reads,
@@ -31,11 +35,14 @@ from tools.github_coordination_production_workflow_history import (
 from tools.github_coordination_terminal_transaction import (
     execute_cooperative_terminal_task,
     inspect_cooperative_terminal_task,
+    record_acknowledged_terminal_readback,
+    record_observed_terminal_outcome,
 )
 
 
+@pytest.mark.parametrize("terminal_mode", ["normal", "durable-ack", "lost-ack"])
 def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, terminal_mode
 ):
     instances = []
     original = scaled.ScaledWire
@@ -47,12 +54,18 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
 
     monkeypatch.setattr(scaled, "ScaledWire", CaptureWire)
     with production_conditional_reads(TOKEN):
-        scaled.test_epoch3_capacity_at_observed_roster(tmp_path, monkeypatch, True)
+        scaled.test_epoch3_capacity_at_observed_roster(
+            tmp_path, monkeypatch, True, archive_prepared=True
+        )
     assert len(instances) == 1
     wire = instances[0]
     directory = tmp_path / "journal"
     original_files = {p.name: p.read_bytes() for p in directory.iterdir()}
-    assert len(original_files) == 4
+    assert len(original_files) == 5
+    assert (
+        sum(name.startswith("abandoned-prepared-rollover-") for name in original_files)
+        == 1
+    )
     assert any(
         name.startswith("projection-readback-rollover-") for name in original_files
     )
@@ -97,11 +110,19 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
     )
     wire.stage = "terminal_prepare"
     with production_conditional_reads(TOKEN) as stats:
-        _, pins, args, sends, _, journal, _ = build_terminal_tx(
-            merged_task, monkeypatch
-        )
+        terminal_tx = build_terminal_tx(merged_task, monkeypatch)
+        _, pins, args, sends, fault, journal, _ = terminal_tx
         wire.stage = "terminal_execute"
-        result = execute_cooperative_terminal_task(TOKEN, **args)
+        if terminal_mode == "durable-ack":
+            _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch)
+        elif terminal_mode == "lost-ack":
+            from tools import github_coordination_rollover_transaction as tx
+
+            fault["kind"] = "projection_ack_loss"
+            with pytest.raises(tx.RolloverReconciliationRequired):
+                execute_cooperative_terminal_task(TOKEN, **args)
+        else:
+            result = execute_cooperative_terminal_task(TOKEN, **args)
         assert stats.not_modified == sum(not_modified.values())
     assert sum(charged.values()) < 4500
     assert all(
@@ -120,7 +141,55 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
         flush=True,
     )
     assert sends == ["refs", "projection"]
-    assert result["registry_persisted"] is result["projection_published"] is True
+    if terminal_mode != "normal":
+        # Both readbacks require a separate authenticated local owner decision
+        # and conditional-read session. No second CAS or PATCH may be sent.
+        original_terminal = journal.read_bytes()
+        before_recovery = wire.git("for-each-ref")
+        old_charged = sum(charged.values())
+        wire.stage = "terminal_ack_readback"
+        lost_ack = terminal_mode == "lost-ack"
+        recovery_args, _ = _terminal_ack_readback_args(
+            terminal_tx, monkeypatch, observed_outcome=lost_ack
+        )
+        recover = (
+            record_observed_terminal_outcome
+            if lost_ack
+            else record_acknowledged_terminal_readback
+        )
+        with production_conditional_reads(TOKEN):
+            result = recover(TOKEN, **recovery_args)
+        assert result["terminal_ack_readback_verified"] is (not lost_ack)
+        if lost_ack:
+            assert result["terminal_outcome_readback_verified"] is True
+            assert (
+                result["projection_ack_observed"]
+                is result["write_attribution_verified"]
+                is False
+            )
+        assert result["remote_writes"] is False
+        assert sum(charged.values()) - old_charged < 4500
+        assert not_modified["terminal_ack_readback"] > 0
+        print(
+            "TERMINAL_ACK_READBACK_CAPACITY",
+            json.dumps(
+                {
+                    "requests": total["terminal_ack_readback"],
+                    "simulated_primary_rest_charges": charged["terminal_ack_readback"],
+                    "server_304": not_modified["terminal_ack_readback"],
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        assert wire.git("for-each-ref") == before_recovery
+        assert journal.read_bytes() == original_terminal
+        assert sends == ["refs", "projection"]
+        assert (
+            journal.parent / f"terminal-readback-{args['plan'].before_oid}.jsonl"
+        ).is_file()
+    else:
+        assert result["registry_persisted"] is result["projection_published"] is True
     assert (
         result["parent_acceptance_established"]
         is result["worker_execution_authorized"]
@@ -134,7 +203,12 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
     assert all(
         (directory / name).read_bytes() == raw for name, raw in original_files.items()
     )
-    assert json.loads(journal.read_bytes().splitlines()[-1])["stage"] == "VERIFIED"
+    expected_stage = {
+        "normal": "VERIFIED",
+        "durable-ack": "PROJECTION-ACKNOWLEDGED",
+        "lost-ack": "PROJECTION-DISPATCH-INTENT",
+    }[terminal_mode]
+    assert json.loads(journal.read_bytes().splitlines()[-1])["stage"] == expected_stage
     before = wire.git("for-each-ref")
     raw = journal.read_bytes()
     result = inspect_cooperative_terminal_task(
@@ -147,9 +221,11 @@ def test_epoch3_terminal_after_ack_readback_and_new_owner_comment(
         journal_directory=directory,
     )
     assert (
-        result["journal_stage"] == "VERIFIED"
+        result["journal_stage"] == expected_stage
         and result["state"] == "AFTER_OBSERVED_UNATTRIBUTED"
     )
+    assert result["terminal_ack_readback_recorded"] is (terminal_mode == "durable-ack")
+    assert result["terminal_outcome_readback_recorded"] is (terminal_mode == "lost-ack")
     assert result["retry_authorized"] is False
     assert wire.git("for-each-ref") == before and journal.read_bytes() == raw
     assert sends == ["refs", "projection"]

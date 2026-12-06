@@ -1320,3 +1320,60 @@ def test_delete_transport_requires_canonical_api_origin(monkeypatch, url):
     with pytest.raises(ValueError, match="exact GitHub API"):
         api.delete_branches_with_leases((BranchInfo("fix/fixture", "1" * 40, False),))
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "state"), [("branches", None), ("pulls", "open"), ("pulls", "closed")]
+)
+@pytest.mark.parametrize("count", [9999, 10000, 10001, 10100])
+def test_branch_inventory_page_budget(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, state: str | None, count: int
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="synthetic", api_url="https://api.github.com"
+    )
+    seen = []
+
+    def request(method: str, path: str, *, query: dict[str, str]) -> list[int]:
+        assert method == "GET" and path == suffix
+        assert query.get("state") == state and query["per_page"] == "100"
+        page = int(query["page"])
+        seen.append(page)
+        start = (page - 1) * 100
+        return list(range(start, min(start + 100, count)))
+
+    monkeypatch.setattr(api, "_request_json", request)
+    if count > 10000:
+        with pytest.raises(RuntimeError, match="pagination budget"):
+            api._list_pages(suffix, state=state)
+        assert seen == list(range(1, 102))
+    else:
+        assert api._list_pages(suffix, state=state) == list(range(count))
+        assert seen == list(range(1, count // 100 + 2))
+
+
+@pytest.mark.parametrize(
+    ("suffix", "state"), [("branches", None), ("pulls", "open"), ("pulls", "closed")]
+)
+def test_branch_inventory_rejects_oversized_page(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, state: str | None
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="owner/repo", token="synthetic", api_url="https://api.github.com"
+    )
+    seen = []
+
+    def request(method: str, path: str, *, query: dict[str, str]) -> list[int]:
+        assert method == "GET" and path == suffix and query.get("state") == state
+        page = int(query["page"])
+        seen.append(page)
+        return list(range(101)) if page == 1 else []
+
+    monkeypatch.setattr(api, "_request_json", request)
+    with pytest.raises(RuntimeError, match="pagination budget"):
+        api._list_pages(suffix, state=state)
+    assert seen == [1]

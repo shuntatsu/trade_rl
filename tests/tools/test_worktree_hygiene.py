@@ -1423,3 +1423,115 @@ def test_idle_window_is_rechecked_after_plan(
     else:
         assert result.outcome == "removed"
         assert not env.exists(wt)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits control characters in paths")
+@pytest.mark.parametrize("name", ["line\nbreak", "carriage\rreturn", "crlf\r\nname"])
+def test_registered_worktree_control_character_path(env: Env, name: str) -> None:
+    env.scope.mkdir(parents=True)
+    path = env.scope / name
+    git(env.repo, "worktree", "add", "--detach", str(path), "main")
+    raw = subprocess.run(
+        ["git", "worktree", "list", "--porcelain", "-z"],
+        cwd=env.repo,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert b"worktree " + os.fsencode(path) + b"\0" in raw.split(b"\0\0")[1] + b"\0"
+    registered = wh.list_worktrees(env.repo)
+    assert {item.path for item in registered} == {env.repo, path}
+    assert len(registered) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits control characters in paths")
+@pytest.mark.parametrize(
+    "name", ["line\nbreak", "carriage\rreturn", "crlf\r\nname", "trailing \n"]
+)
+def test_current_special_path_is_protected(env: Env, name: str) -> None:
+    env.scope.mkdir(parents=True)
+    path = env.scope / name
+    git(env.repo, "worktree", "add", "--detach", str(path), "main")
+    env.age(path)
+    assert wh.current_toplevel(path) == path
+    assert env.run("--apply", "--min-idle-hours", "0", cwd=path) == 0
+    assert path.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits control characters in paths")
+@pytest.mark.parametrize(
+    "name", ["line\nbreak", "carriage\rreturn", "crlf\r\nname", "trailing \n"]
+)
+def test_special_path_operation_marker_is_protected(env: Env, name: str) -> None:
+    env.scope.mkdir(parents=True)
+    path = env.scope / name
+    git(env.repo, "worktree", "add", "--detach", str(path), "main")
+    raw = subprocess.run(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=path,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert raw.endswith(b"\n")
+    gitdir = Path(os.fsdecode(raw[:-1]))
+    assert gitdir.is_dir()
+    (gitdir / "MERGE_HEAD").write_text(git(path, "rev-parse", "HEAD") + "\n")
+    assert wh._operation_in_progress(path) == "MERGE_HEAD"
+    env.age(path)
+    assert env.run("--apply", "--min-idle-hours", "0") == 0
+    assert path.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits control characters in paths")
+@pytest.mark.parametrize("name", ["line\nbreak", "carriage\rreturn", "crlf\r\nname"])
+def test_gitdir_parent_control_character_path(env: Env, name: str) -> None:
+    repo = env.root / name
+    git(env.root, "init", "-q", str(repo))
+    gitdir = repo / ".git"
+    (gitdir / "MERGE_HEAD").write_text("marker\n")
+    assert wh._operation_in_progress(repo) == "MERGE_HEAD"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits literal backslash in paths")
+def test_missing_nested_registration_under_backslash_parent_kept(env: Env) -> None:
+    env.scope.mkdir(parents=True)
+    parent = env.scope / "parent\\"
+    git(env.repo, "worktree", "add", "--detach", str(parent), "main")
+    child = parent / "child"
+    git(env.repo, "worktree", "add", "--detach", str(child), "main")
+    shutil.rmtree(child)
+    assert child in {item.path for item in wh.list_worktrees(env.repo)}
+    env.age(parent)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    decision = next(d for d in decisions if d.worktree.path == parent)
+    assert decision.reason == "contains-nested-worktree"
+    assert not wh.apply_removals(env.repo, decisions)
+    assert parent.is_dir()
+    assert child in {item.path for item in wh.list_worktrees(env.repo)}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permits literal backslash in paths")
+def test_backslash_parent_does_not_capture_sibling_registration(env: Env) -> None:
+    env.scope.mkdir(parents=True)
+    parent = env.scope / "parent\\"
+    git(env.repo, "worktree", "add", "--detach", str(parent), "main")
+    sibling = env.scope / "parent" / "child"
+    git(env.repo, "worktree", "add", "--detach", str(sibling), "main")
+    git(env.repo, "worktree", "lock", str(sibling))
+    env.age(parent)
+    decisions = wh.plan_worktrees(
+        env.repo,
+        env.repo,
+        open_pulls=[],
+        origin_main_sha=wh.resolve_origin_main(env.repo),
+    )
+    decision = next(d for d in decisions if d.worktree.path == parent)
+    assert decision.action == wh.REMOVABLE
+    (result,) = wh.apply_removals(env.repo, decisions)
+    assert result.outcome == "removed"
+    assert not parent.exists()
+    assert sibling.is_dir()

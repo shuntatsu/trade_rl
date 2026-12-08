@@ -22,7 +22,10 @@ from tools.github_coordination_cooperative_bootstrap import (
 )
 from tools.github_coordination_lease_history import _read_commit
 from tools.github_coordination_terminal_history import _native_json, _reader
-from tools.github_coordination_terminal_observation import _TerminalReadApi
+from tools.github_coordination_terminal_observation import (
+    _observe_refreshed_integration,
+    _TerminalReadApi,
+)
 from tools.github_lease_reconciliation import _inspect_visible_registry, _sha
 
 
@@ -36,6 +39,7 @@ def observe_terminal_repair_refresh(
     expected_main_sha: str,
     source_repository: Path,
     journal_directory: Path,
+    refresh_integration_evidence: bool = False,
 ) -> dict[str, Any]:
     """Bind fresh read-only evidence before any original projection intent.
 
@@ -45,8 +49,13 @@ def observe_terminal_repair_refresh(
     the complete current visible inventory twice instead of treating drift
     as authorized by the old digest. Current reviewed writer implementation,
     fresh owner acceptance and a dedicated durable repair path remain
-    separate requirements. No remote writes or new journal records.
+    separate requirements. Explicit refresh_integration_evidence=True
+    separately binds current semantic Task-gate evidence, preserving the
+    original raw digest rather than pretending it was reconstructed.
+    No remote writes or new journal records.
     """
+    if type(refresh_integration_evidence) is not bool:
+        raise ValueError("terminal integration refresh requires native boolean")
     if type(source_repository) is not type(Path()):
         raise ValueError("terminal refresh requires native source repository")
     before = _sha(expected_before_oid, "terminal refresh before")
@@ -182,34 +191,48 @@ def observe_terminal_repair_refresh(
 
         # Verify the actual historical task integration gate, independent of
         # any future current-writer review. Never transplant its runtime pin.
-        reader = _TerminalReadApi(
-            token,
-            task_id=obs["task_id"],
-            epoch=obs["epoch"] - 1,
-            candidate_oid=before,
-            source_repository=source_repository,
-            implementation=obs["merge_evidence"],
-        )
-        chain, integrated = core._implementation_review_chain(obs["merge_evidence"])
-        reader.begin_integration_observation()
-        reader._require_reviewed_merge(chain[0], previous=status.base_sha)
-        reader._ci_run(
-            integrated,
-            head=obs["merge_sha"],
-            branch="main",
-            event="push",
-            required={f"Lean Core tests ({i}/8)" for i in range(8)}
-            | {
-                "Lean Core",
-                "PPO Runtime",
-                "Market Store PostgreSQL",
-                "Fast Push",
-                "Main Integrated Software Verification",
-            },
-        )
-        integration = reader.finish_integration_observation()
-        if integration != obs["integration_evidence_sha256"]:
-            raise ValueError("terminal refresh historical integration evidence differs")
+        if refresh_integration_evidence:
+            refreshed_integration = _observe_refreshed_integration(
+                token,
+                observation=obs,
+                before_oid=before,
+                source_repository=source_repository,
+            )
+            # The old raw-response hash is immutable historical evidence, not
+            # a claim that its unrecoverable raw payload matches today's API.
+            integration = obs["integration_evidence_sha256"]
+        else:
+            refreshed_integration = None
+            reader = _TerminalReadApi(
+                token,
+                task_id=obs["task_id"],
+                epoch=obs["epoch"] - 1,
+                candidate_oid=before,
+                source_repository=source_repository,
+                implementation=obs["merge_evidence"],
+            )
+            chain, integrated = core._implementation_review_chain(obs["merge_evidence"])
+            reader.begin_integration_observation()
+            reader._require_reviewed_merge(chain[0], previous=status.base_sha)
+            reader._ci_run(
+                integrated,
+                head=obs["merge_sha"],
+                branch="main",
+                event="push",
+                required={f"Lean Core tests ({i}/8)" for i in range(8)}
+                | {
+                    "Lean Core",
+                    "PPO Runtime",
+                    "Market Store PostgreSQL",
+                    "Fast Push",
+                    "Main Integrated Software Verification",
+                },
+            )
+            integration = reader.finish_integration_observation()
+            if integration != obs["integration_evidence_sha256"]:
+                raise ValueError(
+                    "terminal refresh historical integration evidence differs"
+                )
         api.require_approval()
         if tx._canonical_record(inventory()) != tx._canonical_record(first_inventory):
             raise ValueError(
@@ -220,6 +243,19 @@ def observe_terminal_repair_refresh(
                 "terminal refresh affected history changed during observation"
             )
         api.require_approval()
+        if (
+            refreshed_integration is not None
+            and _observe_refreshed_integration(
+                token,
+                observation=obs,
+                before_oid=before,
+                source_repository=source_repository,
+            )
+            != refreshed_integration
+        ):
+            raise ValueError(
+                "refreshed integration evidence changed during observation"
+            )
         if image() != first_image:
             raise ValueError("terminal refresh image changed during observation")
         check_journals()
@@ -229,7 +265,11 @@ def observe_terminal_repair_refresh(
             if row["name"] == registry_branch:
                 row["sha"] = before
         binding = {
-            "schema": "terminal_repair_fresh_material_observation_v1",
+            "schema": (
+                "terminal_repair_fresh_material_observation_v2"
+                if refresh_integration_evidence
+                else "terminal_repair_fresh_material_observation_v1"
+            ),
             "repository": REPOSITORY,
             "state": first_image["state"],
             "before_oid": before,
@@ -255,6 +295,11 @@ def observe_terminal_repair_refresh(
             "historical_pr_sha256": historical_pr,
             "workflow_history_sha256": workflow,
             "integration_evidence_sha256": integration,
+            **(
+                {"refreshed_integration_evidence_sha256": refreshed_integration}
+                if refreshed_integration is not None
+                else {}
+            ),
             "fresh_inventory_observed": True,
             "current_implementation_reviewed": False,
             "fresh_owner_acceptance_established": False,

@@ -63,6 +63,7 @@ from tools.github_coordination_terminal_history import (
 )
 from tools.github_coordination_terminal_observation import (
     _merge_time,
+    _observe_refreshed_integration,
     _observe_terminal_task,
     _TerminalReadApi,
 )
@@ -110,6 +111,9 @@ _REPAIR_STATEMENT = (
 )
 _FRESH_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_authorization_v2"
 _FRESH_READBACK_SCHEMA = "cooperative_terminal_repair_readback_authorization_v2"
+_REBOUND_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_authorization_v3"
+_REBOUND_READBACK_SCHEMA = "cooperative_terminal_repair_readback_authorization_v3"
+_REFRESHED_REPAIR_SCHEMAS = (_FRESH_REPAIR_SCHEMA, _REBOUND_REPAIR_SCHEMA)
 _FRESH_REPAIR_STATEMENT = (
     "I authorize exactly one first terminal projection PATCH under the newly "
     "bound visible inventory and current reviewed implementation. I accept "
@@ -125,6 +129,12 @@ _FRESH_READBACK_STATEMENT = (
     "implementation; other writers remain quiescent. Missing ACK and write "
     "attribution are not established. This does not authorize remote writes, "
     "retry, rollback, new lease, worker execution, parent Issue closure or cleanup."
+)
+_REBOUND_EVIDENCE_STATEMENT = (
+    " I retain the original raw historical integration digest as immutable "
+    "evidence, not a claim of reconstructing its old HTTP response. I accept "
+    "the separately revalidated exact Task PR, review/thread and CI attempt/job "
+    "evidence bound by the new semantic digest. No substantive gate is waived."
 )
 _OUTCOME_STATEMENT = (
     "I authorize only a separate local record of the exact terminal after image "
@@ -504,7 +514,14 @@ def _fresh_repair_manifest(
     fresh_inventory_sha256: str,
     preserved_journals_sha256: str,
     implementation: dict[str, Any],
+    original_integration_evidence_sha256: str | None = None,
+    refreshed_integration_evidence_sha256: str | None = None,
 ) -> dict[str, Any]:
+    if (original_integration_evidence_sha256 is None) != (
+        refreshed_integration_evidence_sha256 is None
+    ):
+        raise ValueError("refreshed integration digest pair required")
+    rebound = original_integration_evidence_sha256 is not None
     base = _projection_repair_manifest(
         expected_before_oid=expected_before_oid,
         expected_candidate_oid=expected_candidate_oid,
@@ -519,7 +536,7 @@ def _fresh_repair_manifest(
         raise ValueError("refreshed repair implementation must end at current main")
     return {
         **base,
-        "schema": _FRESH_REPAIR_SCHEMA,
+        "schema": _REBOUND_REPAIR_SCHEMA if rebound else _FRESH_REPAIR_SCHEMA,
         "historical_main_sha": _sha(historical_main_sha, "historical terminal main"),
         "fresh_inventory_sha256": core._digest_pin(
             fresh_inventory_sha256, "refreshed repair inventory"
@@ -528,7 +545,25 @@ def _fresh_repair_manifest(
             preserved_journals_sha256, "refreshed repair preserved journals"
         ),
         "implementation": deepcopy(implementation),
-        "owner_statement": _FRESH_REPAIR_STATEMENT,
+        **(
+            {
+                "original_integration_evidence_sha256": core._digest_pin(
+                    original_integration_evidence_sha256,
+                    "original historical integration",
+                ),
+                "refreshed_integration_evidence_sha256": core._digest_pin(
+                    refreshed_integration_evidence_sha256,
+                    "refreshed historical integration",
+                ),
+            }
+            if rebound
+            else {}
+        ),
+        "owner_statement": (
+            _FRESH_REPAIR_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
+            if rebound
+            else _FRESH_REPAIR_STATEMENT
+        ),
     }
 
 
@@ -585,11 +620,22 @@ def _fresh_manifest_from_observation(
     observation: dict[str, Any], implementation: dict[str, Any]
 ) -> dict[str, Any]:
     _native_json(observation)
+    rebound = (
+        type(observation) is dict
+        and observation.get("schema") == "terminal_repair_fresh_material_observation_v2"
+    )
     core._mapping(
-        observation, _FRESH_OBSERVATION_FIELDS, "refreshed repair observation"
+        observation,
+        _FRESH_OBSERVATION_FIELDS
+        | ({"refreshed_integration_evidence_sha256"} if rebound else set()),
+        "refreshed repair observation",
     )
     if (
-        observation.get("schema") != "terminal_repair_fresh_material_observation_v1"
+        observation.get("schema")
+        not in (
+            "terminal_repair_fresh_material_observation_v1",
+            "terminal_repair_fresh_material_observation_v2",
+        )
         or observation.get("repository") != REPOSITORY
         or observation.get("state") != "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
         or observation.get("fresh_inventory_observed") is not True
@@ -631,6 +677,20 @@ def _fresh_manifest_from_observation(
         fresh_inventory_sha256=observation["fresh_inventory_sha256"],
         preserved_journals_sha256=observation["preserved_journals_sha256"],
         implementation=implementation,
+        **(
+            {
+                "original_integration_evidence_sha256": core._digest_pin(
+                    observation["integration_evidence_sha256"],
+                    "original integration evidence",
+                ),
+                "refreshed_integration_evidence_sha256": core._digest_pin(
+                    observation["refreshed_integration_evidence_sha256"],
+                    "refreshed integration evidence",
+                ),
+            }
+            if rebound
+            else {}
+        ),
     )
 
 
@@ -643,7 +703,22 @@ def render_refreshed_terminal_projection_repair_authorization(
 
 def _validated_fresh_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     _native_json(manifest)
-    core._mapping(manifest, _FRESH_REPAIR_FIELDS, "refreshed repair manifest")
+    rebound = (
+        type(manifest) is dict and manifest.get("schema") == _REBOUND_REPAIR_SCHEMA
+    )
+    core._mapping(
+        manifest,
+        _FRESH_REPAIR_FIELDS
+        | (
+            {
+                "original_integration_evidence_sha256",
+                "refreshed_integration_evidence_sha256",
+            }
+            if rebound
+            else set()
+        ),
+        "refreshed repair manifest",
+    )
     expected = _fresh_repair_manifest(
         expected_before_oid=manifest["before_oid"],
         expected_candidate_oid=manifest["candidate_oid"],
@@ -655,6 +730,20 @@ def _validated_fresh_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         fresh_inventory_sha256=manifest["fresh_inventory_sha256"],
         preserved_journals_sha256=manifest["preserved_journals_sha256"],
         implementation=manifest["implementation"],
+        **(
+            {
+                "original_integration_evidence_sha256": core._digest_pin(
+                    manifest["original_integration_evidence_sha256"],
+                    "original integration evidence",
+                ),
+                "refreshed_integration_evidence_sha256": core._digest_pin(
+                    manifest["refreshed_integration_evidence_sha256"],
+                    "refreshed integration evidence",
+                ),
+            }
+            if rebound
+            else {}
+        ),
     )
     if tx._canonical_record(expected) != tx._canonical_record(manifest):
         raise ValueError("refreshed repair authorization differs")
@@ -679,6 +768,13 @@ def _fresh_manifest_from_original(
         )
     ):
         raise ValueError("refreshed repair manifest differs from original journal")
+    if validated["schema"] == _REBOUND_REPAIR_SCHEMA:
+        _, obs = _witness(original[0][0]["intent"]["history_message"])
+        if (
+            validated["original_integration_evidence_sha256"]
+            != obs["integration_evidence_sha256"]
+        ):
+            raise ValueError("refreshed repair original integration digest differs")
     return validated
 
 
@@ -690,21 +786,26 @@ def _fresh_repair_readback_manifest(
 ) -> dict[str, Any]:
     if (
         type(manifest) is not dict
-        or manifest.get("schema") != _FRESH_REPAIR_SCHEMA
+        or manifest.get("schema") not in _REFRESHED_REPAIR_SCHEMAS
         or type(expected_repair_stage) is not str
         or expected_repair_stage not in _REPAIR_STAGES[1:3]
     ):
         raise ValueError("refreshed readback requires an interrupted refreshed repair")
     expected = _validated_fresh_manifest(manifest)
+    rebound = expected["schema"] == _REBOUND_REPAIR_SCHEMA
     return {
         **expected,
-        "schema": _FRESH_READBACK_SCHEMA,
+        "schema": _REBOUND_READBACK_SCHEMA if rebound else _FRESH_READBACK_SCHEMA,
         "repair_journal_sha256": core._digest_pin(
             expected_repair_sha256, "refreshed repair journal"
         ),
         "repair_journal_stage": expected_repair_stage,
         "observed_state": "AFTER_OBSERVED_UNATTRIBUTED",
-        "owner_statement": _FRESH_READBACK_STATEMENT,
+        "owner_statement": (
+            _FRESH_READBACK_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
+            if rebound
+            else _FRESH_READBACK_STATEMENT
+        ),
     }
 
 
@@ -824,6 +925,16 @@ def _readback_body(manifest: dict[str, Any]) -> str:
         marker, statement = (
             "cooperative-terminal-repair-readback-authorization-v2",
             _FRESH_READBACK_STATEMENT,
+        )
+    elif manifest["schema"] == _REBOUND_REPAIR_SCHEMA:
+        marker, statement = (
+            "cooperative-terminal-projection-repair-authorization-v3",
+            _FRESH_REPAIR_STATEMENT + _REBOUND_EVIDENCE_STATEMENT,
+        )
+    elif manifest["schema"] == _REBOUND_READBACK_SCHEMA:
+        marker, statement = (
+            "cooperative-terminal-repair-readback-authorization-v3",
+            _FRESH_READBACK_STATEMENT + _REBOUND_EVIDENCE_STATEMENT,
         )
     else:
         raise ValueError("terminal readback authorization schema differs")
@@ -1022,7 +1133,9 @@ def _repair_stage_row(
         row["receipt"] = {
             **_FLAGS,
             "schema": (
-                "cooperative_terminal_projection_repair_v2"
+                "cooperative_terminal_projection_repair_v3"
+                if manifest["schema"] == _REBOUND_REPAIR_SCHEMA
+                else "cooperative_terminal_projection_repair_v2"
                 if manifest["schema"] == _FRESH_REPAIR_SCHEMA
                 else "cooperative_terminal_projection_repair_v1"
             ),
@@ -1057,7 +1170,7 @@ def _read_terminal_repair(
         original,
         intent.get("owner_comment_id"),
         refreshed_manifest=manifest
-        if manifest.get("schema") == _FRESH_REPAIR_SCHEMA
+        if manifest.get("schema") in _REFRESHED_REPAIR_SCHEMAS
         else None,
     )
     minimum = original[0][-1]["observed_at_us"]
@@ -1081,7 +1194,7 @@ def _repair_readback_manifest_from_journals(
 ) -> dict[str, Any]:
     intent = original[0][0]["intent"]
     repair_manifest = repair[0][0]["intent"]["manifest"]
-    if repair_manifest.get("schema") == _FRESH_REPAIR_SCHEMA:
+    if repair_manifest.get("schema") in _REFRESHED_REPAIR_SCHEMAS:
         return _fresh_repair_readback_manifest(
             _fresh_manifest_from_original(original, repair_manifest),
             expected_repair_sha256=repair[1],
@@ -1117,7 +1230,9 @@ def _repair_readback_receipt(
     return {
         **_FLAGS,
         "schema": (
-            "cooperative_terminal_repair_readback_v2"
+            "cooperative_terminal_repair_readback_v3"
+            if manifest["schema"] == _REBOUND_READBACK_SCHEMA
+            else "cooperative_terminal_repair_readback_v2"
             if manifest["schema"] == _FRESH_READBACK_SCHEMA
             else "cooperative_terminal_repair_readback_v1"
         ),
@@ -1671,33 +1786,50 @@ def _material_state(
         raise ValueError("terminal after PR or workflow history differs")
 
     # Recheck the actual gate responses, not merely the status of a run ID.
-    reader = _TerminalReadApi(
-        token,
-        task_id=obs["task_id"],
-        epoch=obs["epoch"] - 1,
-        candidate_oid=plan.before_oid,
-        source_repository=source,
-        implementation=obs["merge_evidence"],
-    )
-    chain, integrated = core._implementation_review_chain(obs["merge_evidence"])
-    reader.begin_integration_observation()
-    reader._require_reviewed_merge(chain[0], previous=status.base_sha)
-    reader._ci_run(
-        integrated,
-        head=obs["merge_sha"],
-        branch="main",
-        event="push",
-        required={f"Lean Core tests ({i}/8)" for i in range(8)}
-        | {
-            "Lean Core",
-            "PPO Runtime",
-            "Market Store PostgreSQL",
-            "Fast Push",
-            "Main Integrated Software Verification",
-        },
-    )
-    if reader.finish_integration_observation() != obs["integration_evidence_sha256"]:
-        raise ValueError("terminal after integration evidence differs")
+    if refreshed is not None and refreshed["schema"] == _REBOUND_REPAIR_SCHEMA:
+        if (
+            refreshed["original_integration_evidence_sha256"]
+            != obs["integration_evidence_sha256"]
+            or _observe_refreshed_integration(
+                token,
+                observation=obs,
+                before_oid=plan.before_oid,
+                source_repository=source,
+            )
+            != refreshed["refreshed_integration_evidence_sha256"]
+        ):
+            raise ValueError("terminal refreshed integration evidence differs")
+    else:
+        reader = _TerminalReadApi(
+            token,
+            task_id=obs["task_id"],
+            epoch=obs["epoch"] - 1,
+            candidate_oid=plan.before_oid,
+            source_repository=source,
+            implementation=obs["merge_evidence"],
+        )
+        chain, integrated = core._implementation_review_chain(obs["merge_evidence"])
+        reader.begin_integration_observation()
+        reader._require_reviewed_merge(chain[0], previous=status.base_sha)
+        reader._ci_run(
+            integrated,
+            head=obs["merge_sha"],
+            branch="main",
+            event="push",
+            required={f"Lean Core tests ({i}/8)" for i in range(8)}
+            | {
+                "Lean Core",
+                "PPO Runtime",
+                "Market Store PostgreSQL",
+                "Fast Push",
+                "Main Integrated Software Verification",
+            },
+        )
+        if (
+            reader.finish_integration_observation()
+            != obs["integration_evidence_sha256"]
+        ):
+            raise ValueError("terminal after integration evidence differs")
     api.require_approval()
     images()
 
@@ -2022,7 +2154,7 @@ class _TerminalProjectionRepairApi(_TerminalAckReadApi):
             intent=intent,
             source=source,
             refreshed_manifest=manifest
-            if manifest["schema"] == _FRESH_REPAIR_SCHEMA
+            if manifest["schema"] in _REFRESHED_REPAIR_SCHEMAS
             else None,
         )
         self._repair_intent = json.loads(tx._canonical_record(repair_intent))
@@ -2427,13 +2559,13 @@ def _record_terminal_readback(
         )
         refreshed_manifest = (
             _fresh_manifest_from_original(first, manifest)
-            if repair and manifest["schema"] == _FRESH_REPAIR_SCHEMA
+            if repair and manifest["schema"] in _REFRESHED_REPAIR_SCHEMAS
             else _fresh_manifest_from_original(
                 first, repair_record[0][0]["intent"]["manifest"]
             )
             if repair_record is not None
             and repair_record[0][0]["intent"]["manifest"]["schema"]
-            == _FRESH_REPAIR_SCHEMA
+            in _REFRESHED_REPAIR_SCHEMAS
             else None
         )
         expected_manifest = (

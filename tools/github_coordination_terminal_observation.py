@@ -102,6 +102,209 @@ class _TerminalReadApi(_WriterApi):
         return result
 
 
+def _semantic_integration_material(route: object, value: object) -> object:
+    """Only gate-relevant evidence; never freeze unrelated repository statistics.
+
+    This is a new digest domain, not a reconstruction of the historical raw
+    HTTP digest. Keep review bodies, attempt identity, all job outcomes and the
+    exact selected GraphQL review-thread response. The actual gate still
+    validates the original full authenticated responses.
+    """
+    from tools.github_coordination_cooperative_rollover_http import _READ_REVIEW_THREADS
+
+    def pick(raw: object, fields: tuple[str, ...]) -> dict[str, Any]:
+        row = _object(raw, "semantic integration row")
+        return {key: row[key] for key in fields if key in row}
+
+    def repo(raw: object) -> dict[str, Any]:
+        return pick(raw, ("id", "node_id", "full_name"))
+
+    def user(raw: object) -> dict[str, Any] | None:
+        return None if raw is None else pick(raw, ("id",))
+
+    if type(route) is not list:
+        raise ValueError("semantic integration route differs")
+    if len(route) == 2 and route[0] == _READ_REVIEW_THREADS:
+        return value
+    if len(route) != 3 or route[0] != "GET" or type(route[1]) is not str:
+        raise ValueError("semantic integration route differs")
+    path = route[1]
+    if re.fullmatch(r"pulls/[1-9][0-9]*", path):
+        row = _object(value, "semantic integration PR")
+        result = pick(
+            row,
+            (
+                "id",
+                "node_id",
+                "number",
+                "state",
+                "merged",
+                "draft",
+                "merge_commit_sha",
+                "merged_at",
+                "closed_at",
+                "updated_at",
+            ),
+        )
+        result["user"] = user(row.get("user"))
+        for name in ("base", "head"):
+            side = _object(row.get(name), "semantic integration PR side")
+            result[name] = {
+                **pick(side, ("ref", "sha")),
+                "repo": repo(side.get("repo")),
+            }
+        return result
+    if re.fullmatch(r"pulls/[1-9][0-9]*/reviews", path):
+        if type(value) is not list:
+            raise ValueError("semantic integration review roster differs")
+        return [
+            {
+                **pick(row, ("id", "commit_id", "state", "body", "submitted_at")),
+                "user": user(_object(row, "semantic integration review").get("user")),
+            }
+            for row in value
+        ]
+    if re.fullmatch(r"actions/runs/[1-9][0-9]*", path):
+        row = _object(value, "semantic integration CI")
+        return {
+            **pick(
+                row,
+                (
+                    "id",
+                    "node_id",
+                    "run_attempt",
+                    "workflow_id",
+                    "name",
+                    "path",
+                    "event",
+                    "head_branch",
+                    "head_sha",
+                    "status",
+                    "conclusion",
+                    "created_at",
+                    "run_started_at",
+                    "updated_at",
+                ),
+            ),
+            **{key: repo(row.get(key)) for key in ("repository", "head_repository")},
+        }
+    if re.fullmatch(r"actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*/jobs", path):
+        row = _object(value, "semantic integration jobs")
+        jobs = row.get("jobs")
+        if type(jobs) is not list:
+            raise ValueError("semantic integration job roster differs")
+        return {
+            "total_count": row.get("total_count"),
+            "jobs": [
+                pick(
+                    job,
+                    (
+                        "id",
+                        "run_id",
+                        "run_attempt",
+                        "head_branch",
+                        "head_sha",
+                        "name",
+                        "status",
+                        "conclusion",
+                        "started_at",
+                        "completed_at",
+                    ),
+                )
+                for job in jobs
+            ],
+        }
+    raise ValueError("semantic integration route differs")
+
+
+class _TerminalSemanticReadApi(_TerminalReadApi):
+    """Separate semantic capture for explicitly refreshed historical evidence."""
+
+    def _record_read(self, route: object, value: object) -> None:
+        if self._capture is not None:
+            super()._record_read(
+                route,
+                {
+                    "schema": "terminal_integration_semantic_evidence_v1",
+                    "material": _semantic_integration_material(route, value),
+                },
+            )
+
+
+def _observe_refreshed_integration(
+    token: str,
+    *,
+    observation: dict[str, Any],
+    before_oid: str,
+    source_repository: Path,
+) -> str:
+    """Re-run the actual exact historical Task gate using a new evidence domain.
+
+    The immutable terminal candidate reconstruction validates the original
+    lease window and historical source. Also compare the live PR merge time,
+    base and head to that witness, before and after the complete gate.
+    """
+    obs = observation
+    previous = _object(obs["previous_status"], "terminal prior status")
+    chain, integrated = core._implementation_review_chain(obs["merge_evidence"])
+    if len(chain) != 1:
+        raise ValueError("refreshed historical integration requires one Task PR")
+    pin = chain[0]
+    if (
+        pin["pr_number"] != obs["pr_number"]
+        or pin["pr_head_sha"] != previous["head_sha"]
+        or pin["merge_sha"] != obs["merge_sha"]
+    ):
+        raise ValueError("refreshed historical integration pins differ")
+    reader = _TerminalSemanticReadApi(
+        token,
+        task_id=obs["task_id"],
+        epoch=obs["epoch"] - 1,
+        candidate_oid=before_oid,
+        source_repository=source_repository,
+        implementation=obs["merge_evidence"],
+    )
+
+    def require_pr() -> None:
+        row = _object(
+            reader._request_json("GET", f"pulls/{pin['pr_number']}"),
+            "refreshed historical Task PR",
+        )
+        head = _object(row.get("head"), "refreshed Task head")
+        base = _object(row.get("base"), "refreshed Task base")
+        if (
+            row.get("merged_at") != obs["merged_at"]
+            or head.get("ref") != previous["lease_branch"]
+            or head.get("sha") != previous["head_sha"]
+            or base.get("sha") != previous["base_sha"]
+        ):
+            raise ValueError("refreshed historical Task PR identity/time differs")
+
+    reader.begin_integration_observation()
+    require_pr()
+    if (
+        reader._require_reviewed_merge(pin, previous=previous["base_sha"])
+        != obs["merge_sha"]
+    ):
+        raise ValueError("refreshed historical normal merge differs")
+    reader._ci_run(
+        integrated,
+        head=obs["merge_sha"],
+        branch="main",
+        event="push",
+        required={f"Lean Core tests ({i}/8)" for i in range(8)}
+        | {
+            "Lean Core",
+            "PPO Runtime",
+            "Market Store PostgreSQL",
+            "Fast Push",
+            "Main Integrated Software Verification",
+        },
+    )
+    require_pr()
+    return reader.finish_integration_observation()
+
+
 def _observe_terminal_task(
     token: str,
     *,

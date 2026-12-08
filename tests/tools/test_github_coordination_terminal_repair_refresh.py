@@ -566,8 +566,9 @@ def test_refreshed_repair_refuses_reviewed_but_different_runtime(
     assert _snapshot(terminal_tx) == frozen
 
 
+@pytest.mark.parametrize("rebound", [False, True])
 def test_refreshed_repair_scaled_inventory_conditional_capacity(
-    terminal_tx, monkeypatch
+    terminal_tx, monkeypatch, rebound
 ):
     import io
     import json
@@ -583,6 +584,10 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
     wire, _, args, sends, _, journal, _ = terminal_tx
     _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
     implementation = _advance_reviewed_main(wire, args["implementation"])
+    if rebound:
+        wire.repo.update(
+            pushed_at="2026-12-08T05:43:51Z", size=41957, open_issues_count=2
+        )
     # Only unrelated synthetic history grows after interruption. The original
     # Task Issue and exact old authorization remain unchanged.
     extra_issues = [
@@ -668,7 +673,10 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
         urllib.request, "build_opener", lambda *h: Server(original_builder(*h))
     )
     with history.production_conditional_reads(TOKEN) as stats:
-        observed = _observe(_pins(terminal_tx) | {"expected_main_sha": wire.main})
+        observed = _observe(
+            _pins(terminal_tx)
+            | {"expected_main_sha": wire.main, "refresh_integration_evidence": rebound}
+        )
         assert (
             observed["fresh_inventory"]["closed_issue_count"] == len(extra_issues) - 1
         )
@@ -689,6 +697,11 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
         )
         assert stats.not_modified == sum(not_modified.values())
     assert receipt["terminal_projection_repair_verified"] is True
+    assert receipt["schema"] == (
+        "cooperative_terminal_projection_repair_v3"
+        if rebound
+        else "cooperative_terminal_projection_repair_v2"
+    )
     assert sends == ["refs", "repair-projection"]
     assert all(not_modified[p] > 0 for p in ("observe", "execute"))
     assert sum(charged.values()) < 4500
@@ -705,3 +718,162 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
             sort_keys=True,
         ),
     )
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_refreshed_integration_rebind_after_repository_metadata_drift(
+    terminal_tx, monkeypatch, lost_ack
+):
+    import json
+    import os
+
+    wire, _, args, sends, fault, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    pins = _pins(terminal_tx)
+    wire.repo.update(pushed_at="2026-12-08T05:43:51Z", size=41957, open_issues_count=2)
+    frozen = _snapshot(terminal_tx)
+    with pytest.raises(ValueError, match="historical integration evidence differs"):
+        _observe(pins)
+    observation = _observe(pins | {"refresh_integration_evidence": True})
+    assert observation["schema"] == "terminal_repair_fresh_material_observation_v2"
+    _, original = terminal._witness(args["plan"].history_message)
+    assert (
+        observation["integration_evidence_sha256"]
+        == original["integration_evidence_sha256"]
+    )
+    assert (
+        observation["refreshed_integration_evidence_sha256"]
+        != original["integration_evidence_sha256"]
+    )
+    assert _snapshot(terminal_tx) == frozen
+    # Another unrelated push/repository-stat change is not a Task-gate change.
+    wire.repo.update(pushed_at="2026-12-08T06:43:51Z", size=42000, open_issues_count=3)
+    assert _observe(pins | {"refresh_integration_evidence": True}) == observation
+    body = terminal.render_refreshed_terminal_projection_repair_authorization(
+        observation, implementation=args["implementation"]
+    )
+    assert "cooperative-terminal-projection-repair-authorization-v3" in body
+    cid, _ = _append_approval(wire, monkeypatch, body)
+    recovery = dict(
+        observation=observation,
+        implementation=args["implementation"],
+        owner_comment_id=cid,
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        apply=True,
+    )
+    frozen = _snapshot(terminal_tx)
+    # A different, still-valid review receipt is fresh material, not cosmetic.
+    from tools.independent_research_review import _render_receipt
+
+    review = wire.successor_prs[original["pr_number"]][1][0]
+    old_review = review["body"]
+    envelope = json.loads(
+        old_review.split("independent-review-receipt\n", 1)[1].split("\n", 1)[0]
+    )
+    payload = envelope["payload"]
+    payload["report"] += (
+        " Material replacement of this previously bound software review."
+    )
+    review["body"] = _render_receipt(payload)
+    with pytest.raises(ValueError, match="refreshed integration evidence differs"):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    assert _snapshot(terminal_tx) == frozen
+    review["body"] = old_review
+    # Change an immutable job identity while every conclusion remains green.
+    # The new semantic digest still detects that the accepted proof changed.
+    response = wire.response
+
+    def change_job(run_id):
+        def changed_job(path, query):
+            value = response(path, query)
+            if (
+                path.endswith(f"actions/runs/{run_id}/attempts/1/jobs")
+                and value["jobs"]
+            ):
+                value = deepcopy(value)
+                value["jobs"][0]["id"] += 5000000
+            return value
+
+        return changed_job
+
+    for run_key, reason in (
+        ("full_run_id", "terminal after PR or workflow history differs"),
+        ("integrated_run_id", "refreshed integration evidence differs"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                wire, "response", change_job(original["merge_evidence"][run_key])
+            )
+            with pytest.raises(ValueError, match=reason):
+                terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+        assert _snapshot(terminal_tx) == frozen
+    # A valid new authorization cannot substitute the old immutable digest.
+    invalid = observation | {"integration_evidence_sha256": "f" * 64}
+    invalid["binding_sha256"] = terminal.core._digest(
+        {k: v for k, v in invalid.items() if k != "binding_sha256"}
+    )
+    with pytest.raises(ValueError, match="original integration digest differs"):
+        terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN, **(recovery | {"observation": invalid})
+        )
+    assert _snapshot(terminal_tx) == frozen
+
+    if lost_ack:
+        fault["kind"] = "projection_ack_loss"
+        with pytest.raises(terminal.tx.RolloverReconciliationRequired):
+            terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+        fault["kind"] = None
+        repair = journal.parent / terminal._terminal_readback_name(
+            args["plan"].before_oid
+        )
+        repair_raw = repair.read_bytes()
+        rows = [json.loads(line) for line in repair_raw.splitlines()]
+        assert [r["stage"] for r in rows] == list(terminal._REPAIR_STAGES[:2])
+        readback = dict(
+            manifest=rows[0]["intent"]["manifest"],
+            expected_repair_sha256=hashlib.sha256(repair_raw).hexdigest(),
+            expected_repair_stage=rows[-1]["stage"],
+        )
+        rb_body = terminal.render_refreshed_terminal_repair_readback_authorization(
+            **readback
+        )
+        assert "cooperative-terminal-repair-readback-authorization-v3" in rb_body
+        rid, _ = _append_approval(wire, monkeypatch, rb_body)
+        receipt = terminal.record_refreshed_terminal_repair_readback(
+            TOKEN,
+            **readback,
+            owner_comment_id=rid,
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+            record=True,
+        )
+        assert receipt["schema"] == "cooperative_terminal_repair_readback_v3"
+        assert receipt["terminal_repair_readback_verified"] is True
+        assert receipt["remote_writes"] is receipt["projection_ack_observed"] is False
+        assert repair.read_bytes() == repair_raw
+    else:
+        receipt = terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN, **recovery
+        )
+        assert receipt["schema"] == "cooperative_terminal_projection_repair_v3"
+        assert receipt["terminal_projection_repair_verified"] is True
+    assert (
+        receipt["manifest"]["original_integration_evidence_sha256"]
+        == original["integration_evidence_sha256"]
+    )
+    assert (
+        receipt["manifest"]["refreshed_integration_evidence_sha256"]
+        == observation["refreshed_integration_evidence_sha256"]
+    )
+    assert sends == ["refs", "repair-projection"]
+    assert wire.git("for-each-ref") == frozen[0]
+    assert all((journal.parent / n).read_bytes() == v for n, v in frozen[3].items())
+    directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+    try:
+        terminal._require_no_unresolved_terminal(directory)
+    finally:
+        os.close(directory)
+    with pytest.raises(FileExistsError):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    assert sends == ["refs", "repair-projection"]

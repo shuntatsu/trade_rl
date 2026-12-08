@@ -108,6 +108,24 @@ _REPAIR_STATEMENT = (
     "acknowledgement or write attribution and does not authorize a Registry CAS, "
     "retry, rollback, new lease, worker execution, parent Issue closure or cleanup."
 )
+_FRESH_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_authorization_v2"
+_FRESH_READBACK_SCHEMA = "cooperative_terminal_repair_readback_authorization_v2"
+_FRESH_REPAIR_STATEMENT = (
+    "I authorize exactly one first terminal projection PATCH under the newly "
+    "bound visible inventory and current reviewed implementation. I accept "
+    "the original terminal intent and preserved journals, exact Registry after "
+    "image and original projection before image; other writers are quiescent. "
+    "No material conflict is waived. This does not authorize a Registry CAS, "
+    "retry, rollback, new lease, worker execution, parent Issue closure or cleanup."
+)
+_FRESH_READBACK_STATEMENT = (
+    "I authorize only a separate local observation of the exact terminal after "
+    "image following an interrupted refreshed repair. I accept the original "
+    "terminal and repair journals, freshly bound material and current reviewed "
+    "implementation; other writers remain quiescent. Missing ACK and write "
+    "attribution are not established. This does not authorize remote writes, "
+    "retry, rollback, new lease, worker execution, parent Issue closure or cleanup."
+)
 _OUTCOME_STATEMENT = (
     "I authorize only a separate local record of the exact terminal after image "
     "following an uncertain projection dispatch. I accept the observed "
@@ -474,6 +492,238 @@ def render_terminal_projection_repair_authorization(
     )
 
 
+def _fresh_repair_manifest(
+    *,
+    expected_before_oid: str,
+    expected_candidate_oid: str,
+    expected_evidence_sha256: str,
+    expected_journal_sha256: str,
+    expected_main_sha: str,
+    expected_journal_stage: str,
+    historical_main_sha: str,
+    fresh_inventory_sha256: str,
+    preserved_journals_sha256: str,
+    implementation: dict[str, Any],
+) -> dict[str, Any]:
+    base = _projection_repair_manifest(
+        expected_before_oid=expected_before_oid,
+        expected_candidate_oid=expected_candidate_oid,
+        expected_evidence_sha256=expected_evidence_sha256,
+        expected_journal_sha256=expected_journal_sha256,
+        expected_main_sha=expected_main_sha,
+        expected_journal_stage=expected_journal_stage,
+    )
+    _native_json(implementation)
+    chain, _ = core._implementation_review_chain(implementation)
+    if chain[-1]["merge_sha"] != base["main_sha"]:
+        raise ValueError("refreshed repair implementation must end at current main")
+    return {
+        **base,
+        "schema": _FRESH_REPAIR_SCHEMA,
+        "historical_main_sha": _sha(historical_main_sha, "historical terminal main"),
+        "fresh_inventory_sha256": core._digest_pin(
+            fresh_inventory_sha256, "refreshed repair inventory"
+        ),
+        "preserved_journals_sha256": core._digest_pin(
+            preserved_journals_sha256, "refreshed repair preserved journals"
+        ),
+        "implementation": deepcopy(implementation),
+        "owner_statement": _FRESH_REPAIR_STATEMENT,
+    }
+
+
+_FRESH_OBSERVATION_FIELDS = {
+    "schema",
+    "repository",
+    "state",
+    "before_oid",
+    "candidate_oid",
+    "journal_sha256",
+    "journal_stage",
+    "original_evidence_sha256",
+    "original_owner_comment_id",
+    "original_history_sha256",
+    "historical_main_sha",
+    "current_main_sha",
+    "original_inventory_sha256",
+    "fresh_inventory_sha256",
+    "fresh_inventory",
+    "preserved_journals_sha256",
+    "original_inventory_matches",
+    "affected_refs",
+    "historical_pr_sha256",
+    "workflow_history_sha256",
+    "integration_evidence_sha256",
+    "fresh_inventory_observed",
+    "current_implementation_reviewed",
+    "fresh_owner_acceptance_established",
+    "current_material_reconciled",
+    "terminal_dispatch_authorized",
+    "remote_writes",
+    "binding_sha256",
+    *_FLAGS,
+}
+_FRESH_REPAIR_FIELDS = {
+    "schema",
+    "repository",
+    "before_oid",
+    "candidate_oid",
+    "original_terminal_evidence_sha256",
+    "original_journal_sha256",
+    "main_sha",
+    "owner_statement",
+    "original_journal_stage",
+    "observed_state",
+    "historical_main_sha",
+    "fresh_inventory_sha256",
+    "preserved_journals_sha256",
+    "implementation",
+}
+
+
+def _fresh_manifest_from_observation(
+    observation: dict[str, Any], implementation: dict[str, Any]
+) -> dict[str, Any]:
+    _native_json(observation)
+    core._mapping(
+        observation, _FRESH_OBSERVATION_FIELDS, "refreshed repair observation"
+    )
+    if (
+        observation.get("schema") != "terminal_repair_fresh_material_observation_v1"
+        or observation.get("repository") != REPOSITORY
+        or observation.get("state") != "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD"
+        or observation.get("fresh_inventory_observed") is not True
+        or any(
+            observation.get(key) is not False
+            for key in (
+                *tuple(_FLAGS),
+                "current_implementation_reviewed",
+                "fresh_owner_acceptance_established",
+                "current_material_reconciled",
+                "terminal_dispatch_authorized",
+                "remote_writes",
+            )
+        )
+        or type(observation.get("fresh_inventory")) is not dict
+        or observation["fresh_inventory"].get("main_sha")
+        != observation["current_main_sha"]
+        or type(observation["original_inventory_matches"]) is not bool
+        or core._digest(observation["fresh_inventory"])
+        != observation.get("fresh_inventory_sha256")
+        or core._digest(
+            {
+                key: value
+                for key, value in observation.items()
+                if key != "binding_sha256"
+            }
+        )
+        != observation.get("binding_sha256")
+    ):
+        raise ValueError("refreshed repair observation differs")
+    return _fresh_repair_manifest(
+        expected_before_oid=observation["before_oid"],
+        expected_candidate_oid=observation["candidate_oid"],
+        expected_evidence_sha256=observation["original_evidence_sha256"],
+        expected_journal_sha256=observation["journal_sha256"],
+        expected_main_sha=observation["current_main_sha"],
+        expected_journal_stage=observation["journal_stage"],
+        historical_main_sha=observation["historical_main_sha"],
+        fresh_inventory_sha256=observation["fresh_inventory_sha256"],
+        preserved_journals_sha256=observation["preserved_journals_sha256"],
+        implementation=implementation,
+    )
+
+
+def render_refreshed_terminal_projection_repair_authorization(
+    observation: dict[str, Any], *, implementation: dict[str, Any]
+) -> str:
+    """Render a new owner proposal, never approval or dispatch authority."""
+    return _readback_body(_fresh_manifest_from_observation(observation, implementation))
+
+
+def _validated_fresh_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    _native_json(manifest)
+    core._mapping(manifest, _FRESH_REPAIR_FIELDS, "refreshed repair manifest")
+    expected = _fresh_repair_manifest(
+        expected_before_oid=manifest["before_oid"],
+        expected_candidate_oid=manifest["candidate_oid"],
+        expected_evidence_sha256=manifest["original_terminal_evidence_sha256"],
+        expected_journal_sha256=manifest["original_journal_sha256"],
+        expected_main_sha=manifest["main_sha"],
+        expected_journal_stage=manifest["original_journal_stage"],
+        historical_main_sha=manifest["historical_main_sha"],
+        fresh_inventory_sha256=manifest["fresh_inventory_sha256"],
+        preserved_journals_sha256=manifest["preserved_journals_sha256"],
+        implementation=manifest["implementation"],
+    )
+    if tx._canonical_record(expected) != tx._canonical_record(manifest):
+        raise ValueError("refreshed repair authorization differs")
+    return expected
+
+
+def _fresh_manifest_from_original(
+    original: tuple[list[dict[str, Any]], str],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    validated = _validated_fresh_manifest(manifest)
+    old = _repair_manifest_from_original(original)
+    if validated["historical_main_sha"] != old["main_sha"] or any(
+        validated[key] != old[key]
+        for key in (
+            "before_oid",
+            "candidate_oid",
+            "original_terminal_evidence_sha256",
+            "original_journal_sha256",
+            "original_journal_stage",
+            "observed_state",
+        )
+    ):
+        raise ValueError("refreshed repair manifest differs from original journal")
+    return validated
+
+
+def _fresh_repair_readback_manifest(
+    manifest: dict[str, Any],
+    *,
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+) -> dict[str, Any]:
+    if (
+        type(manifest) is not dict
+        or manifest.get("schema") != _FRESH_REPAIR_SCHEMA
+        or type(expected_repair_stage) is not str
+        or expected_repair_stage not in _REPAIR_STAGES[1:3]
+    ):
+        raise ValueError("refreshed readback requires an interrupted refreshed repair")
+    expected = _validated_fresh_manifest(manifest)
+    return {
+        **expected,
+        "schema": _FRESH_READBACK_SCHEMA,
+        "repair_journal_sha256": core._digest_pin(
+            expected_repair_sha256, "refreshed repair journal"
+        ),
+        "repair_journal_stage": expected_repair_stage,
+        "observed_state": "AFTER_OBSERVED_UNATTRIBUTED",
+        "owner_statement": _FRESH_READBACK_STATEMENT,
+    }
+
+
+def render_refreshed_terminal_repair_readback_authorization(
+    manifest: dict[str, Any],
+    *,
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+) -> str:
+    """Render a distinct local readback proposal for an interrupted v2 repair."""
+    return _readback_body(
+        _fresh_repair_readback_manifest(
+            manifest,
+            expected_repair_sha256=expected_repair_sha256,
+            expected_repair_stage=expected_repair_stage,
+        )
+    )
+
+
 def _repair_readback_name(before: str) -> str:
     return f"terminal-repair-readback-{_sha(before, 'terminal repair readback before')}.jsonl"
 
@@ -564,6 +814,16 @@ def _readback_body(manifest: dict[str, Any]) -> str:
         marker, statement = (
             "cooperative-terminal-repair-readback-authorization-v1",
             _REPAIR_READBACK_STATEMENT,
+        )
+    elif manifest["schema"] == _FRESH_REPAIR_SCHEMA:
+        marker, statement = (
+            "cooperative-terminal-projection-repair-authorization-v2",
+            _FRESH_REPAIR_STATEMENT,
+        )
+    elif manifest["schema"] == _FRESH_READBACK_SCHEMA:
+        marker, statement = (
+            "cooperative-terminal-repair-readback-authorization-v2",
+            _FRESH_READBACK_STATEMENT,
         )
     else:
         raise ValueError("terminal readback authorization schema differs")
@@ -727,8 +987,14 @@ def _repair_intent(
     directory: int,
     original: tuple[list[dict[str, Any]], str],
     owner_comment_id: object,
+    *,
+    refreshed_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    manifest = _repair_manifest_from_original(original)
+    manifest = (
+        _repair_manifest_from_original(original)
+        if refreshed_manifest is None
+        else _fresh_manifest_from_original(original, refreshed_manifest)
+    )
     comment = core._positive(owner_comment_id, "terminal repair owner")
     old = original[0][0]["intent"]
     _ack_rollover(directory, old, comment)
@@ -755,7 +1021,11 @@ def _repair_stage_row(
         manifest = intent["manifest"]
         row["receipt"] = {
             **_FLAGS,
-            "schema": "cooperative_terminal_projection_repair_v1",
+            "schema": (
+                "cooperative_terminal_projection_repair_v2"
+                if manifest["schema"] == _FRESH_REPAIR_SCHEMA
+                else "cooperative_terminal_projection_repair_v1"
+            ),
             "terminal_projection_repair_verified": True,
             "terminal_ack_readback_verified": False,
             "terminal_outcome_readback_verified": False,
@@ -781,7 +1051,15 @@ def _read_terminal_repair(
     name = _terminal_readback_name(original[0][0]["intent"]["before_oid"])
     rows, digest = _read_projection_journal(directory, name, stages=_REPAIR_STAGES)
     intent = _object(rows[0].get("intent"), "terminal repair intent")
-    expected = _repair_intent(directory, original, intent.get("owner_comment_id"))
+    manifest = _object(intent.get("manifest"), "terminal repair manifest")
+    expected = _repair_intent(
+        directory,
+        original,
+        intent.get("owner_comment_id"),
+        refreshed_manifest=manifest
+        if manifest.get("schema") == _FRESH_REPAIR_SCHEMA
+        else None,
+    )
     minimum = original[0][-1]["observed_at_us"]
     for row in rows:
         when = core._positive(
@@ -802,6 +1080,13 @@ def _repair_readback_manifest_from_journals(
     repair: tuple[list[dict[str, Any]], str],
 ) -> dict[str, Any]:
     intent = original[0][0]["intent"]
+    repair_manifest = repair[0][0]["intent"]["manifest"]
+    if repair_manifest.get("schema") == _FRESH_REPAIR_SCHEMA:
+        return _fresh_repair_readback_manifest(
+            _fresh_manifest_from_original(original, repair_manifest),
+            expected_repair_sha256=repair[1],
+            expected_repair_stage=repair[0][-1]["stage"],
+        )
     return _repair_readback_manifest(
         expected_before_oid=intent["before_oid"],
         expected_candidate_oid=intent["candidate_oid"],
@@ -831,7 +1116,11 @@ def _repair_readback_receipt(
         raise ValueError("terminal repair readback clock regressed")
     return {
         **_FLAGS,
-        "schema": "cooperative_terminal_repair_readback_v1",
+        "schema": (
+            "cooperative_terminal_repair_readback_v2"
+            if manifest["schema"] == _FRESH_READBACK_SCHEMA
+            else "cooperative_terminal_repair_readback_v1"
+        ),
         "terminal_repair_readback_verified": True,
         "terminal_projection_repair_verified": False,
         "terminal_ack_readback_verified": False,
@@ -1130,13 +1419,16 @@ class _TerminalDispatchApi(_WriterApi):
             manifest["main_sha"], manifest["implementation"]
         )
 
+    def material_main(self) -> str:
+        return _sha(self._obs["main_sha"], "terminal material main")
+
     def require_refs(self, preview: Any, *, after: bool) -> None:
         intent = self._terminal_intent
         registry = intent["candidate_oid"] if after else intent["before_oid"]
         expected = replace(
             tx._expected_refs(preview, intent["before_oid"], after=True),
             registry=registry,
-            main=self._obs["main_sha"],
+            main=self.material_main(),
         )
         if tx._read_refs(self, preview) != expected:
             raise ValueError("terminal exact ref fence differs")
@@ -1269,6 +1561,12 @@ def _material_state(
     ):
         raise ValueError("terminal material state differs")
     obs = api._obs
+    refreshed = (
+        api._refreshed_manifest if isinstance(api, _TerminalAckReadApi) else None
+    )
+    if refreshed is not None and not registry_after:
+        raise ValueError("refreshed repair material cannot authorize a Registry CAS")
+    main = api.material_main()
     expected_state = (
         "AFTER_OBSERVED_UNATTRIBUTED"
         if published
@@ -1284,7 +1582,7 @@ def _material_state(
             token,
             plan,
             candidate_oid=candidate,
-            expected_main_sha=obs["main_sha"],
+            expected_main_sha=main,
             source_repository=source,
         )
         if result["state"] != expected_state:
@@ -1320,15 +1618,21 @@ def _material_state(
     if affected != obs["affected_refs"]:
         raise ValueError("terminal affected history differs")
     inventory = api.inventory()
+    fenced = set(affected)
+    if refreshed is not None:
+        _native_json(inventory)
+        fenced.add(REGISTRY_REF.removeprefix("refs/heads/"))
+        if inventory["main_sha"] != main:
+            raise ValueError("refreshed material main differs from inventory")
     branch_tips = {row["name"]: row["sha"] for row in inventory["branches"]}
     if (
         len(branch_tips) != len(inventory["branches"])
         or branch_tips.get(REGISTRY_REF.removeprefix("refs/heads/")) != observed_oid
-        or branch_tips.get("main") != obs["main_sha"]
+        or branch_tips.get("main") != main
         or any(branch_tips.get(name) != oid for name, oid in affected.items())
-        or set(affected).intersection(inventory["unfinished_workflow_branches"])
+        or fenced.intersection(inventory["unfinished_workflow_branches"])
         or any(
-            row["head_ref"] in affected or row["base"] in affected
+            row["head_ref"] in fenced or row["base"] in fenced
             for row in inventory["pull_requests"]
         )
     ):
@@ -1342,12 +1646,19 @@ def _material_state(
     )
     normalized = deepcopy(inventory)
     for row in normalized["branches"]:
-        if row["name"] == REGISTRY_REF.removeprefix("refs/heads/"):
+        if refreshed is None and row["name"] == REGISTRY_REF.removeprefix(
+            "refs/heads/"
+        ):
             row["sha"] = plan.before_oid
     for row in normalized["task_projections"]:
         if row["comment_id"] == obs["comment_id"]:
             row["status"] = obs["previous_status"]
-    if core._digest(normalized) != obs["inventory_sha256"]:
+    expected_inventory = (
+        obs["inventory_sha256"]
+        if refreshed is None
+        else refreshed["fresh_inventory_sha256"]
+    )
+    if core._digest(normalized) != expected_inventory:
         raise ValueError("terminal after inventory differs beyond authorized change")
     if (
         core._digest(api.historical_prs(tuple(sorted(affected))))
@@ -1610,8 +1921,83 @@ def execute_cooperative_terminal_task(
         os.close(directory)
 
 
+class _FreshRepairReviewApi(_WriterApi):
+    """Read-only current-runtime gate for the separately reviewed repair route."""
+
+    def _require_anchor_coverage(self, changed: set[str]) -> None:
+        if (
+            not {
+                "tools/github_coordination_terminal_transaction.py",
+                "tools/github_coordination_terminal_repair_refresh.py",
+            }
+            <= changed
+        ):
+            raise ValueError("implementation review did not cover refreshed repair")
+
+
 class _TerminalAckReadApi(_TerminalDispatchApi):
     """Same exact material/review reader; terminal write routes are disabled."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        intent: dict[str, Any],
+        source: Path,
+        refreshed_manifest: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(token, intent=intent, source=source)
+        self._refreshed_manifest = deepcopy(refreshed_manifest)
+        self._fresh_review_api = None
+        if refreshed_manifest is not None:
+            self._fresh_review_api = _FreshRepairReviewApi(
+                token,
+                task_id=self._obs["task_id"],
+                epoch=self._obs["epoch"] - 1,
+                candidate_oid=intent["before_oid"],
+                source_repository=source,
+                implementation=refreshed_manifest["implementation"],
+                enabled=False,
+            )
+
+    def material_main(self) -> str:
+        if self._refreshed_manifest is None:
+            return super().material_main()
+        return _sha(self._refreshed_manifest["main_sha"], "refreshed repair main")
+
+    def require_terminal_implementation(self) -> None:
+        if self._refreshed_manifest is None:
+            super().require_terminal_implementation()
+            return
+        # Historical writer review is still checked, but its old tools tree
+        # is not used to claim the current runtime is reviewed.
+        historical = self._terminal_intent["manifest"]
+        chain, integrated = core._implementation_review_chain(
+            historical["implementation"]
+        )
+        previous = None
+        for row in chain:
+            previous = self._require_reviewed_merge(row, previous=previous)
+        if previous != historical["main_sha"]:
+            raise ValueError("historical terminal review chain differs")
+        self._ci_run(
+            integrated,
+            head=historical["main_sha"],
+            branch="main",
+            event="push",
+            required={f"Lean Core tests ({i}/8)" for i in range(8)}
+            | {
+                "Lean Core",
+                "PPO Runtime",
+                "Market Store PostgreSQL",
+                "Fast Push",
+                "Main Integrated Software Verification",
+            },
+        )
+        assert self._fresh_review_api is not None
+        self._fresh_review_api.require_reviewed_implementation(
+            self.material_main(), self._refreshed_manifest["implementation"]
+        )
 
     def _exchange(self, method: str, url: str, body: dict[str, Any]) -> dict[str, Any]:
         # Never use the terminal mutation dispatcher for a local readback.
@@ -1630,7 +2016,15 @@ class _TerminalProjectionRepairApi(_TerminalAckReadApi):
         repair_intent: dict[str, Any],
         approval: _WriterApi,
     ) -> None:
-        super().__init__(token, intent=intent, source=source)
+        manifest = repair_intent["manifest"]
+        super().__init__(
+            token,
+            intent=intent,
+            source=source,
+            refreshed_manifest=manifest
+            if manifest["schema"] == _FRESH_REPAIR_SCHEMA
+            else None,
+        )
         self._repair_intent = json.loads(tx._canonical_record(repair_intent))
         self._repair_approval = approval
         self._repair_attempted = False
@@ -1770,7 +2164,13 @@ def _execute_terminal_repair(
             check()
             record(_REPAIR_STAGES[1])
             material(False)
-            cid = api.dispatch_repair_projection(preview, lambda: image(False))
+
+            def dispatch_check() -> None:
+                if api._refreshed_manifest is not None:
+                    material(False)
+                image(False)
+
+            cid = api.dispatch_repair_projection(preview, dispatch_check)
             if cid != intent["comment_id"]:
                 raise ValueError("terminal repair returned a different comment")
             check()
@@ -1780,6 +2180,8 @@ def _execute_terminal_repair(
             api.require_approval()
             api.require_repair_approval()
             api.require_refs(preview, after=True)
+            if api._refreshed_manifest is not None:
+                material(True)
             image(True)
             record(_REPAIR_STAGES[3])
             check()
@@ -1926,6 +2328,59 @@ def record_terminal_repair_readback(
     )
 
 
+def execute_refreshed_terminal_projection_repair(
+    token: str,
+    *,
+    observation: dict[str, Any],
+    implementation: dict[str, Any],
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """One first projection PATCH with freshly authorized material; no CAS."""
+    if apply is not True:
+        raise ValueError("refreshed repair requires explicit owner apply=True")
+    return _record_terminal_readback(
+        token,
+        manifest=_fresh_manifest_from_observation(observation, implementation),
+        owner_comment_id=owner_comment_id,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        record=True,
+        observed_outcome=False,
+        repair=True,
+    )
+
+
+def record_refreshed_terminal_repair_readback(
+    token: str,
+    *,
+    manifest: dict[str, Any],
+    expected_repair_sha256: str,
+    expected_repair_stage: str,
+    owner_comment_id: int,
+    source_repository: Path,
+    journal_directory: Path,
+    record: bool = False,
+) -> dict[str, Any]:
+    """Accept an interrupted refreshed repair's exact after image; no remote writes."""
+    return _record_terminal_readback(
+        token,
+        manifest=_fresh_repair_readback_manifest(
+            manifest,
+            expected_repair_sha256=expected_repair_sha256,
+            expected_repair_stage=expected_repair_stage,
+        ),
+        owner_comment_id=owner_comment_id,
+        source_repository=source_repository,
+        journal_directory=journal_directory,
+        record=record,
+        observed_outcome=False,
+        repair_readback=True,
+    )
+
+
 def _record_terminal_readback(
     token: str,
     *,
@@ -1970,9 +2425,22 @@ def _record_terminal_readback(
             if repair_readback
             else None
         )
+        refreshed_manifest = (
+            _fresh_manifest_from_original(first, manifest)
+            if repair and manifest["schema"] == _FRESH_REPAIR_SCHEMA
+            else _fresh_manifest_from_original(
+                first, repair_record[0][0]["intent"]["manifest"]
+            )
+            if repair_record is not None
+            and repair_record[0][0]["intent"]["manifest"]["schema"]
+            == _FRESH_REPAIR_SCHEMA
+            else None
+        )
         expected_manifest = (
             _repair_readback_manifest_from_journals(first, repair_record)
             if repair_record is not None
+            else refreshed_manifest
+            if repair and refreshed_manifest is not None
             else _repair_manifest_from_original(first)
             if repair
             else _readback_manifest_from_original(
@@ -1981,6 +2449,23 @@ def _record_terminal_readback(
         )
         if tx._canonical_record(expected_manifest) != tx._canonical_record(manifest):
             raise ValueError("terminal recovery pins differ from exact durable journal")
+        if refreshed_manifest is not None:
+            exclude = {
+                name,
+                _terminal_readback_name(before),
+                _repair_readback_name(before),
+            }
+            if (
+                core._digest(
+                    {
+                        key: value[1]
+                        for key, value in preserved.items()
+                        if key not in exclude
+                    }
+                )
+                != refreshed_manifest["preserved_journals_sha256"]
+            ):
+                raise ValueError("refreshed repair preserved journal roster differs")
         intent = first[0][0]["intent"]
         original = _ack_rollover(directory, intent, comment)
         _, obs = _witness(intent["history_message"])
@@ -2021,7 +2506,13 @@ def _record_terminal_readback(
                 )
             approval.require_owner_acceptance(comment, _readback_body(manifest))
 
-        repair_intent = _repair_intent(directory, first, comment) if repair else None
+        repair_intent = (
+            _repair_intent(
+                directory, first, comment, refreshed_manifest=refreshed_manifest
+            )
+            if repair
+            else None
+        )
         api: _TerminalAckReadApi
         if repair_intent is not None:
             api = _TerminalProjectionRepairApi(
@@ -2032,7 +2523,12 @@ def _record_terminal_readback(
                 approval=approval,
             )
         else:
-            api = _TerminalAckReadApi(token, intent=intent, source=source_repository)
+            api = _TerminalAckReadApi(
+                token,
+                intent=intent,
+                source=source_repository,
+                refreshed_manifest=refreshed_manifest,
+            )
         api.require_approval()
         require_recovery_approvals()
         api.require_terminal_implementation()
@@ -2193,6 +2689,17 @@ def _record_terminal_readback(
             api.require_terminal_implementation()
             api.require_approval()
             require_recovery_approvals()
+            if refreshed_manifest is not None:
+                _material_state(
+                    token,
+                    api,
+                    preview,
+                    plan,
+                    candidate=candidate,
+                    source=source_repository,
+                    published=True,
+                )
+                require_recovery_approvals()
             image = inspect_terminal_registry_candidate(
                 token,
                 plan,
@@ -2413,4 +2920,8 @@ __all__ = [
     "execute_terminal_projection_repair",
     "render_terminal_repair_readback_authorization",
     "record_terminal_repair_readback",
+    "render_refreshed_terminal_projection_repair_authorization",
+    "execute_refreshed_terminal_projection_repair",
+    "render_refreshed_terminal_repair_readback_authorization",
+    "record_refreshed_terminal_repair_readback",
 ]

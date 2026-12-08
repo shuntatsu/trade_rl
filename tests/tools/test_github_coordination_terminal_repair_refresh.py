@@ -200,3 +200,508 @@ def test_fresh_material_refuses_original_projection_intent(terminal_tx, monkeypa
     with pytest.raises(ValueError, match="before projection dispatch"):
         _observe(_pins(terminal_tx))
     assert _snapshot(terminal_tx) == frozen
+
+
+def _append_approval(wire, monkeypatch, body):
+    path = f"/repos/{REPOSITORY}/issues/1057/comments"
+    response = wire.response
+    old_rows = response(path, {})
+    new_id = max(row["id"] for row in old_rows) + 1
+    approval = dict(deepcopy(old_rows[-1]), id=new_id, body=body)
+
+    def with_approval(route, query):
+        if route == path:
+            return [*deepcopy(old_rows), deepcopy(approval)]
+        if route == f"/repos/{REPOSITORY}/issues/comments/{new_id}":
+            return deepcopy(approval)
+        return response(route, query)
+
+    monkeypatch.setattr(wire, "response", with_approval)
+    wire.parent_issue["comments"] += 1
+    return new_id, approval
+
+
+def test_refreshed_repair_requires_distinct_exact_manifest_and_first_patch(
+    terminal_tx, monkeypatch
+):
+    import json
+    import os
+
+    wire, _, args, sends, _, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    wire.git("update-ref", "refs/heads/fixture/unrelated", wire.main)
+    wire.refs["fixture/unrelated"] = wire.main
+    observation = _observe(_pins(terminal_tx))
+    assert observation["original_inventory_matches"] is False
+    implementation = args["implementation"]
+    for key, value in (
+        ("fresh_inventory_sha256", "f" * 64),
+        ("binding_sha256", "f" * 64),
+        ("terminal_dispatch_authorized", True),
+        ("current_main_sha", "f" * 40),
+    ):
+        invalid = observation | {key: value}
+        with pytest.raises(ValueError):
+            terminal.render_refreshed_terminal_projection_repair_authorization(
+                invalid, implementation=implementation
+            )
+    invalid = dict(observation)
+    invalid.pop("preserved_journals_sha256")
+    with pytest.raises(ValueError, match="fields differ"):
+        terminal.render_refreshed_terminal_projection_repair_authorization(
+            invalid, implementation=implementation
+        )
+    body = terminal.render_refreshed_terminal_projection_repair_authorization(
+        observation, implementation=implementation
+    )
+    cid, approval = _append_approval(wire, monkeypatch, body)
+    recovery = dict(
+        observation=observation,
+        implementation=implementation,
+        owner_comment_id=cid,
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        apply=True,
+    )
+    frozen = _snapshot(terminal_tx)
+    with pytest.raises(ValueError):
+        terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN, **(recovery | {"apply": False})
+        )
+    saved = approval["body"]
+    approval["body"] += " revoked"
+    with pytest.raises(ValueError, match="owner acceptance"):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    approval["body"] = saved
+    assert _snapshot(terminal_tx) == frozen
+    receipt = terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    assert receipt["schema"] == "cooperative_terminal_projection_repair_v2"
+    assert receipt["terminal_projection_repair_verified"] is True
+    assert receipt["projection_ack_observed"] is True
+    assert receipt["registry_cas_dispatched"] is receipt["retry_authorized"] is False
+    assert (
+        receipt["manifest"]["fresh_inventory_sha256"]
+        == observation["fresh_inventory_sha256"]
+    )
+    assert sends == ["refs", "repair-projection"]
+    assert wire.git("for-each-ref") == frozen[0]
+    assert all(
+        (journal.parent / name).read_bytes() == raw for name, raw in frozen[3].items()
+    )
+    repair = journal.parent / terminal._terminal_readback_name(args["plan"].before_oid)
+    rows = [json.loads(line) for line in repair.read_bytes().splitlines()]
+    assert [r["stage"] for r in rows] == list(terminal._REPAIR_STAGES)
+    assert rows[-1]["receipt"] == receipt
+    directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+    try:
+        terminal._require_no_unresolved_terminal(directory)
+    finally:
+        os.close(directory)
+    with pytest.raises(FileExistsError):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    assert sends == ["refs", "repair-projection"]
+
+
+def _advance_reviewed_main(wire, implementation, *, runtime_drift=False):
+    from tools.github_coordination_cooperative_bootstrap import OWNER_ID
+    from tools.independent_research_review import _render_receipt
+
+    base = wire.main
+    tree = wire.oid("rev-parse", base + "^{tree}")
+    if runtime_drift:
+        path = "tools/github_coordination_terminal_repair_refresh.py"
+        raw = wire.git("show", f"{base}:{path}") + b"\n# changed fixture runtime\n"
+        oid = wire.oid("hash-object", "-w", "--stdin", raw=raw)
+        wire.git("read-tree", base)
+        wire.git("update-index", "--cacheinfo", f"100644,{oid},{path}")
+        tree = wire.oid("write-tree")
+    head = wire.commit(tree, "fresh repair runtime candidate", base)
+    merged = wire.commit(tree, "fresh repair runtime merge", base, head)
+    branch = "fixture/refreshed-repair-runtime"
+    number = max(wire.successor_prs) + 1
+    pr = deepcopy(wire.pr)
+    pr.update(
+        number=number,
+        id=54321,
+        node_id="PR_fresh_repair",
+        merge_commit_sha=merged,
+        head={"ref": branch, "sha": head, "repo": wire.repo},
+        base={"ref": "main", "sha": base, "repo": wire.repo},
+    )
+    review = {
+        "id": 99999,
+        "user": {"id": OWNER_ID},
+        "commit_id": head,
+        "state": "COMMENTED",
+        "body": _render_receipt(
+            {
+                "schema": "software_source_review_v2",
+                "head_sha": head,
+                "publisher_user_id": OWNER_ID,
+                "scope": "software-only",
+                "disposition": "APPROVED",
+                "reviewer_model_id": "fixture-reviewer",
+                "review_result": "PASS",
+                "blocking_findings": 0,
+                "report": "Exact isolated fixture review of the later normally merged software runtime only, not actual production authorization.",
+            }
+        ),
+    }
+    wire.successor_prs[number] = pr, [review]
+    full = {f"Lean Core tests ({i}/8)" for i in range(8)} | {
+        "Lean Core",
+        "PPO Runtime",
+        "Market Store PostgreSQL",
+    }
+    for rid, sha, ref, event, names in (
+        (700, head, branch, "push", {"Fast Push"}),
+        (701, head, branch, "pull_request", full | {"PR Software Verification"}),
+        (
+            702,
+            head,
+            branch,
+            "pull_request_review",
+            {"Generic Independent Research Review"},
+        ),
+        (
+            703,
+            merged,
+            "main",
+            "push",
+            full | {"Fast Push", "Main Integrated Software Verification"},
+        ),
+    ):
+        wire.impl_runs[rid] = wire.ci_run(rid, sha, ref, event), sorted(names)
+    wire.git("update-ref", "refs/heads/main", merged, base)
+    wire.main = wire.refs["main"] = merged
+    result = deepcopy(implementation)
+    result["reviewed_successors"].append(
+        dict(
+            pr_number=number,
+            pr_head_sha=head,
+            merge_sha=merged,
+            fast_run_id=700,
+            full_run_id=701,
+            review_run_id=702,
+        )
+    )
+    result["integrated_run_id"] = 703
+    return result
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ("lost-ack", "durable-ack", "unapplied", "late-inventory-drift", "review-revoked"),
+)
+def test_refreshed_repair_later_main_interruptions(terminal_tx, monkeypatch, mode):
+    import json
+    import os
+
+    wire, _, args, sends, fault, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    implementation = _advance_reviewed_main(wire, args["implementation"])
+    observation = _observe(_pins(terminal_tx) | {"expected_main_sha": wire.main})
+    assert observation["current_main_sha"] != observation["historical_main_sha"]
+    with pytest.raises(ValueError, match="end at current main"):
+        terminal.render_refreshed_terminal_projection_repair_authorization(
+            observation, implementation=args["implementation"]
+        )
+    body = terminal.render_refreshed_terminal_projection_repair_authorization(
+        observation, implementation=implementation
+    )
+    cid, _ = _append_approval(wire, monkeypatch, body)
+    recovery = dict(
+        observation=observation,
+        implementation=implementation,
+        owner_comment_id=cid,
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        apply=True,
+    )
+    frozen = _snapshot(terminal_tx)
+    # No stale approval can absorb a fresh unrelated ref after observation.
+    wire.refs["fixture/unapproved-drift"] = wire.main
+    with pytest.raises(ValueError, match="inventory differs beyond authorized change"):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    wire.refs.pop("fixture/unapproved-drift")
+    assert _snapshot(terminal_tx) == frozen
+    record = terminal.tx._record
+
+    def drift(stream, stage, **fields):
+        record(stream, stage, **fields)
+        if mode == "late-inventory-drift" and stage == "REPAIR-DISPATCH-INTENT":
+            wire.refs["fixture/concurrent-unrelated"] = wire.main
+        if mode == "review-revoked" and stage == "REPAIR-DISPATCH-INTENT":
+            wire.block_review_pr = max(wire.successor_prs)
+        if mode == "durable-ack" and stage == "REPAIR-ACKNOWLEDGED":
+            raise RuntimeError("fixture interrupted after durable repair ACK")
+
+    fault["kind"] = {
+        "lost-ack": "projection_ack_loss",
+        "unapplied": "projection_not_applied",
+        "late-inventory-drift": None,
+        "review-revoked": None,
+        "durable-ack": None,
+    }[mode]
+    with monkeypatch.context() as patch:
+        patch.setattr(terminal.tx, "_record", drift)
+        with pytest.raises(terminal.tx.RolloverReconciliationRequired):
+            terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    fault["kind"] = None
+    repair = journal.parent / terminal._terminal_readback_name(args["plan"].before_oid)
+    raw = repair.read_bytes()
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [r["stage"] for r in rows] == list(
+        terminal._REPAIR_STAGES[: 3 if mode == "durable-ack" else 2]
+    )
+    assert all(
+        (journal.parent / name).read_bytes() == data for name, data in frozen[3].items()
+    )
+    assert wire.git("for-each-ref") == frozen[0]
+    assert sends == (
+        ["refs"]
+        if mode in ("late-inventory-drift", "review-revoked")
+        else ["refs", "repair-projection"]
+    )
+
+    def guard():
+        directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+        try:
+            terminal._require_no_unresolved_terminal(directory)
+        finally:
+            os.close(directory)
+
+    with pytest.raises(ValueError, match="repair.*not durably verified"):
+        guard()
+    with pytest.raises(FileExistsError):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+    if mode in ("late-inventory-drift", "review-revoked"):
+        assert wire.comment == frozen[1]
+        assert sends == ["refs"]
+        return
+    manifest = rows[0]["intent"]["manifest"]
+    pins = dict(
+        manifest=manifest,
+        expected_repair_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_repair_stage=rows[-1]["stage"],
+    )
+    readback_body = terminal.render_refreshed_terminal_repair_readback_authorization(
+        **pins
+    )
+    rid, _ = _append_approval(wire, monkeypatch, readback_body)
+    readback = dict(
+        **pins,
+        owner_comment_id=rid,
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        record=True,
+    )
+    if mode == "unapplied":
+        with pytest.raises(ValueError, match="projection or registry image differs"):
+            terminal.record_refreshed_terminal_repair_readback(TOKEN, **readback)
+        with pytest.raises(ValueError, match="repair.*not durably verified"):
+            guard()
+    else:
+        receipt = terminal.record_refreshed_terminal_repair_readback(TOKEN, **readback)
+        assert receipt["schema"] == "cooperative_terminal_repair_readback_v2"
+        assert receipt["terminal_repair_readback_verified"] is True
+        assert receipt["projection_ack_observed"] is (mode == "durable-ack")
+        assert (
+            receipt["remote_writes"] is receipt["write_attribution_verified"] is False
+        )
+        guard()
+        observed = terminal.inspect_cooperative_terminal_task(
+            TOKEN,
+            expected_before_oid=args["plan"].before_oid,
+            expected_candidate_oid=args["candidate_oid"],
+            expected_evidence_sha256=args["expected_evidence_sha256"],
+            expected_main_sha=wire.main,
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+        )
+        assert observed["terminal_journal_resolution_pending"] is False
+        assert observed["terminal_repair_readback_recorded"] is True
+        path = journal.parent / terminal._repair_readback_name(args["plan"].before_oid)
+        saved = path.read_bytes()
+        tampered = [json.loads(line) for line in saved.splitlines()]
+        tampered[-1]["receipt"]["projection_ack_observed"] = not receipt[
+            "projection_ack_observed"
+        ]
+        path.write_bytes(
+            b"".join(terminal.tx._canonical_record(row) + b"\n" for row in tampered)
+        )
+        with pytest.raises(ValueError):
+            guard()
+        path.write_bytes(saved)
+        guard()
+    assert repair.read_bytes() == raw
+    assert wire.git("for-each-ref") == frozen[0]
+    assert sends == ["refs", "repair-projection"]
+
+
+def test_refreshed_repair_refuses_reviewed_but_different_runtime(
+    terminal_tx, monkeypatch
+):
+    wire, _, args, _, _, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    implementation = _advance_reviewed_main(
+        wire, args["implementation"], runtime_drift=True
+    )
+    observation = _observe(_pins(terminal_tx) | {"expected_main_sha": wire.main})
+    body = terminal.render_refreshed_terminal_projection_repair_authorization(
+        observation, implementation=implementation
+    )
+    cid, _ = _append_approval(wire, monkeypatch, body)
+    frozen = _snapshot(terminal_tx)
+    with pytest.raises(ValueError, match="executed rollover source differs"):
+        terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN,
+            observation=observation,
+            implementation=implementation,
+            owner_comment_id=cid,
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+            apply=True,
+        )
+    assert _snapshot(terminal_tx) == frozen
+
+
+def test_refreshed_repair_scaled_inventory_conditional_capacity(
+    terminal_tx, monkeypatch
+):
+    import io
+    import json
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from collections import Counter
+    from email.message import Message
+
+    from tests.tools.test_rollover_scaled_capacity import COUNTS, ScaledWire
+    from tools import github_coordination_production_workflow_history as history
+
+    wire, _, args, sends, _, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    implementation = _advance_reviewed_main(wire, args["implementation"])
+    # Only unrelated synthetic history grows after interruption. The original
+    # Task Issue and exact old authorization remain unchanged.
+    extra_issues = [
+        {
+            "id": n,
+            "number": n,
+            "node_id": f"I_refreshed_{n}",
+            "state": "open" if i == 0 else "closed",
+            "comments": count,
+            "updated_at": "2026-12-01T11:00:00Z",
+            "repository_url": wire.issue["repository_url"],
+        }
+        for i, (n, count) in enumerate(
+            zip(range(10000, 10143), COUNTS[2:], strict=True)
+        )
+    ]
+    extra_prs = [
+        {
+            "pull_request": {},
+            "state": "closed",
+            "number": 20000 + i,
+            "comments": 1 + int(i < 716),
+        }
+        for i in range(1820 - len(COUNTS))
+    ]
+    entries = extra_issues + extra_prs
+    static = [
+        row
+        for entry in entries
+        for row in ScaledWire.synthetic_comments(
+            wire, entry["number"], 0, entry["comments"]
+        )
+    ]
+    response = wire.response
+    parent = f"/repos/{REPOSITORY}/issues/1057/comments"
+    parent_rows = response(parent, {})
+    assert len(parent_rows) == wire.parent_issue["comments"]
+
+    def scaled_response(path, query):
+        suffix = path.removeprefix(f"/repos/{REPOSITORY}/")
+        page = int(query.get("page", "1"))
+        if suffix == "issues":
+            rows = [wire.issue, wire.parent_issue] + entries
+            if query.get("state") == "open":
+                rows = [r for r in rows if r["state"] == "open"]
+            return rows[(page - 1) * 100 : page * 100]
+        if suffix == "issues/comments":
+            rows = [wire.comment, *parent_rows, *static]
+            return rows[(page - 1) * 100 : page * 100]
+        return response(path, query)
+
+    monkeypatch.setattr(wire, "response", scaled_response)
+    original_builder = urllib.request.build_opener
+    total, charged, not_modified = Counter(), Counter(), Counter()
+    phase = "observe"
+
+    class Server:
+        def __init__(self, delegate):
+            self.delegate = delegate
+
+        def open(self, request, timeout):
+            result = self.delegate.open(request, timeout)
+            total[phase] += 1
+            if urllib.parse.urlsplit(request.full_url).path == "/graphql":
+                return result
+            if request.get_method() == "GET":
+                with result:
+                    raw = result.read()
+                etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                headers = Message()
+                headers["ETag"] = etag
+                if request.get_header("If-none-match") == etag:
+                    not_modified[phase] += 1
+                    raise urllib.error.HTTPError(
+                        request.full_url, 304, "Not Modified", headers, io.BytesIO()
+                    )
+                result = io.BytesIO(raw)
+                result.headers = headers
+            charged[phase] += 1
+            return result
+
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *h: Server(original_builder(*h))
+    )
+    with history.production_conditional_reads(TOKEN) as stats:
+        observed = _observe(_pins(terminal_tx) | {"expected_main_sha": wire.main})
+        assert (
+            observed["fresh_inventory"]["closed_issue_count"] == len(extra_issues) - 1
+        )
+        body = terminal.render_refreshed_terminal_projection_repair_authorization(
+            observed, implementation=implementation
+        )
+        cid, approval = _append_approval(wire, monkeypatch, body)
+        parent_rows.append(approval)
+        phase = "execute"
+        receipt = terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN,
+            observation=observed,
+            implementation=implementation,
+            owner_comment_id=cid,
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+            apply=True,
+        )
+        assert stats.not_modified == sum(not_modified.values())
+    assert receipt["terminal_projection_repair_verified"] is True
+    assert sends == ["refs", "repair-projection"]
+    assert all(not_modified[p] > 0 for p in ("observe", "execute"))
+    assert sum(charged.values()) < 4500
+    print(
+        "REFRESHED_REPAIR_CAPACITY",
+        json.dumps(
+            {
+                "visible_combined_rows": len(entries) + 2,
+                "visible_comments": len(static) + len(parent_rows) + 1,
+                "requests": total,
+                "simulated_primary_rest_charges": charged,
+                "server_304": not_modified,
+            },
+            sort_keys=True,
+        ),
+    )

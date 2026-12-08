@@ -117,7 +117,7 @@ def test_existing_commented_setup_uv_still_requires_its_version(
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     original_read = Path.read_text
     source = original_read(workflow, encoding="utf-8")
-    action = "        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+    action = "        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
     assert action in source
     mutated = source.replace(action + "\n", action + " # reviewed Action\n", 1)
 
@@ -161,7 +161,7 @@ def test_setup_uv_check_covers_yaml_suffix_as_well_as_yml(
         if path == new_path:
             return (
                 "jobs:\n  check:\n    steps:\n"
-                "      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+                "      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
                 + trailing_comment
                 + "\n"
                 '        with:\n          version: "0.10.0"\n'
@@ -186,7 +186,7 @@ def test_setup_uv_check_covers_yaml_suffix_as_well_as_yml(
         "      - {uses: 'astral-sh/setup-uv@v7'}",
         "      - uses: astral-sh/setup-uv@v7",
         '      - uses: "Astral-sh/Setup-uv@v7"',
-        '      - uses: "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"\n'
+        '      - uses: "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"\n'
         '        with:\n          version: "0.13.10"',
     ],
 )

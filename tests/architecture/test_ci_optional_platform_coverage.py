@@ -238,7 +238,7 @@ def test_windows_rl_runtime_uses_locked_extras_and_exact_cases() -> None:
     assert "UV_PYTHON_DOWNLOADS: never" in job
     assert 'CUDA_VISIBLE_DEVICES: ""' in job
     assert "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0" in job
-    assert "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d" in job
+    assert "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951" in job
     assert 'version: "0.13.10"' in job
     assert "uv sync --locked --extra dev --extra train-sb3 --extra learning-lab" in job
     assert "assert os.name == 'nt'" in job

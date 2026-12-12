@@ -2,7 +2,7 @@
 
 The original intent, journal and historical merge evidence remain immutable.
 This observation may describe a later main or unrelated inventory changes;
-it never reanchors a writer, substitutes for owner acceptance, or dispatches.
+it never reanchors a writer, grants dispatch authority, or dispatches.
 """
 
 from __future__ import annotations
@@ -47,9 +47,9 @@ def observe_terminal_repair_refresh(
     image with the old Issue projection. Recheck the original owner comment,
     affected histories and actual historical task merge/CI evidence. Bind
     the complete current visible inventory twice instead of treating drift
-    as authorized by the old digest. Current reviewed writer implementation,
-    fresh owner acceptance and a dedicated durable repair path remain
-    separate requirements. Explicit refresh_integration_evidence=True
+    as authorized by the old digest. The reviewed writer and its durable
+    repair policy (legacy approval or autonomous v4) remain separate from
+    this read-only observation. Explicit refresh_integration_evidence=True
     separately binds current semantic Task-gate evidence, preserving the
     original raw digest rather than pretending it was reconstructed.
     No remote writes or new journal records.

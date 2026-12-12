@@ -1628,3 +1628,111 @@ def test_partial_reconciliation_rejects_main_drift_during_final_readback(
     assert path.read_bytes() == original
     assert wire.comment["body"] == wire.plan.old_comment_body
     assert [kind for kind, _ in wire.writes] == ["refs"]
+
+
+def test_reviewed_merge_ignores_nonmaterial_nested_metadata_between_reads(
+    env, monkeypatch
+):
+    wire, directory = env
+    api = http._WriterApi(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        source_repository=wire.root,
+        implementation=wire.impl_pins,
+    )
+    original = wire.response
+    reads = 0
+
+    def response(path, query):
+        nonlocal reads
+        row = original(path, query)
+        if path.endswith(f"/pulls/{wire.impl_pr}"):
+            reads += 1
+            row = deepcopy(row)
+            for side in ("base", "head"):
+                row[side]["repo"].update(
+                    pushed_at=f"2026-12-13T00:00:{reads:02d}Z",
+                    size=1000 + reads,
+                    open_issues_count=reads,
+                    stargazers_count=reads,
+                    subscribers_count=reads,
+                )
+                row[side]["user"] = {"id": OWNER_ID, "followers": reads}
+        return row
+
+    monkeypatch.setattr(wire, "response", response)
+    assert api._require_reviewed_merge(wire.impl_pins, previous=None) == wire.main
+    assert reads == 2
+    assert not wire.writes and not list(directory.iterdir())
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "id",
+        "node_id",
+        "author",
+        "head_ref",
+        "base_sha",
+        "repository_id",
+        "repository_node",
+        "repository_name",
+        "head_sha",
+        "base_ref",
+        "merge_sha",
+        "merged",
+        "draft",
+        "state",
+    ],
+)
+def test_reviewed_merge_still_refuses_material_drift_between_reads(
+    env, monkeypatch, field
+):
+    wire, directory = env
+    api = http._WriterApi(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        source_repository=wire.root,
+        implementation=wire.impl_pins,
+    )
+    original = wire.response
+    reads = 0
+
+    def response(path, query):
+        nonlocal reads
+        row = original(path, query)
+        if path.endswith(f"/pulls/{wire.impl_pr}"):
+            reads += 1
+            row = deepcopy(row)
+            if reads == 2:
+                target, key, value = {
+                    "id": (row, "id", row["id"] + 1),
+                    "node_id": (row, "node_id", "PR_other"),
+                    "author": (row["user"], "id", OWNER_ID + 1),
+                    "head_ref": (row["head"], "ref", "fix/other"),
+                    "base_sha": (row["base"], "sha", wire.old),
+                    "repository_id": (row["head"]["repo"], "id", wire.repo["id"] + 1),
+                    "repository_node": (row["base"]["repo"], "node_id", "R_other"),
+                    "repository_name": (
+                        row["head"]["repo"],
+                        "full_name",
+                        "other/project",
+                    ),
+                    "head_sha": (row["head"], "sha", wire.old),
+                    "base_ref": (row["base"], "ref", "other"),
+                    "merge_sha": (row, "merge_commit_sha", wire.old),
+                    "merged": (row, "merged", False),
+                    "draft": (row, "draft", True),
+                    "state": (row, "state", "open"),
+                }[field]
+                assert target[key] != value
+                target[key] = value
+        return row
+
+    monkeypatch.setattr(wire, "response", response)
+    with pytest.raises(ValueError):
+        api._require_reviewed_merge(wire.impl_pins, previous=None)
+    assert reads == 2
+    assert not wire.writes and not list(directory.iterdir())

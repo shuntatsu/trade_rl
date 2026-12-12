@@ -720,9 +720,10 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
     )
 
 
+@pytest.mark.parametrize("autonomous", [False, True])
 @pytest.mark.parametrize("lost_ack", [False, True])
 def test_refreshed_integration_rebind_after_repository_metadata_drift(
-    terminal_tx, monkeypatch, lost_ack
+    terminal_tx, monkeypatch, lost_ack, autonomous
 ):
     import json
     import os
@@ -753,16 +754,43 @@ def test_refreshed_integration_rebind_after_repository_metadata_drift(
         observation, implementation=args["implementation"]
     )
     assert "cooperative-terminal-projection-repair-authorization-v3" in body
-    cid, _ = _append_approval(wire, monkeypatch, body)
+    approval = {}
+    if not autonomous:
+        cid, _ = _append_approval(wire, monkeypatch, body)
+        approval = {"owner_comment_id": cid}
     recovery = dict(
         observation=observation,
         implementation=args["implementation"],
-        owner_comment_id=cid,
+        **approval,
         source_repository=wire.root,
         journal_directory=journal.parent,
         apply=True,
     )
     frozen = _snapshot(terminal_tx)
+    if autonomous:
+        with pytest.raises(ValueError):
+            terminal.execute_refreshed_terminal_projection_repair(
+                TOKEN, **(recovery | {"apply": False})
+            )
+        assert _snapshot(terminal_tx) == frozen
+        # The absence of a fresh comment never substitutes for authenticated
+        # owner/repository permission. Refuse before creating a repair journal.
+        with monkeypatch.context() as patch:
+            patch.setitem(wire.repo["permissions"], "admin", False)
+            with pytest.raises(
+                ValueError,
+                match="production history repository identity or permissions differ",
+            ):
+                terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+        assert _snapshot(terminal_tx) == frozen
+        with pytest.raises(ValueError, match="autonomous recovery cannot claim"):
+            terminal._recovery_comment(
+                {"schema": terminal._AUTONOMOUS_REPAIR_SCHEMA}, 1
+            )
+        with pytest.raises(ValueError, match="positive native integer"):
+            terminal._recovery_comment(
+                {"schema": terminal._REBOUND_REPAIR_SCHEMA}, None
+            )
     # A different, still-valid review receipt is fresh material, not cosmetic.
     from tools.independent_research_review import _render_receipt
 
@@ -835,20 +863,27 @@ def test_refreshed_integration_rebind_after_repository_metadata_drift(
             expected_repair_sha256=hashlib.sha256(repair_raw).hexdigest(),
             expected_repair_stage=rows[-1]["stage"],
         )
-        rb_body = terminal.render_refreshed_terminal_repair_readback_authorization(
-            **readback
-        )
-        assert "cooperative-terminal-repair-readback-authorization-v3" in rb_body
-        rid, _ = _append_approval(wire, monkeypatch, rb_body)
+        rb_approval = {}
+        if not autonomous:
+            rb_body = terminal.render_refreshed_terminal_repair_readback_authorization(
+                **readback
+            )
+            assert "cooperative-terminal-repair-readback-authorization-v3" in rb_body
+            rid, _ = _append_approval(wire, monkeypatch, rb_body)
+            rb_approval = {"owner_comment_id": rid}
         receipt = terminal.record_refreshed_terminal_repair_readback(
             TOKEN,
             **readback,
-            owner_comment_id=rid,
+            **rb_approval,
             source_repository=wire.root,
             journal_directory=journal.parent,
             record=True,
         )
-        assert receipt["schema"] == "cooperative_terminal_repair_readback_v3"
+        assert receipt["schema"] == (
+            "cooperative_terminal_repair_readback_v4"
+            if autonomous
+            else "cooperative_terminal_repair_readback_v3"
+        )
         assert receipt["terminal_repair_readback_verified"] is True
         assert receipt["remote_writes"] is receipt["projection_ack_observed"] is False
         assert repair.read_bytes() == repair_raw
@@ -856,8 +891,18 @@ def test_refreshed_integration_rebind_after_repository_metadata_drift(
         receipt = terminal.execute_refreshed_terminal_projection_repair(
             TOKEN, **recovery
         )
-        assert receipt["schema"] == "cooperative_terminal_projection_repair_v3"
+        assert receipt["schema"] == (
+            "cooperative_terminal_projection_repair_v4"
+            if autonomous
+            else "cooperative_terminal_projection_repair_v3"
+        )
         assert receipt["terminal_projection_repair_verified"] is True
+    if autonomous:
+        assert receipt["owner_comment_id"] is None
+        assert receipt["manifest"]["execution_policy"] == terminal._AUTONOMOUS_POLICY
+        assert "owner_statement" not in receipt["manifest"]
+        assert not receipt["registry_cas_dispatched"]
+        assert receipt["owner_authorization_observed"] is False
     assert (
         receipt["manifest"]["original_integration_evidence_sha256"]
         == original["integration_evidence_sha256"]
@@ -877,3 +922,105 @@ def test_refreshed_integration_rebind_after_repository_metadata_drift(
     with pytest.raises(FileExistsError):
         terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
     assert sends == ["refs", "repair-projection"]
+
+
+def test_autonomous_repair_requires_semantic_observation_and_explicit_machine_mode(
+    tmp_path,
+):
+    # No owner comment or interactive terminal is needed. Invalid or missing
+    # observations must still fail before any journal or network work.
+    kwargs = dict(
+        observation={},
+        implementation={},
+        source_repository=tmp_path,
+        journal_directory=tmp_path,
+    )
+    with pytest.raises(ValueError, match="explicit"):
+        terminal.execute_refreshed_terminal_projection_repair(TOKEN, **kwargs)
+    with pytest.raises(ValueError, match="semantic observation"):
+        terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN, **kwargs, apply=True
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_autonomous_cli_uses_fresh_observation_without_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from tools import github_coordination_terminal_repair_cli as cli
+
+    implementation = tmp_path / "implementation.json"
+    implementation.write_text('{"test":"pin"}')
+    calls = []
+
+    def observe(token, **kwargs):
+        assert token == TOKEN
+        assert kwargs["refresh_integration_evidence"] is True
+        assert kwargs["expected_journal_sha256"] == "d" * 64
+        calls.append("observe")
+        return {"observation": "fresh"}
+
+    def execute(token, **kwargs):
+        assert token == TOKEN
+        assert kwargs["observation"] == {"observation": "fresh"}
+        assert kwargs["implementation"] == {"test": "pin"}
+        assert kwargs["apply"] is True
+        assert "owner_comment_id" not in kwargs
+        calls.append("apply")
+        return {"verified": True}
+
+    monkeypatch.setenv("GH_TOKEN", TOKEN)
+    monkeypatch.setattr(cli, "observe_terminal_repair_refresh", observe)
+    monkeypatch.setattr(
+        terminal, "execute_refreshed_terminal_projection_repair", execute
+    )
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("unexpected prompt"))
+    args = [
+        "--before-oid",
+        "a" * 40,
+        "--candidate-oid",
+        "b" * 40,
+        "--evidence-sha256",
+        "c" * 64,
+        "--journal-sha256",
+        "d" * 64,
+        "--main-sha",
+        "e" * 40,
+        "--source-repository",
+        str(tmp_path),
+        "--journal-directory",
+        str(tmp_path),
+    ]
+    assert cli.main([*args, "--observe"]) == 0
+    assert calls == ["observe"]
+    assert json.loads(capsys.readouterr().out) == {"observation": "fresh"}
+    calls.clear()
+    assert (
+        cli.main([*args, "--apply", "--implementation-json", str(implementation)]) == 0
+    )
+    assert calls == ["observe", "apply"]
+    assert json.loads(capsys.readouterr().out) == {"verified": True}
+    calls.clear()
+
+    def uncertain(token, **kwargs):
+        calls.append("apply")
+        raise terminal.tx.RolloverReconciliationRequired("sensitive response")
+
+    monkeypatch.setattr(
+        terminal, "execute_refreshed_terminal_projection_repair", uncertain
+    )
+    assert (
+        cli.main([*args, "--apply", "--implementation-json", str(implementation)]) == 2
+    )
+    assert calls == ["observe", "apply"]
+    report = json.loads(capsys.readouterr().out)
+    assert report["retry_authorized"] is False and report["inspect_required"] is True
+    assert "sensitive response" not in str(report)
+    calls.clear()
+    monkeypatch.delenv("GH_TOKEN")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--observe"])
+    assert error.value.code == 2 and calls == []

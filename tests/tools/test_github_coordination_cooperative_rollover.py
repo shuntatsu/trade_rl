@@ -1735,4 +1735,228 @@ def test_reviewed_merge_still_refuses_material_drift_between_reads(
     with pytest.raises(ValueError):
         api._require_reviewed_merge(wire.impl_pins, previous=None)
     assert reads == 2
+
+
+def _autonomous_evidence(wire):
+    evidence = deepcopy(wire.evidence)
+    evidence.pop("owner_statement")
+    evidence["schema"] = "cooperative_rollover_policy_evidence_v3"
+    evidence["execution_policy"] = "authenticated_owner_exact_expired_rollover_v1"
+    raw = tx._canonical_record(evidence)
+    return evidence, dict(
+        evidence_bytes=raw,
+        expected_evidence_sha256=hashlib.sha256(raw).hexdigest(),
+        owner_comment_id=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,state,stage,writes",
+    [
+        ("verified", "AFTER_OBSERVED_UNATTRIBUTED", "VERIFIED", ["refs", "projection"]),
+        (
+            "ref-reject",
+            "BEFORE_OBSERVED_NOT_PROOF_UNAPPLIED",
+            "REF-DISPATCH-INTENT",
+            ["refs"],
+        ),
+        (
+            "ref-ack-loss",
+            "REGISTRY_AFTER_PROJECTION_BEFORE_HOLD",
+            "REF-DISPATCH-INTENT",
+            ["refs"],
+        ),
+        (
+            "projection-ack-loss",
+            "AFTER_OBSERVED_UNATTRIBUTED",
+            "PROJECTION-DISPATCH-INTENT",
+            ["refs", "projection"],
+        ),
+    ],
+)
+def test_autonomous_rollover_policy(env, monkeypatch, mode, state, stage, writes):
+    wire, directory = env
+    evidence, pins = _autonomous_evidence(wire)
+    wire.approval = None
+    wire.parent_issue["comments"] = 0
+    before = wire.git("for-each-ref")
+    old_comment = deepcopy(wire.comment)
+    for changes in (
+        {"apply": False},
+        {"owner_comment_id": wire.approval_id},
+        {"evidence_files": {}},
+        {"expected_evidence_sha256": "f" * 64},
+    ):
+        with pytest.raises(ValueError):
+            wire.execute(directory, **(pins | changes))
+    # A legacy statement cannot be repurposed as a machine authorization.
+    with pytest.raises(ValueError):
+        wire.execute(directory, owner_comment_id=None)
+    with monkeypatch.context() as patch:
+        patch.setitem(wire.repo["permissions"], "push", False)
+        with pytest.raises(ValueError, match="identity or permissions"):
+            wire.execute(directory, **pins)
+    assert not list(directory.iterdir()) and not wire.writes
+    assert wire.git("for-each-ref") == before and wire.comment == old_comment
+    if mode == "verified":
+        receipt = wire.execute(directory, **pins)
+        assert receipt["schema"] == "cooperative_expired_rollover_observation_v2"
+        assert receipt["owner_authorization_observed"] is False
+        assert (
+            receipt["execution_policy"]
+            == "authenticated_owner_exact_expired_rollover_v1"
+        )
+        assert receipt["registry_persisted"] is receipt["projection_published"] is True
+        assert receipt["worker_execution_authorized"] is False
+    else:
+        wire.write_fault = mode
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            wire.execute(directory, **pins)
+        wire.write_fault = None
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    raw = path.read_bytes()
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert rows[-1]["stage"] == stage
+    auth = rows[0]["intent"]["owner_authorization"]
+    assert auth["owner_comment_id"] is auth["owner_body_sha256"] is None
+    assert auth["evidence_manifest"] == evidence
+    assert "owner_statement" not in auth["evidence_manifest"]
+    assert [x[0] for x in wire.writes] == writes
+    observed = core.recover_cooperative_rollover(
+        TOKEN,
+        task_id=TASK,
+        epoch=1,
+        expected_before_oid=wire.registry_oid,
+        expected_candidate_oid=wire.candidate,
+        expected_evidence_sha256=pins["expected_evidence_sha256"],
+        journal_directory=directory,
+    )
+    assert observed["state"] == state and observed["journal_stage"] == stage
+    assert observed["retry_authorized"] is False
+    with pytest.raises(FileExistsError):
+        wire.execute(directory, **pins)
+    assert path.read_bytes() == raw and [x[0] for x in wire.writes] == writes
+    assert wire.approval is None and wire.parent_issue["comments"] == 0
+    # A later terminal transaction must be able to consume the genuine v3
+    # rollover journal, without inventing a historical approval ID.
+    if mode == "verified":
+        from tests.tools.test_github_coordination_terminal_observation import (
+            finish_task_merge,
+        )
+        from tests.tools.test_github_coordination_terminal_transaction import (
+            build_terminal_tx,
+        )
+        from tools import github_coordination_terminal_transaction as terminal
+
+        wire.evidence_digest = pins["expected_evidence_sha256"]
+        wire.new_ci = False
+        merged = finish_task_merge(wire, directory, monkeypatch)
+        _, _, args, sends, _, journal, _ = build_terminal_tx(
+            merged, monkeypatch, autonomous=True
+        )
+        outcome = terminal.execute_cooperative_terminal_task(TOKEN, **args)
+        assert outcome["registry_persisted"] is outcome["projection_published"] is True
+        assert outcome["owner_authorization_observed"] is False
+        assert sends == ["refs", "projection"]
+        assert path.read_bytes() == raw
+        assert wire.parent_issue["comments"] == 0
+        assert json.loads(journal.read_bytes().splitlines()[-1])["stage"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("stage", ["REF-DISPATCH-INTENT", "PROJECTION-DISPATCH-INTENT"])
+def test_autonomous_rollover_review_revocation(env, monkeypatch, stage):
+    wire, directory = env
+    _, pins = _autonomous_evidence(wire)
+    wire.approval = None
+    wire.parent_issue["comments"] = 0
+    old = deepcopy(wire.comment)
+    record = tx._record
+
+    def revoke(stream, current, **fields):
+        record(stream, current, **fields)
+        if current == stage:
+            wire.block_review_pr = wire.impl_pr
+
+    monkeypatch.setattr(tx, "_record", revoke)
+    with pytest.raises((ValueError, tx.RolloverReconciliationRequired)):
+        wire.execute(directory, **pins)
+    path = directory / f"rollover-{wire.registry_oid}.jsonl"
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert rows[-1]["stage"] == stage
+    assert [x[0] for x in wire.writes] == (
+        [] if stage == "REF-DISPATCH-INTENT" else ["refs"]
+    )
+    assert wire.comment == old and wire.approval is None
+    with pytest.raises(FileExistsError):
+        wire.execute(directory, **pins)
+
+
+@pytest.mark.parametrize(
+    "fault", ["unresolved", "wrong-policy", "mixed-statement", "wrong-review-tree"]
+)
+def test_autonomous_rollover_refuses_material_or_policy_drift(env, fault):
+    wire, directory = env
+    evidence, pins = _autonomous_evidence(wire)
+    wire.approval = None
+    wire.parent_issue["comments"] = 0
+    if fault == "unresolved":
+        evidence["unresolved"] = ["conflicting Task activity"]
+    elif fault == "wrong-policy":
+        evidence["execution_policy"] = "not-the-reviewed-policy"
+    elif fault == "mixed-statement":
+        evidence["owner_statement"] = core._OWNER_STATEMENT
+    else:
+        evidence["conflict_review"]["candidate_tree"] = "f" * 40
+    raw = tx._canonical_record(evidence)
+    with pytest.raises(ValueError):
+        wire.execute(
+            directory,
+            **(
+                pins
+                | {
+                    "evidence_bytes": raw,
+                    "expected_evidence_sha256": hashlib.sha256(raw).hexdigest(),
+                }
+            ),
+        )
     assert not wire.writes and not list(directory.iterdir())
+
+
+def test_autonomous_rollover_journal_rejects_mixed_authorization(env):
+    import os
+
+    wire, directory = env
+    _, pins = _autonomous_evidence(wire)
+    wire.approval = None
+    wire.parent_issue["comments"] = 0
+    wire.write_fault = "ref-ack-loss"
+    with pytest.raises(tx.RolloverReconciliationRequired):
+        wire.execute(directory, **pins)
+    name = f"rollover-{wire.registry_oid}.jsonl"
+    path = directory / name
+    raw = path.read_bytes()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert (
+            tx._read_journal(fd, name, expected=None, schema=core._SCHEMA)[0][-1][
+                "stage"
+            ]
+            == "REF-DISPATCH-INTENT"
+        )
+        for field, value in (
+            ("owner_comment_id", wire.approval_id),
+            ("owner_body_sha256", "a" * 64),
+            ("evidence_sha256", "f" * 64),
+        ):
+            rows = [json.loads(line) for line in raw.splitlines()]
+            for row in rows:
+                row["intent"]["owner_authorization"][field] = value
+            path.write_bytes(
+                b"".join(tx._canonical_record(row) + b"\n" for row in rows)
+            )
+            with pytest.raises(ValueError, match="policy journal authorization"):
+                tx._read_journal(fd, name, expected=None, schema=core._SCHEMA)
+    finally:
+        path.write_bytes(raw)
+        os.close(fd)
+    assert [x[0] for x in wire.writes] == ["refs"]

@@ -109,6 +109,8 @@ jobs:
             tests/tools/test_github_coordination_terminal_transaction.py::test_autonomous_original_terminal_readback_cli \
             'tests/tools/test_github_coordination_terminal_transaction.py::test_autonomous_terminal_task_policy[verified]' \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
+            tests/tools/test_github_coordination_cooperative_rollover.py::test_autonomous_rollover_policy \
+            'tests/tools/test_github_coordination_partial_reconciliation.py::test_autonomous_partial_reconciliation_and_readback[policy-True]' \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_merge_ignores_nonmaterial_nested_metadata_between_reads \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_merge_still_refuses_material_drift_between_reads \

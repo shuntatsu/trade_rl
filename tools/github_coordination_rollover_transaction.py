@@ -56,6 +56,8 @@ from tools.github_workflow_ref_guard import (
 
 _ZERO = "0" * 40
 _MAX_JOURNAL = 1024 * 1024
+_POLICY_EVIDENCE_SCHEMA = "cooperative_rollover_policy_evidence_v3"
+_ROLLOVER_POLICY = "authenticated_owner_exact_expired_rollover_v1"
 _PREPARED_ARCHIVE_PREFIX = "abandoned-prepared-rollover-"
 _PREPARED_ARCHIVE = re.compile(
     r"abandoned-prepared-rollover-([0-9a-f]{40})-([0-9a-f]{64})\.jsonl"
@@ -526,6 +528,54 @@ def _directory_identity(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_mode, info.st_uid
 
 
+def _cooperative_journal_owner_comment(auth: object) -> int | None:
+    """Validate policy/legacy mode before a production journal clears a hold."""
+    if type(auth) is not dict or type(auth.get("evidence_manifest")) is not dict:
+        raise ValueError("production journal authorization differs")
+    manifest = auth["evidence_manifest"]
+    comment = auth.get("owner_comment_id")
+    if manifest.get("schema") == _POLICY_EVIDENCE_SCHEMA:
+        if (
+            comment is not None
+            or set(auth)
+            != {
+                "evidence_sha256",
+                "owner_comment_id",
+                "owner_body_sha256",
+                "binding",
+                "implementation",
+                "archive_digests",
+                "evidence_manifest",
+            }
+            or auth["owner_body_sha256"] is not None
+            or set(manifest)
+            != {
+                "schema",
+                "binding",
+                "archive",
+                "conflict_review",
+                "implementation",
+                "unresolved",
+                "execution_policy",
+            }
+            or manifest["execution_policy"] != _ROLLOVER_POLICY
+            or manifest["unresolved"] != []
+            or hashlib.sha256(_canonical_record(manifest)).hexdigest()
+            != auth["evidence_sha256"]
+            or _canonical_record({"value": auth["binding"]})
+            != _canonical_record({"value": manifest["binding"]})
+            or _canonical_record({"value": auth["implementation"]})
+            != _canonical_record({"value": manifest["implementation"]})
+        ):
+            raise ValueError("rollover policy journal authorization differs")
+        return None
+    if type(comment) is not int or comment < 1:
+        raise ValueError(
+            "journal owner approval comment requires positive native integer"
+        )
+    return comment
+
+
 def _read_journal(
     directory: int,
     name: str,
@@ -606,6 +656,8 @@ def _read_journal(
             )
         ):
             raise ValueError("rollover journal intent differs")
+        if schema == "cooperative_expired_rollover_intent_v1":
+            _cooperative_journal_owner_comment(intent.get("owner_authorization"))
         raw_timing = intent["new_projection"]["lease_timing"]
         if type(raw_timing) is not dict or set(raw_timing) != {
             "heartbeat_us",

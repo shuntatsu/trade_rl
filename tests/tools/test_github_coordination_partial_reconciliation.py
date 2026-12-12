@@ -154,7 +154,7 @@ def partial(tmp_path, monkeypatch):
     return wire, directory, original
 
 
-def preview(wire, directory, original):
+def preview(wire, directory, original, **options):
     from tools import github_coordination_partial_reconciliation as repair
 
     return repair.observe_partial_reconciliation_binding(
@@ -169,6 +169,7 @@ def preview(wire, directory, original):
         source_repository=wire.root,
         implementation=wire.impl_pins,
         journal_directory=directory,
+        **options,
     )
 
 
@@ -494,3 +495,206 @@ def test_repair_requires_distinct_owner_comment_and_explicit_apply(partial):
     assert original.read_bytes() == before
     assert not list(directory.glob("rollover-resolution-*"))
     assert [kind for kind, _ in wire.writes] == ["refs"]
+
+
+@pytest.fixture(params=["legacy", "policy"])
+def policy_partial(request, tmp_path, monkeypatch):
+    """Real journal stages in the native Git / synthetic HTTP fixture."""
+    from tests.tools.test_github_coordination_cooperative_rollover import (
+        _autonomous_evidence,
+    )
+
+    monkeypatch.setattr(
+        "tools.github_coordination_production_rollover_preview._clock", lambda: NOW
+    )
+    monkeypatch.setattr(tx, "_clock", lambda: NOW)
+    wire = ReconciliationWire(tmp_path, monkeypatch)
+    wire.setup_authorization()
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    if request.param == "legacy":
+        wire.write_fault = "revoked-after-cas"
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            wire.execute(directory)
+        wire.write_fault = None
+    else:
+        _, pins = _autonomous_evidence(wire)
+        wire.evidence_digest = pins["expected_evidence_sha256"]
+        wire.approval = None
+        wire.parent_issue["comments"] = 0
+        record = tx._record
+
+        def interrupt(stream, stage, **fields):
+            record(stream, stage, **fields)
+            if stage == "REF-ACKNOWLEDGED":
+                raise RuntimeError("fixture interruption after CAS ACK")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tx, "_record", interrupt)
+            with pytest.raises(tx.RolloverReconciliationRequired):
+                wire.execute(directory, **pins)
+    wire.terminal_new_ci = True
+    monkeypatch.setattr(tx, "_clock", lambda: NOW + timedelta(hours=2))
+    original = directory / f"rollover-{wire.registry_oid}.jsonl"
+    return wire, directory, original
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_autonomous_partial_reconciliation_and_readback(
+    policy_partial, monkeypatch, interrupt
+):
+    import json
+
+    from tests.tools.test_rollover_acknowledged_readback import finalize
+    from tools import github_coordination_partial_reconciliation as repair
+
+    wire, directory, original = policy_partial
+    old = original.read_bytes()
+    wire.advance_reviewed_main()
+    refs = wire.git("for-each-ref")
+    parent_comments = wire.parent_issue["comments"]
+    approval = deepcopy(wire.approval)
+    result = preview(wire, directory, original, autonomous=True)
+    manifest = result["manifest"]
+    assert (
+        manifest["schema"] == "cooperative_partial_projection_reconciliation_policy_v2"
+    )
+    assert (
+        manifest["execution_policy"]
+        == "authenticated_owner_exact_partial_projection_only_v1"
+    )
+    assert "owner_statement" not in manifest
+    assert result["decision"] == "HOLD"
+    raw = tx._canonical_record(manifest)
+    assert hashlib.sha256(raw).hexdigest() == result["manifest_sha256"]
+    assert not list(directory.glob("rollover-resolution-*"))
+    with pytest.raises(ValueError):
+        execute(wire, directory, raw, owner_comment_id=wire.approval_id)
+    with pytest.raises(ValueError):
+        execute(wire, directory, raw, owner_comment_id=None, apply=False)
+    with monkeypatch.context() as patch:
+        patch.setitem(wire.repo["permissions"], "push", False)
+        with pytest.raises(ValueError):
+            execute(wire, directory, raw, owner_comment_id=None)
+    assert not list(directory.glob("rollover-resolution-*"))
+    assert [k for k, _ in wire.writes] == ["refs"]
+    assert wire.git("for-each-ref") == refs
+
+    params = dict(
+        source_repository=wire.root,
+        evidence_bytes=raw,
+        expected_evidence_sha256=result["manifest_sha256"],
+        journal_directory=directory,
+        apply=True,
+    )
+    path = directory / f"rollover-resolution-{wire.registry_oid}.jsonl"
+    if interrupt:
+        observe = repair._observe_material
+
+        def after_ack(*args, **kwargs):
+            if kwargs["published"]:
+                raise RuntimeError("fixture interruption after PATCH ACK")
+            return observe(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(repair, "_observe_material", after_ack)
+            with pytest.raises(tx.RolloverReconciliationRequired):
+                repair.execute_partial_projection_reconciliation(TOKEN, **params)
+        assert (
+            inspect_repair(wire, directory, raw)["original_rollover_resolved"] is False
+        )
+        saved = path.read_bytes()
+        assert json.loads(saved.splitlines()[-1])["stage"] == "ACKNOWLEDGED"
+        recovered = finalize((wire, directory, original, path, raw))
+        assert recovered["schema"] == "cooperative_acknowledged_projection_readback_v2"
+        assert recovered["remote_writes"] is False
+        assert path.read_bytes() == saved
+    else:
+        recovered = repair.execute_partial_projection_reconciliation(TOKEN, **params)
+        assert recovered["schema"] == "cooperative_partial_projection_resolution_v2"
+    assert recovered["owner_comment_id"] is None
+    assert recovered["owner_authorization_observed"] is False
+    assert recovered["execution_policy"] == manifest["execution_policy"]
+    assert recovered["original_rollover_resolved"] is True
+    assert (
+        recovered["retry_authorized"]
+        is recovered["worker_execution_authorized"]
+        is False
+    )
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert rows[0]["owner_comment_id"] is rows[0]["owner_body_sha256"] is None
+    assert inspect_repair(wire, directory, raw)["original_rollover_resolved"] is True
+    fd = tx._open_journal_directory(directory, exclusive=True)
+    try:
+        new_name = f"rollover-{wire.candidate}.jsonl"
+        verified = tx._require_no_prior_intent(
+            fd,
+            new_name,
+            schema=core._SCHEMA,
+            verify_resolved_prior=prior_verifier(wire),
+        )
+        assert set(verified) == {original.name}
+        tx._require_resolved_prior_unchanged(fd, verified, schema=core._SCHEMA)
+    finally:
+        os.close(fd)
+    with pytest.raises(FileExistsError):
+        repair.execute_partial_projection_reconciliation(TOKEN, **params)
+    assert original.read_bytes() == old
+    assert wire.git("for-each-ref") == refs
+    assert wire.comment["body"] == wire.plan.new_comment_body
+    assert wire.parent_issue["comments"] == parent_comments
+    assert wire.approval == approval
+    assert [kind for kind, _ in wire.writes] == ["refs", "projection"]
+
+
+@pytest.mark.parametrize("fault", ["review", "closed-policy", "lost-ack"])
+def test_autonomous_partial_reconciliation_stops_without_replay(
+    partial, monkeypatch, fault
+):
+    import json
+
+    from tests.tools.test_rollover_acknowledged_readback import finalize
+
+    wire, directory, original = partial
+    saved = original.read_bytes()
+    raw = tx._canonical_record(
+        preview(wire, directory, original, autonomous=True)["manifest"]
+    )
+    old = deepcopy(wire.comment)
+    refs = wire.git("for-each-ref")
+    record = tx._record
+
+    def drift(stream, stage, **fields):
+        record(stream, stage, **fields)
+        if stage == "DISPATCH-INTENT":
+            if fault == "review":
+                wire.block_review_pr = wire.impl_pr
+            elif fault == "closed-policy":
+                wire.parent_issue["state"] = "closed"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx, "_record", drift)
+        if fault == "lost-ack":
+            wire.write_fault = "projection-ack-loss"
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            execute(wire, directory, raw, owner_comment_id=None)
+    wire.write_fault = None
+    wire.block_review_pr = None
+    wire.parent_issue["state"] = "open"
+    path = directory / f"rollover-resolution-{wire.registry_oid}.jsonl"
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert rows[-1]["stage"] == "DISPATCH-INTENT"
+    assert [k for k, _ in wire.writes] == (
+        ["refs", "projection"] if fault == "lost-ack" else ["refs"]
+    )
+    if fault == "lost-ack":
+        assert wire.comment["body"] == wire.plan.new_comment_body
+    else:
+        assert wire.comment == old
+    with pytest.raises(ValueError, match="exact acknowledged resolution digest"):
+        finalize((wire, directory, original, path, raw))
+    assert not list(directory.glob("projection-readback-rollover-*"))
+    assert inspect_repair(wire, directory, raw)["original_rollover_resolved"] is False
+    with pytest.raises(FileExistsError):
+        execute(wire, directory, raw, owner_comment_id=None)
+    assert original.read_bytes() == saved and wire.git("for-each-ref") == refs

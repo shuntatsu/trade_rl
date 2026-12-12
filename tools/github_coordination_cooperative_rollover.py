@@ -1,9 +1,9 @@
 """Owner-authorized production rollover; an observed HOLD is never a grant.
 
-The trusted owner must approve a fresh, exact scoped reconciliation and
-reviewed source. Nonessential historical archives are optional; unavailable
+The authenticated coordinator requires fresh exact scoped reconciliation
+and reviewed source, under v3 policy or a legacy owner comment. Nonessential historical archives are optional; unavailable
 records are not proof of absence. Material conflicts still prevent dispatch.
-The approval remains owner-attested, not proof of global historical completeness. Only the
+Neither policy nor approval proves global historical completeness. Only the
 fixed production transport can execute the public mutation entry point.
 """
 
@@ -49,6 +49,8 @@ from tools.github_lease_reconciliation import _sha
 _SCHEMA = "cooperative_expired_rollover_intent_v1"
 _LEGACY_EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v1"
 _EVIDENCE_SCHEMA = "cooperative_rollover_owner_evidence_v2"
+_POLICY_EVIDENCE_SCHEMA = tx._POLICY_EVIDENCE_SCHEMA
+_ROLLOVER_POLICY = tx._ROLLOVER_POLICY
 _MAX_EVIDENCE_BYTES = 64 * 1024
 _MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 _ARCHIVE_SCOPES = frozenset(
@@ -94,6 +96,9 @@ class _ProductionTransport(tx._RolloverTransport, Protocol):
     def workflow_histories(self, affected: dict[str, str]) -> list[dict[str, Any]]: ...
     def historical_prs(self, branches: tuple[str, ...]) -> list[dict[str, Any]]: ...
     def require_owner_acceptance(self, comment_id: int, body: str) -> None: ...
+    def require_rollover_authorization(
+        self, comment_id: int | None, body: str | None
+    ) -> None: ...
     def require_reviewed_implementation(
         self, main: str, evidence: dict[str, Any]
     ) -> None: ...
@@ -285,6 +290,7 @@ def _decode_manifest(
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
     allow_legacy: bool = False,
+    autonomous: bool = False,
 ) -> tuple[dict[str, Any], set[str]]:
     if type(raw) is not bytes or not 0 < len(raw) <= _MAX_EVIDENCE_BYTES:
         raise ValueError(
@@ -307,17 +313,32 @@ def _decode_manifest(
             "conflict_review",
             "implementation",
             "unresolved",
-            "owner_statement",
+            "execution_policy" if autonomous else "owner_statement",
         },
         "owner evidence",
     )
-    legacy = allow_legacy is True and evidence["schema"] == _LEGACY_EVIDENCE_SCHEMA
+    legacy = (
+        not autonomous
+        and allow_legacy is True
+        and evidence["schema"] == _LEGACY_EVIDENCE_SCHEMA
+    )
     statement = _LEGACY_OWNER_STATEMENT if legacy else _OWNER_STATEMENT
+    expected_schema = (
+        _POLICY_EVIDENCE_SCHEMA
+        if autonomous
+        else _LEGACY_EVIDENCE_SCHEMA
+        if legacy
+        else _EVIDENCE_SCHEMA
+    )
     if (
         tx._canonical_record(evidence) != raw
         or type(evidence["schema"]) is not str
-        or (not legacy and evidence["schema"] != _EVIDENCE_SCHEMA)
-        or evidence["owner_statement"] != statement
+        or evidence["schema"] != expected_schema
+        or (
+            evidence["execution_policy"] != _ROLLOVER_POLICY
+            if autonomous
+            else evidence["owner_statement"] != statement
+        )
     ):
         raise ValueError("owner evidence canonical bytes or statement differs")
     if type(evidence["unresolved"]) is not list or evidence["unresolved"]:
@@ -398,9 +419,13 @@ def _decode_evidence(
     *,
     preview: ExpiredRolloverPreview,
     candidate_oid: str,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     evidence, digests = _decode_manifest(
-        raw, preview=preview, candidate_oid=candidate_oid
+        raw,
+        preview=preview,
+        candidate_oid=candidate_oid,
+        autonomous=autonomous,
     )
     if (
         type(files) is not dict
@@ -578,7 +603,7 @@ def _execute(
     evidence_bytes: bytes,
     evidence_files: dict[str, bytes],
     expected_evidence_sha256: str,
-    owner_comment_id: int,
+    owner_comment_id: int | None,
     journal_directory: Path,
     apply: bool = False,
 ) -> dict[str, object]:
@@ -592,15 +617,28 @@ def _execute(
         or hashlib.sha256(evidence_bytes).hexdigest() != digest
     ):
         raise ValueError("expected owner evidence SHA-256 differs")
+    autonomous = owner_comment_id is None
     evidence = _decode_evidence(
-        evidence_bytes, evidence_files, preview=preview, candidate_oid=candidate
+        evidence_bytes,
+        evidence_files,
+        preview=preview,
+        candidate_oid=candidate,
+        autonomous=autonomous,
     )
-    comment = _positive(owner_comment_id, "owner approval comment")
-    body = render_owner_rollover_authorization(preview, candidate, digest)
+    comment = (
+        None if autonomous else _positive(owner_comment_id, "owner approval comment")
+    )
+    body = (
+        None
+        if autonomous
+        else render_owner_rollover_authorization(preview, candidate, digest)
+    )
     authorization = {
         "evidence_sha256": digest,
         "owner_comment_id": comment,
-        "owner_body_sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "owner_body_sha256": hashlib.sha256(body.encode()).hexdigest()
+        if body is not None
+        else None,
         "binding": evidence["binding"],
         "implementation": evidence["implementation"],
         "archive_digests": sorted(evidence_files),
@@ -609,11 +647,11 @@ def _execute(
     intent = {**_base_intent(preview, candidate), "owner_authorization": authorization}
 
     def approve() -> None:
-        api.require_owner_acceptance(comment, body)
+        api.require_rollover_authorization(comment, body)
         api.require_reviewed_implementation(
             preview.new_packet.base_sha, evidence["implementation"]
         )
-        api.require_owner_acceptance(comment, body)
+        api.require_rollover_authorization(comment, body)
 
     def before() -> None:
         api.require_prospective_clock(preview)
@@ -626,7 +664,7 @@ def _execute(
             raise ValueError(
                 "fresh production observations differ from owner-approved evidence"
             )
-        api.require_owner_acceptance(comment, body)
+        api.require_rollover_authorization(comment, body)
         if tx._read_refs(api, preview) != tx._expected_refs(
             preview, candidate, after=False
         ):
@@ -674,7 +712,7 @@ def _execute(
             active_observed=preview.after_projection.status.lease_branch
             in inventory["unfinished_workflow_branches"],
         )
-        api.require_owner_acceptance(comment, body)
+        api.require_rollover_authorization(comment, body)
         api.require_identity(preview)
         if tx._read_refs(api, preview) != expected:
             raise ValueError("production rollover after fence changed")
@@ -703,11 +741,16 @@ def _execute(
         require_before=before,
         require_after=after,
         schema=_SCHEMA,
-        receipt_schema="cooperative_expired_rollover_observation_v1",
+        receipt_schema=(
+            "cooperative_expired_rollover_observation_v2"
+            if autonomous
+            else "cooperative_expired_rollover_observation_v1"
+        ),
         read_clock=lambda: api.require_prospective_clock(preview),
         flags={
             **_FLAGS,
-            "owner_authorization_observed": True,
+            "owner_authorization_observed": not autonomous,
+            **({"execution_policy": _ROLLOVER_POLICY} if autonomous else {}),
             "historical_roster_machine_verified": False,
             "nonessential_historical_archive_required": False,
             "external_writers_excluded": False,
@@ -752,9 +795,14 @@ def _reconstruct_recovery_intent(
         raise ValueError("production recovery evidence pin differs")
     preview = tx._restore_preview_from_intent(api, intent, before, candidate)
     _target(preview, candidate)
+    comment = tx._cooperative_journal_owner_comment(auth)
     manifest_bytes = tx._canonical_record(auth["evidence_manifest"])
     manifest, digests = _decode_manifest(
-        manifest_bytes, preview=preview, candidate_oid=candidate, allow_legacy=True
+        manifest_bytes,
+        preview=preview,
+        candidate_oid=candidate,
+        allow_legacy=True,
+        autonomous=comment is None,
     )
     if (
         hashlib.sha256(manifest_bytes).hexdigest() != digest
@@ -767,17 +815,22 @@ def _reconstruct_recovery_intent(
         raise ValueError(
             "production recovery evidence manifest differs from approved digest"
         )
-    _positive(auth["owner_comment_id"], "journal owner approval comment")
     if tx._canonical_record(intent) != tx._canonical_record(
         {**_base_intent(preview, candidate), "owner_authorization": auth}
     ):
         raise ValueError("production journal intent differs from immutable candidate")
-    body = _render_owner_rollover_authorization(
-        preview, candidate, digest, schema=manifest["schema"]
+    body_digest = (
+        hashlib.sha256(
+            _render_owner_rollover_authorization(
+                preview, candidate, digest, schema=manifest["schema"]
+            ).encode()
+        ).hexdigest()
+        if comment is not None
+        else None
     )
-    if hashlib.sha256(body.encode()).hexdigest() != auth["owner_body_sha256"] or auth[
-        "binding"
-    ]["intent_sha256"] != _digest(_base_intent(preview, candidate)):
+    if body_digest != auth["owner_body_sha256"] or auth["binding"][
+        "intent_sha256"
+    ] != _digest(_base_intent(preview, candidate)):
         raise ValueError("production journal approval binding differs")
     return preview, manifest
 
@@ -933,17 +986,16 @@ def execute_cooperative_rollover(
     evidence_bytes: bytes,
     evidence_files: dict[str, bytes],
     expected_evidence_sha256: str,
-    owner_comment_id: int,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     apply: bool = False,
 ) -> dict[str, object]:
-    """One reviewed, owner-authorized production transaction, not a generic writer.
+    """One exact reviewed rollover, never a generic writer.
 
-    Candidates must already be remotely readable immutable objects. The trusted
-    owner's exact acceptance on Issue #1057 must bind the fresh scoped
-    reconciliation, reviewed candidate, and residual historical risk.
-    Nonessential archives may be omitted; all known material conflicts
-    must be resolved. All other writers must remain quiescent. Never replay uncertain intents or delete retained refs.
+    Policy v3 needs no new human comment; legacy v2 retains the exact
+    approval mechanism. Both require immutable candidates, exact conflict
+    review files, fresh reconciliation and reviewed runtime. Never replay
+    uncertain intents or delete retained refs.
     """
     if apply is not True:
         raise ValueError("production rollover requires explicit owner apply=True")
@@ -958,12 +1010,23 @@ def execute_cooperative_rollover(
         raise ValueError(
             "production source proof requires native local repository and pins"
         )
+    autonomous = owner_comment_id is None
     evidence = _decode_evidence(
-        evidence_bytes, evidence_files, preview=preview, candidate_oid=candidate
+        evidence_bytes,
+        evidence_files,
+        preview=preview,
+        candidate_oid=candidate,
+        autonomous=autonomous,
     )
-    comment = _positive(owner_comment_id, "owner approval comment")
-    body = render_owner_rollover_authorization(
-        preview, candidate, expected_evidence_sha256
+    comment = (
+        None if autonomous else _positive(owner_comment_id, "owner approval comment")
+    )
+    body = (
+        None
+        if autonomous
+        else render_owner_rollover_authorization(
+            preview, candidate, expected_evidence_sha256
+        )
     )
     old = preview.before_projection.status
     assert old.lease_epoch is not None
@@ -979,6 +1042,7 @@ def execute_cooperative_rollover(
         implementation=evidence["implementation"],
         authorization_body=body,
         enabled=True,
+        autonomous=autonomous,
     )
     return _execute(
         preview,

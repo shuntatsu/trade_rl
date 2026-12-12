@@ -1,8 +1,8 @@
 """Projection-only reconciliation of an expired, acknowledged partial rollover.
 
 The original transaction is never replayed or amended. The immutable Registry
-already contains a stale, expired successor; a separately reviewed owner
-operation may only publish that exact non-authoritative Issue projection.
+already contains a stale, expired successor; an authenticated, separately
+reviewed operation may only publish that exact non-authoritative projection.
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ from tools.github_coordination_registry_snapshot import RegistryRefSnapshot
 from tools.github_lease_reconciliation import _main_first_parent_chain, _sha
 
 _SCHEMA = "cooperative_partial_projection_reconciliation_evidence_v1"
+_POLICY_SCHEMA = "cooperative_partial_projection_reconciliation_policy_v2"
+_POLICY = "authenticated_owner_exact_partial_projection_only_v1"
 _STATEMENT = (
     "I authorize only the exact projection-only reconciliation of this expired "
     "partially applied rollover. I have reviewed the current material Task, "
@@ -112,6 +114,7 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
         )
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("reconciliation evidence is not strict JSON") from None
+    autonomous = type(value) is dict and value.get("schema") == _POLICY_SCHEMA
     manifest = core._mapping(
         value,
         {
@@ -120,16 +123,20 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
             "pins",
             "binding",
             "implementation",
-            "owner_statement",
+            "execution_policy" if autonomous else "owner_statement",
             "unresolved",
         },
         "reconciliation manifest",
     )
     if (
         tx._canonical_record(manifest) != raw
-        or manifest["schema"] != _SCHEMA
+        or manifest["schema"] != (_POLICY_SCHEMA if autonomous else _SCHEMA)
         or manifest["repository"] != REPOSITORY
-        or manifest["owner_statement"] != _STATEMENT
+        or (
+            manifest["execution_policy"] != _POLICY
+            if autonomous
+            else manifest["owner_statement"] != _STATEMENT
+        )
         or type(manifest["unresolved"]) is not list
         or manifest["unresolved"]
     ):
@@ -152,6 +159,8 @@ def _parse_manifest(raw: bytes) -> dict[str, Any]:
 def render_reconciliation_authorization(evidence_bytes: bytes) -> str:
     """Render an exact proposal for the owner, not an approval or dispatch."""
     manifest = _parse_manifest(evidence_bytes)
+    if manifest["schema"] != _SCHEMA:
+        raise ValueError("owner authorization rendering requires legacy manifest")
     payload = {
         **manifest["pins"],
         "repository": REPOSITORY,
@@ -168,6 +177,25 @@ def render_reconciliation_authorization(evidence_bytes: bytes) -> str:
     )
 
 
+def _authorization_pins(
+    manifest: dict[str, Any], owner_comment_id: object, raw: bytes
+) -> tuple[int | None, str | None]:
+    if manifest["schema"] == _POLICY_SCHEMA:
+        if owner_comment_id is not None:
+            raise ValueError("reconciliation policy cannot carry an owner comment")
+        return None, None
+    return (
+        core._positive(owner_comment_id, "reconciliation owner approval"),
+        render_reconciliation_authorization(raw),
+    )
+
+
+def _policy_receipt_fields(manifest: dict[str, Any]) -> dict[str, Any]:
+    if manifest["schema"] != _POLICY_SCHEMA:
+        return {}
+    return {"execution_policy": _POLICY, "owner_authorization_observed": False}
+
+
 class _ReconciliationApi(_WriterApi):
     """Fixed owner transport; the original CAS and projection APIs stay disabled."""
 
@@ -180,7 +208,18 @@ class _ReconciliationApi(_WriterApi):
         *,
         owner_comment_id: int | None = None,
         authorization_body: str | None = None,
+        autonomous: bool = False,
     ) -> None:
+        if type(autonomous) is not bool or (
+            autonomous
+            and (
+                owner_comment_id is not None
+                or authorization_body is not None
+                or source_repository is None
+                or type(implementation) is not dict
+            )
+        ):
+            raise ValueError("reconciliation policy mode differs")
         super().__init__(
             token,
             task_id=pins["task_id"],
@@ -197,6 +236,38 @@ class _ReconciliationApi(_WriterApi):
         self._repair_sent = False
         self._repair_target: ExpiredRolloverPreview | None = None
         self._repair_clock_us: int | None = None
+        self._repair_autonomous = autonomous
+        self._repair_policy_observed = False
+
+    def require_reconciliation_authorization(
+        self, comment: int | None, body: str | None
+    ) -> None:
+        if comment != self._owner_comment or body != self._authorization_body:
+            raise ValueError("reconciliation authorization pins differ")
+        if not self._repair_autonomous:
+            assert comment is not None and body is not None
+            self.require_owner_acceptance(comment, body)
+            return
+        self._repair_policy_observed = False
+        self.identity()
+        issue = self._request_json("GET", "issues/1057")
+        if (
+            type(issue) is not dict
+            or type(issue.get("number")) is not int
+            or issue["number"] != 1057
+            or issue.get("state") != "open"
+            or issue.get("repository_url") != _REPO_URL
+        ):
+            raise ValueError("reconciliation coordinator policy Issue differs")
+        self.identity()
+        self._repair_policy_observed = True
+
+    def _repair_authorized(self) -> bool:
+        return (
+            self._repair_policy_observed
+            if self._repair_autonomous
+            else self._approval_observed
+        )
 
     def require_expired(self, preview: ExpiredRolloverPreview) -> None:
         timing = preview.after_projection.lease_timing
@@ -222,7 +293,7 @@ class _ReconciliationApi(_WriterApi):
             or preview is None
             or not self._repair_attempted
             or self._repair_sent
-            or not self._approval_observed
+            or not self._repair_authorized()
             or not self._implementation_observed
             or url != f"{_REPO_URL}/issues/comments/{preview.old_comment_id}"
             or tx._canonical_record(body)
@@ -238,14 +309,20 @@ class _ReconciliationApi(_WriterApi):
         with self._lock:
             if (
                 self._repair_attempted
-                or not self._approval_observed
+                or not self._repair_authorized()
                 or not self._implementation_observed
-                or self._owner_comment is None
-                or self._authorization_body is None
             ):
                 raise ValueError("projection reconciliation is not owner-authorized")
+            if self._repair_autonomous:
+                assert self._implementation_bytes is not None
+                self.require_reviewed_implementation(
+                    self._repair_pins["main_sha"],
+                    json.loads(self._implementation_bytes),
+                )
             _check_state(self, preview, self._repair_pins, published=False)
-            self.require_owner_acceptance(self._owner_comment, self._authorization_body)
+            self.require_reconciliation_authorization(
+                self._owner_comment, self._authorization_body
+            )
             _check_state(self, preview, self._repair_pins, published=False)
             check_journal()
             self._repair_target = preview
@@ -519,8 +596,11 @@ def observe_partial_reconciliation_binding(
     source_repository: Path,
     implementation: dict[str, Any],
     journal_directory: Path,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
-    """Prepare a fresh owner proposal, without mutation or a resolution record."""
+    """Prepare an exact proposal, never authorization or a resolution record."""
+    if type(autonomous) is not bool:
+        raise ValueError("reconciliation policy mode must be native")
     pins = _pins(
         {
             "task_id": task_id,
@@ -547,19 +627,27 @@ def observe_partial_reconciliation_binding(
             api, preview, original_manifest, pins, source_repository, published=False
         )
         manifest = {
-            "schema": _SCHEMA,
+            "schema": _POLICY_SCHEMA if autonomous else _SCHEMA,
             "repository": REPOSITORY,
             "pins": pins,
             "binding": binding,
             "implementation": implementation,
-            "owner_statement": _STATEMENT,
+            **(
+                {"execution_policy": _POLICY}
+                if autonomous
+                else {"owner_statement": _STATEMENT}
+            ),
             "unresolved": [],
         }
         raw = tx._canonical_record(manifest)
         manifest = _parse_manifest(raw)
         _require_original(directory, journal_directory, identity, pins, first)
         return {
-            "schema": "cooperative_partial_projection_reconciliation_binding_v1",
+            "schema": (
+                "cooperative_partial_projection_reconciliation_binding_v2"
+                if autonomous
+                else "cooperative_partial_projection_reconciliation_binding_v1"
+            ),
             "decision": "HOLD",
             "manifest": manifest,
             "manifest_sha256": _hash(raw),
@@ -574,7 +662,12 @@ def _receipt(intent: dict[str, Any], verified_at_us: object) -> dict[str, Any]:
     if observed < intent["manifest"]["binding"]["expires_us"]:
         raise ValueError("resolution verification time precedes lease expiry")
     return {
-        "schema": "cooperative_partial_projection_resolution_v1",
+        "schema": (
+            "cooperative_partial_projection_resolution_v2"
+            if intent["manifest"]["schema"] == _POLICY_SCHEMA
+            else "cooperative_partial_projection_resolution_v1"
+        ),
+        **_policy_receipt_fields(intent["manifest"]),
         "original_journal_sha256": intent["manifest"]["pins"][
             "original_journal_sha256"
         ],
@@ -601,14 +694,14 @@ def _validate_resolution(
     )
     raw = tx._canonical_record(intent["manifest"])
     manifest = _parse_manifest(raw)
+    _, body = _authorization_pins(manifest, intent["owner_comment_id"], raw)
     if (
         tx._canonical_record(manifest["pins"]) != tx._canonical_record(pins)
         or _hash(raw) != intent["evidence_sha256"]
-        or _hash(render_reconciliation_authorization(raw).encode())
+        or (None if body is None else _hash(body.encode()))
         != intent["owner_body_sha256"]
     ):
         raise ValueError("resolution intent digest or pins differ")
-    core._positive(intent["owner_comment_id"], "resolution owner comment")
     if len(rows) >= 2 and tx._canonical_record(rows[1]) != tx._canonical_record(
         {"stage": "DISPATCH-INTENT", **intent}
     ):
@@ -637,11 +730,11 @@ def execute_partial_projection_reconciliation(
     source_repository: Path,
     evidence_bytes: bytes,
     expected_evidence_sha256: str,
-    owner_comment_id: int,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """One new approved PATCH, never a replay of the original transaction."""
+    """One exact policy/legacy PATCH, never a replay of the original transaction."""
     if apply is not True:
         raise ValueError("projection reconciliation requires explicit owner apply=True")
     manifest = _parse_manifest(evidence_bytes)
@@ -649,8 +742,7 @@ def execute_partial_projection_reconciliation(
     if _hash(evidence_bytes) != digest or type(source_repository) is not type(Path()):
         raise ValueError("reconciliation evidence digest or source repository differs")
     pins = _pins(manifest["pins"])
-    comment = core._positive(owner_comment_id, "reconciliation owner approval")
-    body = render_reconciliation_authorization(evidence_bytes)
+    comment, body = _authorization_pins(manifest, owner_comment_id, evidence_bytes)
     api = _ReconciliationApi(
         token,
         pins,
@@ -658,6 +750,7 @@ def execute_partial_projection_reconciliation(
         manifest["implementation"],
         owner_comment_id=comment,
         authorization_body=body,
+        autonomous=manifest["schema"] == _POLICY_SCHEMA,
     )
     directory = _open_journal_directory(journal_directory, exclusive=True)
     try:
@@ -665,16 +758,18 @@ def execute_partial_projection_reconciliation(
         identity = tx._directory_identity(os.fstat(directory))
         preview, original_manifest, first = _original(api, directory, pins)
         _require_other_resolved(api, preview, directory, pins)
-        if comment == first[0][0]["intent"]["owner_authorization"]["owner_comment_id"]:
+        if comment is not None and comment == tx._cooperative_journal_owner_comment(
+            first[0][0]["intent"]["owner_authorization"]
+        ):
             raise ValueError("reconciliation requires a distinct fresh owner approval")
-        api.require_owner_acceptance(comment, body)
+        api.require_reconciliation_authorization(comment, body)
         api.require_reviewed_implementation(
             pins["main_sha"], manifest["implementation"]
         )
 
         def observe(published: bool) -> None:
             _require_other_resolved(api, preview, directory, pins)
-            api.require_owner_acceptance(comment, body)
+            api.require_reconciliation_authorization(comment, body)
             fresh = _observe_material(
                 api,
                 preview,
@@ -685,7 +780,7 @@ def execute_partial_projection_reconciliation(
             )
             if tx._canonical_record(fresh) != tx._canonical_record(manifest["binding"]):
                 raise ValueError("reconciliation fresh material evidence differs")
-            api.require_owner_acceptance(comment, body)
+            api.require_reconciliation_authorization(comment, body)
             _check_state(api, preview, pins, published=published)
             _require_original(directory, journal_directory, identity, pins, first)
 
@@ -694,7 +789,7 @@ def execute_partial_projection_reconciliation(
             "manifest": manifest,
             "evidence_sha256": digest,
             "owner_comment_id": comment,
-            "owner_body_sha256": _hash(body.encode()),
+            "owner_body_sha256": None if body is None else _hash(body.encode()),
         }
         name = _resolution_name(pins)
         fd = os.open(
@@ -758,7 +853,7 @@ def _require_resolution_context(
     preview: ExpiredRolloverPreview,
     original_manifest: dict[str, Any],
     original_rows: list[dict[str, Any]],
-    owner_comment_id: int,
+    owner_comment_id: int | None,
 ) -> None:
     """Bind a separate resolution record back to the immutable original intent."""
     binding = manifest["binding"]
@@ -774,8 +869,13 @@ def _require_resolution_context(
         or binding["old_body_sha256"] != _hash(preview.old_comment_body.encode())
         or binding["new_body_sha256"] != _hash(preview.new_comment_body.encode())
         or binding["expires_us"] != timing.expires_us
-        or owner_comment_id
-        == original_rows[0]["intent"]["owner_authorization"]["owner_comment_id"]
+        or (
+            owner_comment_id is not None
+            and owner_comment_id
+            == tx._cooperative_journal_owner_comment(
+                original_rows[0]["intent"]["owner_authorization"]
+            )
+        )
     ):
         raise ValueError(
             "resolution does not bind exact original projection and separate approval"
@@ -820,7 +920,12 @@ def _ack_readback_receipt(
         raise ValueError("acknowledged readback precedes expiry")
     return {
         **_FLAGS,
-        "schema": "cooperative_acknowledged_projection_readback_v1",
+        "schema": (
+            "cooperative_acknowledged_projection_readback_v2"
+            if manifest["schema"] == _POLICY_SCHEMA
+            else "cooperative_acknowledged_projection_readback_v1"
+        ),
+        **_policy_receipt_fields(manifest),
         "original_rollover_resolved": True,
         "issue_readback_verified": True,
         "remote_writes": False,
@@ -878,8 +983,8 @@ def record_acknowledged_projection_readback(
 ) -> dict[str, Any]:
     """Finalize only a durable ACK by fresh readback, never send another PATCH.
 
-    Original rollover and repair journals remain byte-identical. The existing
-    exact approval is observed again; no new remote mutation is authorized.
+    Original rollover and repair journals remain byte-identical. The pinned
+    legacy approval or authenticated policy is rechecked; no remote mutation.
     Fresh implementation/CI, immutable proposal and material activity checks
     precede the separate local durable observation record.
     """
@@ -917,8 +1022,9 @@ def record_acknowledged_projection_readback(
             raise ValueError("ACK readback evidence pin differs")
         _validate_resolution(resolution[0], pins)
         observed_pins = {**pins, "main_sha": main}
-        comment = intent["owner_comment_id"]
-        body = render_reconciliation_authorization(tx._canonical_record(manifest))
+        comment, body = _authorization_pins(
+            manifest, intent["owner_comment_id"], tx._canonical_record(manifest)
+        )
         api = _ReconciliationApi(
             token,
             observed_pins,
@@ -926,6 +1032,7 @@ def record_acknowledged_projection_readback(
             implementation,
             owner_comment_id=comment,
             authorization_body=body,
+            autonomous=manifest["schema"] == _POLICY_SCHEMA,
         )
         preview, original_manifest, original = _original(api, directory, pins)
         _require_resolution_context(
@@ -934,7 +1041,7 @@ def record_acknowledged_projection_readback(
         _require_other_resolved(api, preview, directory, observed_pins)
         if pins["main_sha"] != main:
             _main_first_parent_chain(api, base=pins["main_sha"], current=main)
-        api.require_owner_acceptance(comment, body)
+        api.require_reconciliation_authorization(comment, body)
         api.require_reviewed_implementation(main, implementation)
         fresh = _observe_material(
             api,
@@ -945,7 +1052,7 @@ def record_acknowledged_projection_readback(
             published=True,
         )
         _require_ack_material(manifest, fresh)
-        api.require_owner_acceptance(comment, body)
+        api.require_reconciliation_authorization(comment, body)
         _check_state(api, preview, observed_pins, published=True)
 
         def check() -> None:

@@ -219,17 +219,26 @@ class _WriterApi(_ProductionRolloverReadApi):
         implementation: dict[str, Any] | None = None,
         authorization_body: str | None = None,
         enabled: bool = False,
+        autonomous: bool = False,
     ) -> None:
-        if type(enabled) is not bool:
+        if type(enabled) is not bool or type(autonomous) is not bool:
             raise ValueError("production mutation mode must be native")
+        if autonomous and (
+            not enabled
+            or owner_comment_id is not None
+            or authorization_body is not None
+        ):
+            raise ValueError("production policy mode differs")
         if enabled and (
             preview is None
             or candidate_oid is None
             or source_repository is None
             or type(resolutions) is not dict
-            or owner_comment_id is None
             or type(implementation) is not dict
-            or type(authorization_body) is not str
+            or (
+                not autonomous
+                and (owner_comment_id is None or type(authorization_body) is not str)
+            )
         ):
             raise ValueError("production transport needs exact approved proposal")
         branch = lease_branch_name(task_id, epoch, OWNER_LOGIN)
@@ -260,6 +269,8 @@ class _WriterApi(_ProductionRolloverReadApi):
         self._enabled = enabled
         self._count = 0
         self._approval_observed = False
+        self._autonomous = autonomous
+        self._policy_observed = False
         self._implementation_observed = False
         self._ref_attempted = False
         self._ref_sent = False
@@ -386,7 +397,7 @@ class _WriterApi(_ProductionRolloverReadApi):
                 self._enabled
                 and self._ref_attempted
                 and not self._ref_sent
-                and self._approval_observed
+                and self._rollover_authorized()
                 and self._implementation_observed
                 and self._preview is not None
                 and self._candidate is not None
@@ -410,7 +421,7 @@ class _WriterApi(_ProductionRolloverReadApi):
             and self._projection_attempted
             and not self._projection_sent
             and self._ref_ack
-            and self._approval_observed
+            and self._rollover_authorized()
             and self._preview is not None
             and url == f"{_REPO_URL}/issues/comments/{self._preview.old_comment_id}"
             and exact({"body": self._preview.new_comment_body})
@@ -656,6 +667,41 @@ class _WriterApi(_ProductionRolloverReadApi):
             raise ValueError("owner acceptance changed during observation")
         self.identity()
         self._approval_observed = True
+
+    def _rollover_authorized(self) -> bool:
+        return self._policy_observed if self._autonomous else self._approval_observed
+
+    def require_rollover_authorization(
+        self, comment_id: int | None, body: str | None
+    ) -> None:
+        if comment_id != self._owner_comment or body != self._authorization_body:
+            raise ValueError("rollover authorization pins differ")
+        if not self._autonomous:
+            assert (
+                self._owner_comment is not None and self._authorization_body is not None
+            )
+            self.require_owner_acceptance(self._owner_comment, self._authorization_body)
+            return
+        self._policy_observed = False
+        self.identity()
+        issue = _mapping(
+            self._request_json("GET", "issues/1057"), "coordinator policy Issue"
+        )
+        if (
+            issue.get("number") != 1057
+            or issue.get("state") != "open"
+            or issue.get("repository_url") != _REPO_URL
+        ):
+            raise ValueError("coordinator policy Issue identity or state differs")
+        self.identity()
+        self._policy_observed = True
+
+    def _require_policy_dispatch_review(self, preview: ExpiredRolloverPreview) -> None:
+        if self._autonomous:
+            assert self._implementation_bytes is not None
+            self.require_reviewed_implementation(
+                preview.new_packet.base_sha, json.loads(self._implementation_bytes)
+            )
 
     def _ci_run(
         self, run_id: int, *, head: str, branch: str, event: str, required: set[str]
@@ -983,21 +1029,21 @@ class _WriterApi(_ProductionRolloverReadApi):
                 or self._ref_attempted
                 or self._preview != preview
                 or self._candidate != candidate_oid
-                or not self._approval_observed
+                or not self._rollover_authorized()
                 or not self._implementation_observed
             ):
                 raise ValueError(
                     "production ref dispatch not enabled by exact owner transaction"
                 )
+            self._require_policy_dispatch_review(preview)
             self.require_identity(preview)
             if tx._read_refs(self, preview) != tx._expected_refs(
                 preview, candidate_oid, after=False
             ):
                 raise ValueError("production dispatch before refs differ")
-            assert (
-                self._owner_comment is not None and self._authorization_body is not None
+            self.require_rollover_authorization(
+                self._owner_comment, self._authorization_body
             )
-            self.require_owner_acceptance(self._owner_comment, self._authorization_body)
             self.require_prospective_clock(preview)
             variables = tx._ref_update_variables(preview, candidate_oid)
             self._ref_attempted = True
@@ -1022,11 +1068,12 @@ class _WriterApi(_ProductionRolloverReadApi):
                 or not self._ref_ack
                 or self._preview != preview
                 or self._candidate is None
-                or not self._approval_observed
+                or not self._rollover_authorized()
             ):
                 raise ValueError(
                     "production projection requires exact acknowledged ref transaction"
                 )
+            self._require_policy_dispatch_review(preview)
             self.require_identity(preview)
             if (
                 inspect_expired_rollover(
@@ -1039,10 +1086,9 @@ class _WriterApi(_ProductionRolloverReadApi):
                 preview, self._candidate, after=True
             ):
                 raise ValueError("production projection ref fence differs")
-            assert (
-                self._owner_comment is not None and self._authorization_body is not None
+            self.require_rollover_authorization(
+                self._owner_comment, self._authorization_body
             )
-            self.require_owner_acceptance(self._owner_comment, self._authorization_body)
             self.require_prospective_clock(preview)
             cid = preview.old_comment_id
             self._projection_attempted = True

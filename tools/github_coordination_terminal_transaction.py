@@ -1141,14 +1141,13 @@ def _ack_rollover(
         expected=None,
         schema=core._SCHEMA,
     )
-    old_owner = core._positive(
-        original[0][0]["intent"]["owner_authorization"]["owner_comment_id"],
-        "terminal original rollover owner",
+    old_owner = tx._cooperative_journal_owner_comment(
+        original[0][0]["intent"]["owner_authorization"]
     )
     if (
         original[1] != obs["rollover_journal_sha256"]
         or original[0][-1]["stage"] != "VERIFIED"
-        or intent["owner_comment_id"] == old_owner
+        or (old_owner is not None and intent["owner_comment_id"] == old_owner)
         or (
             owner_comment_id is not None
             and owner_comment_id in (intent["owner_comment_id"], old_owner)
@@ -2067,11 +2066,13 @@ def execute_cooperative_terminal_task(
         original = tx._read_journal(
             directory, original_name, expected=None, schema=core._SCHEMA
         )
+        old_owner = tx._cooperative_journal_owner_comment(
+            original[0][0]["intent"]["owner_authorization"]
+        )
         if (
             original[1] != obs["rollover_journal_sha256"]
             or original[0][-1]["stage"] != "VERIFIED"
-            or intent["owner_comment_id"]
-            == original[0][0]["intent"]["owner_authorization"]["owner_comment_id"]
+            or (old_owner is not None and intent["owner_comment_id"] == old_owner)
         ):
             raise ValueError(
                 "terminal requires preserved VERIFIED rollover and distinct owner approval"

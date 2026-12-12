@@ -32,7 +32,7 @@ from tools.github_coordination_terminal_transaction import (
 )
 
 
-def build_terminal_tx(merged_task, monkeypatch):
+def build_terminal_tx(merged_task, monkeypatch, *, autonomous=False):
     wire, _, pins, original_journal = merged_task
     plan = prepare_terminal_registry_candidate(TOKEN, **pins)
     candidate = wire.registry_commit(
@@ -47,15 +47,26 @@ def build_terminal_tx(merged_task, monkeypatch):
     body, digest = render_terminal_owner_authorization(
         plan, candidate_oid=candidate, implementation=implementation
     )
-    # A newly posted authorization does not replace the historical owner row.
-    if getattr(wire, "approvals", None) is not None:
-        wire.approvals = [*wire.approvals, deepcopy(wire.approval)]
-        if getattr(wire, "scaled", False):
-            wire.parent_count += 1
-        else:
-            wire.parent_issue["comments"] += 1
-    wire.approval_id += 1
-    wire.approval = dict(wire.approval, id=wire.approval_id, body=body)
+    if autonomous:
+        # Derive the expected policy manifest from the legacy render as an
+        # independent test oracle, without posting any new approval.
+        import hashlib
+
+        manifest = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+        manifest.pop("owner_statement")
+        manifest["schema"] = "cooperative_terminal_task_policy_evidence_v2"
+        manifest["execution_policy"] = "authenticated_owner_exact_terminal_task_v1"
+        digest = hashlib.sha256(tx._canonical_record(manifest)).hexdigest()
+    else:
+        # A newly posted authorization does not replace the historical owner row.
+        if getattr(wire, "approvals", None) is not None:
+            wire.approvals = [*wire.approvals, deepcopy(wire.approval)]
+            if getattr(wire, "scaled", False):
+                wire.parent_count += 1
+            else:
+                wire.parent_issue["comments"] += 1
+        wire.approval_id += 1
+        wire.approval = dict(wire.approval, id=wire.approval_id, body=body)
     directory = pins["journal_directory"]
     journal = directory / f"terminal-{plan.before_oid}.jsonl"
     args = dict(
@@ -63,7 +74,7 @@ def build_terminal_tx(merged_task, monkeypatch):
         candidate_oid=candidate,
         implementation=implementation,
         expected_evidence_sha256=digest,
-        owner_comment_id=wire.approval_id,
+        **({} if autonomous else {"owner_comment_id": wire.approval_id}),
         source_repository=wire.root,
         journal_directory=directory,
         apply=True,
@@ -1746,3 +1757,217 @@ def test_autonomous_original_terminal_readback_revoked_review_after_prepare(
     assert wire.comment == comment
     assert wire.parent_issue["comments"] == parent_comments
     assert sends == ["refs", "projection"]
+
+
+@pytest.fixture
+def autonomous_terminal_tx(merged_task, monkeypatch):
+    return build_terminal_tx(merged_task, monkeypatch, autonomous=True)
+
+
+@pytest.mark.parametrize(
+    "mode", ["verified", "ref-reject", "ref-ack-loss", "projection-ack-loss"]
+)
+def test_autonomous_terminal_task_policy(autonomous_terminal_tx, monkeypatch, mode):
+    import hashlib
+    import os
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, sends, fault, journal, original = autonomous_terminal_tx
+    old = original.read_bytes()
+    parent_comments = wire.parent_issue["comments"]
+    before = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+    for changes in (
+        {"apply": False},
+        {"expected_evidence_sha256": "f" * 64},
+    ):
+        with pytest.raises(ValueError):
+            execute_cooperative_terminal_task(TOKEN, **(args | changes))
+    assert (
+        terminal.terminal_task_policy_evidence_sha256(
+            args["plan"],
+            candidate_oid=args["candidate_oid"],
+            implementation=args["implementation"],
+        )
+        == args["expected_evidence_sha256"]
+    )
+    with monkeypatch.context() as patch:
+        patch.setitem(wire.repo["permissions"], "push", False)
+        with pytest.raises(ValueError, match="identity or permissions"):
+            execute_cooperative_terminal_task(TOKEN, **args)
+    assert not journal.exists() and sends == []
+    assert wire.git("for-each-ref") == before and wire.comment == comment
+
+    if mode == "verified":
+        from tools.github_coordination_ref_cas import _UPDATE_REF_MUTATION
+
+        intent = terminal._intent(
+            args["plan"].history_message,
+            args["candidate_oid"],
+            args["implementation"],
+            None,
+        )
+        with pytest.raises(ValueError, match="transport intent differs"):
+            terminal._TerminalDispatchApi(
+                TOKEN,
+                intent=intent | {"owner_comment_id": wire.approval_id},
+                source=wire.root,
+            )
+        api = terminal._TerminalDispatchApi(TOKEN, intent=intent, source=wire.root)
+        api.require_approval()
+        api.require_terminal_implementation()
+        assert api._approval_observed is False
+        with pytest.raises(ValueError):
+            api._exchange(
+                "POST",
+                "https://api.github.com/graphql",
+                {
+                    "query": _UPDATE_REF_MUTATION,
+                    "variables": intent["ref_update_variables"],
+                },
+            )
+        with pytest.raises(ValueError):
+            api._exchange(
+                "PATCH",
+                f"https://api.github.com/repos/{REPOSITORY}/issues/comments/{wire.comment['id']}",
+                {
+                    "body": render_status_comment(
+                        args["plan"].after_registry.entries[0].status
+                    )
+                },
+            )
+        assert sends == [] and not journal.exists()
+
+        receipt = execute_cooperative_terminal_task(TOKEN, **args)
+        assert receipt["schema"] == "cooperative_terminal_task_receipt_v2"
+        assert receipt["owner_authorization_observed"] is False
+        assert (
+            receipt["execution_policy"] == "authenticated_owner_exact_terminal_task_v1"
+        )
+        assert receipt["registry_persisted"] is receipt["projection_published"] is True
+        assert (
+            receipt["worker_execution_authorized"]
+            is receipt["parent_acceptance_established"]
+            is False
+        )
+        stage = "VERIFIED"
+    else:
+        fault["kind"] = mode.replace("-", "_")
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            execute_cooperative_terminal_task(TOKEN, **args)
+        fault["kind"] = None
+        stage = (
+            "PROJECTION-DISPATCH-INTENT"
+            if mode == "projection-ack-loss"
+            else "REF-DISPATCH-INTENT"
+        )
+    raw = journal.read_bytes()
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert rows[-1]["stage"] == stage
+    intent = rows[0]["intent"]
+    assert intent["schema"] == "cooperative_terminal_task_intent_v2"
+    assert intent["owner_comment_id"] is intent["owner_body_sha256"] is None
+    assert "owner_statement" not in intent["manifest"]
+    assert (
+        intent["manifest"]["execution_policy"]
+        == "authenticated_owner_exact_terminal_task_v1"
+    )
+    assert sends == (
+        ["refs", "projection"]
+        if mode in ("verified", "projection-ack-loss")
+        else ["refs"]
+    )
+    inspect = dict(
+        expected_before_oid=args["plan"].before_oid,
+        expected_candidate_oid=args["candidate_oid"],
+        expected_evidence_sha256=args["expected_evidence_sha256"],
+        expected_main_sha=pins["expected_main_sha"],
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+    )
+    observed = inspect_cooperative_terminal_task(TOKEN, **inspect)
+    assert observed["journal_stage"] == stage
+    assert observed["retry_authorized"] is False
+    assert observed["terminal_journal_resolution_pending"] is (mode != "verified")
+    if mode == "ref-ack-loss":
+        from tools.github_coordination_terminal_repair_refresh import (
+            observe_terminal_repair_refresh,
+        )
+
+        observation = observe_terminal_repair_refresh(
+            TOKEN,
+            **inspect,
+            expected_journal_sha256=hashlib.sha256(raw).hexdigest(),
+            refresh_integration_evidence=True,
+        )
+        assert observation["original_owner_comment_id"] is None
+        repaired = terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN,
+            observation=observation,
+            implementation=args["implementation"],
+            source_repository=wire.root,
+            journal_directory=journal.parent,
+            apply=True,
+        )
+        assert repaired["terminal_projection_repair_verified"] is True
+        assert repaired["registry_cas_dispatched"] is False
+        assert sends == ["refs", "repair-projection"]
+    elif mode == "projection-ack-loss":
+        recovered = terminal.record_observed_terminal_outcome(
+            TOKEN,
+            **inspect,
+            expected_journal_sha256=hashlib.sha256(raw).hexdigest(),
+            record=True,
+        )
+        assert recovered["terminal_outcome_readback_verified"] is True
+        assert recovered["projection_ack_observed"] is False
+        assert recovered["remote_writes"] is False
+        assert sends == ["refs", "projection"]
+    directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+    try:
+        if mode == "ref-reject":
+            with pytest.raises(ValueError, match="unresolved terminal journal"):
+                terminal._require_no_unresolved_terminal(directory)
+        else:
+            terminal._require_no_unresolved_terminal(directory)
+    finally:
+        os.close(directory)
+    with pytest.raises(FileExistsError):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert journal.read_bytes() == raw and original.read_bytes() == old
+    assert wire.parent_issue["comments"] == parent_comments
+
+
+@pytest.mark.parametrize("stage", ["REF-DISPATCH-INTENT", "PROJECTION-DISPATCH-INTENT"])
+def test_autonomous_terminal_task_policy_refuses_revoked_review(
+    autonomous_terminal_tx, monkeypatch, stage
+):
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, _, args, sends, _, journal, original = autonomous_terminal_tx
+    old = original.read_bytes()
+    parent_comments = wire.parent_issue["comments"]
+    old_comment = deepcopy(wire.comment)
+    record = tx._record
+
+    def revoke(stream, current, **fields):
+        record(stream, current, **fields)
+        if current == stage:
+            wire.block_review_pr = wire.impl_pr
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx, "_record", revoke)
+        with pytest.raises((ValueError, tx.RolloverReconciliationRequired)):
+            execute_cooperative_terminal_task(TOKEN, **args)
+    assert sends == ([] if stage == "REF-DISPATCH-INTENT" else ["refs"])
+    assert wire.comment == old_comment
+    assert original.read_bytes() == old
+    assert wire.parent_issue["comments"] == parent_comments
+    assert json.loads(journal.read_bytes().splitlines()[-1])["stage"] == stage
+    with pytest.raises(FileExistsError):
+        execute_cooperative_terminal_task(TOKEN, **args)
+    assert (
+        terminal._POLICY_INTENT_SCHEMA
+        == json.loads(journal.read_bytes().splitlines()[0])["intent"]["schema"]
+    )

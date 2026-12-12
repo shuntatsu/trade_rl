@@ -107,6 +107,7 @@ jobs:
             tests/tools/test_github_coordination_terminal_repair_refresh.py::test_autonomous_cli_uses_fresh_observation_without_prompt \
             tests/tools/test_github_coordination_terminal_transaction.py::test_autonomous_original_terminal_readback \
             tests/tools/test_github_coordination_terminal_transaction.py::test_autonomous_original_terminal_readback_cli \
+            'tests/tools/test_github_coordination_terminal_transaction.py::test_autonomous_terminal_task_policy[verified]' \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_production_shaped_wire_native_transaction_and_recovery \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_reviewed_runtime_chain_executes_only_with_all_exact_successors \
             tests/tools/test_github_coordination_cooperative_rollover.py::test_optional_historical_archives_do_not_block_current_task_rollover \

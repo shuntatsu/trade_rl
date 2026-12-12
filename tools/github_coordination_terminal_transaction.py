@@ -1,8 +1,8 @@
 """Owner-bound terminal CAS and projection; no lease renewal or Issue closure.
 
 The production writer accepts only the exact fresh terminal witness and
-reviewed runtime, with a new owner comment. Uncertain dispatch is never
-retried. Inspection is an independent read-only classification; separate
+reviewed runtime, under authenticated machine policy or a legacy comment.
+Uncertain dispatch is never retried. Inspection is an independent read-only classification; separate
 resolution records may accept an exact after image or dispatch a first
 projection only when the original journal precedes any projection intent.
 Refreshed semantic v4 repair uses the reviewed authenticated-owner policy,
@@ -74,6 +74,9 @@ from tools.github_lease_reconciliation import _inspect_visible_registry, _object
 
 _SCHEMA = "cooperative_terminal_task_intent_v1"
 _MANIFEST = "cooperative_terminal_owner_evidence_v1"
+_POLICY_INTENT_SCHEMA = "cooperative_terminal_task_intent_v2"
+_POLICY_MANIFEST = "cooperative_terminal_task_policy_evidence_v2"
+_TERMINAL_TASK_POLICY = "authenticated_owner_exact_terminal_task_v1"
 _OWNER_STATEMENT = (
     "I authorize exactly this post-merge terminal Task reconciliation. "
     "I accept the registered Task's completion criteria, exact historical merge, "
@@ -257,7 +260,11 @@ def _plan_observation(plan: TerminalRegistryCandidate) -> dict[str, Any]:
 
 
 def _manifest(
-    message: str, candidate: str, implementation: dict[str, Any]
+    message: str,
+    candidate: str,
+    implementation: dict[str, Any],
+    *,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     w, obs = _witness(message)
     _native_json(implementation)
@@ -277,7 +284,7 @@ def _manifest(
     if issue[1] == 1057:
         raise ValueError("terminal target cannot be the owner authorization Issue")
     return {
-        "schema": _MANIFEST,
+        "schema": _POLICY_MANIFEST if autonomous else _MANIFEST,
         "repository": REPOSITORY,
         "before_oid": w["before_oid"],
         "candidate_oid": after,
@@ -287,11 +294,17 @@ def _manifest(
         "task_id": obs["task_id"],
         "main_sha": main,
         "implementation": deepcopy(implementation),
-        "owner_statement": _OWNER_STATEMENT,
+        **(
+            {"execution_policy": _TERMINAL_TASK_POLICY}
+            if autonomous
+            else {"owner_statement": _OWNER_STATEMENT}
+        ),
     }
 
 
 def _owner_body(manifest: dict[str, Any]) -> tuple[str, str]:
+    if manifest.get("schema") != _MANIFEST:
+        raise ValueError("terminal owner comment requires legacy manifest")
     raw = tx._canonical_record(manifest)
     digest = _hash(raw)
     body = (
@@ -315,6 +328,20 @@ def render_terminal_owner_authorization(
     """Render exact proposed owner comment and evidence digest; no authorization."""
     _plan_observation(plan)
     return _owner_body(_manifest(plan.history_message, candidate_oid, implementation))
+
+
+def terminal_task_policy_evidence_sha256(
+    plan: TerminalRegistryCandidate,
+    *,
+    candidate_oid: str,
+    implementation: dict[str, Any],
+) -> str:
+    """Pin the exact reviewed machine proposal without a human approval statement."""
+    _plan_observation(plan)
+    manifest = _manifest(
+        plan.history_message, candidate_oid, implementation, autonomous=True
+    )
+    return _hash(tx._canonical_record(manifest))
 
 
 def _ref_variables(obs: dict[str, Any], before: str, after: str) -> dict[str, Any]:
@@ -353,20 +380,33 @@ def _ref_variables(obs: dict[str, Any], before: str, after: str) -> dict[str, An
 
 
 def _intent(
-    message: str, candidate: str, implementation: dict[str, Any], owner_comment_id: int
+    message: str,
+    candidate: str,
+    implementation: dict[str, Any],
+    owner_comment_id: int | None,
 ) -> dict[str, Any]:
     _, obs = _witness(message)
-    manifest = _manifest(message, candidate, implementation)
-    body, digest = _owner_body(manifest)
+    autonomous = owner_comment_id is None
+    manifest = _manifest(message, candidate, implementation, autonomous=autonomous)
+    if autonomous:
+        digest = _hash(tx._canonical_record(manifest))
+        body_digest = None
+    else:
+        body, digest = _owner_body(manifest)
+        body_digest = _hash(body.encode())
     before, after = manifest["before_oid"], manifest["candidate_oid"]
     return {
-        "schema": _SCHEMA,
+        "schema": _POLICY_INTENT_SCHEMA if autonomous else _SCHEMA,
         "before_oid": before,
         "candidate_oid": after,
         "manifest": manifest,
         "evidence_sha256": digest,
-        "owner_comment_id": core._positive(owner_comment_id, "terminal owner comment"),
-        "owner_body_sha256": _hash(body.encode()),
+        "owner_comment_id": (
+            None
+            if autonomous
+            else core._positive(owner_comment_id, "terminal owner comment")
+        ),
+        "owner_body_sha256": body_digest,
         "history_message": message,
         "comment_id": core._positive(obs["comment_id"], "terminal projection comment"),
         "ref_update_variables": _ref_variables(obs, before, after),
@@ -387,9 +427,7 @@ def _read_terminal_journal(
         _message(intent.get("history_message")),
         _sha(intent.get("candidate_oid"), "terminal journal candidate"),
         _object(manifest.get("implementation"), "terminal journal implementation"),
-        core._positive(
-            intent.get("owner_comment_id"), "terminal journal owner comment"
-        ),
+        intent.get("owner_comment_id"),
     )
     if (
         intent["before_oid"] != match.group(1)
@@ -1111,7 +1149,10 @@ def _ack_rollover(
         original[1] != obs["rollover_journal_sha256"]
         or original[0][-1]["stage"] != "VERIFIED"
         or intent["owner_comment_id"] == old_owner
-        or owner_comment_id in (intent["owner_comment_id"], old_owner)
+        or (
+            owner_comment_id is not None
+            and owner_comment_id in (intent["owner_comment_id"], old_owner)
+        )
     ):
         raise ValueError(
             "terminal ACK readback requires preserved rollover and distinct owner approval"
@@ -1627,8 +1668,21 @@ class _TerminalDispatchApi(_WriterApi):
     def __init__(self, token: str, *, intent: dict[str, Any], source: Path):
         _, self._obs = _witness(intent["history_message"])
         self._terminal_intent = json.loads(tx._canonical_record(intent))
-        self._terminal_body, _ = _owner_body(intent["manifest"])
         self._terminal_owner = intent["owner_comment_id"]
+        self._terminal_autonomous = intent["schema"] == _POLICY_INTENT_SCHEMA
+        if tx._canonical_record(intent) != tx._canonical_record(
+            _intent(
+                intent["history_message"],
+                intent["candidate_oid"],
+                intent["manifest"]["implementation"],
+                self._terminal_owner,
+            )
+        ):
+            raise ValueError("terminal transport intent differs")
+        self._terminal_body = (
+            None if self._terminal_autonomous else _owner_body(intent["manifest"])[0]
+        )
+        self._terminal_policy_observed = False
         super().__init__(
             token,
             task_id=self._obs["task_id"],
@@ -1648,7 +1702,21 @@ class _TerminalDispatchApi(_WriterApi):
         self._new_body = render_status_comment(_task_status(self._obs, after=True))
 
     def require_approval(self) -> None:
-        self.require_owner_acceptance(self._terminal_owner, self._terminal_body)
+        if self._terminal_autonomous:
+            # Policy acceptance is not evidence of a human approval comment.
+            self._terminal_policy_observed = False
+            self.identity()
+            self._terminal_policy_observed = True
+        else:
+            assert self._terminal_owner is not None and self._terminal_body is not None
+            self.require_owner_acceptance(self._terminal_owner, self._terminal_body)
+
+    def _terminal_authorized(self) -> bool:
+        return (
+            self._terminal_policy_observed
+            if self._terminal_autonomous
+            else self._approval_observed
+        )
 
     def _require_anchor_coverage(self, changed: set[str]) -> None:
         if not _TERMINAL_ANCHOR_PATHS <= changed:
@@ -1691,7 +1759,7 @@ class _TerminalDispatchApi(_WriterApi):
             and url == f"{_API}/graphql"
             and self._terminal_ref_attempted
             and not self._terminal_ref_sent
-            and self._approval_observed
+            and self._terminal_authorized()
             and self._implementation_observed
             and raw
             == tx._canonical_record(
@@ -1709,7 +1777,7 @@ class _TerminalDispatchApi(_WriterApi):
             and self._terminal_projection_attempted
             and not self._terminal_projection_sent
             and self._terminal_ref_ack
-            and self._approval_observed
+            and self._terminal_authorized()
             and self._implementation_observed
             and raw == tx._canonical_record({"body": self._new_body})
         ):
@@ -1721,7 +1789,7 @@ class _TerminalDispatchApi(_WriterApi):
         with self._lock:
             if (
                 self._terminal_ref_attempted
-                or not self._approval_observed
+                or not self._terminal_authorized()
                 or not self._implementation_observed
             ):
                 raise ValueError("terminal CAS not enabled")
@@ -1758,7 +1826,7 @@ class _TerminalDispatchApi(_WriterApi):
             if (
                 self._terminal_projection_attempted
                 or not self._terminal_ref_ack
-                or not self._approval_observed
+                or not self._terminal_authorized()
                 or not self._implementation_observed
             ):
                 raise ValueError("terminal projection not enabled")
@@ -1967,25 +2035,25 @@ def execute_cooperative_terminal_task(
     candidate_oid: str,
     implementation: dict[str, Any],
     expected_evidence_sha256: str,
-    owner_comment_id: int,
     source_repository: Path,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """One approved terminal CAS and one projection PATCH; never replay an intent."""
+    """One exact terminal CAS/PATCH; omitted comment selects reviewed policy."""
     if apply is not True or type(source_repository) is not type(Path()):
         raise ValueError(
-            "terminal transaction requires explicit owner apply and native source"
+            "terminal transaction requires explicit apply and native source"
         )
     obs = _plan_observation(plan)
     intent = _intent(
         plan.history_message, candidate_oid, implementation, owner_comment_id
     )
     if (
-        core._digest_pin(expected_evidence_sha256, "terminal owner evidence")
+        core._digest_pin(expected_evidence_sha256, "terminal evidence")
         != intent["evidence_sha256"]
     ):
-        raise ValueError("terminal owner evidence digest differs")
+        raise ValueError("terminal evidence digest differs")
     intent_bytes = tx._canonical_record(intent)
     name = f"terminal-{plan.before_oid}.jsonl"
     directory = _open_journal_directory(journal_directory, exclusive=True)
@@ -2025,7 +2093,7 @@ def execute_cooperative_terminal_task(
             locked_directory=directory,
         )
         if tx._canonical_record(fresh) != tx._canonical_record(obs):
-            raise ValueError("fresh terminal observation differs from approved witness")
+            raise ValueError("fresh terminal observation differs from pinned witness")
         api.require_approval()
 
         minimum = _merge_time(obs["merged_at"]) + 1_000_000
@@ -2165,14 +2233,23 @@ def execute_cooperative_terminal_task(
                     "terminal dispatch or readback uncertain; inspect without retry"
                 ) from exc
         return {
-            "schema": "cooperative_terminal_task_receipt_v1",
+            "schema": (
+                "cooperative_terminal_task_receipt_v2"
+                if owner_comment_id is None
+                else "cooperative_terminal_task_receipt_v1"
+            ),
+            **(
+                {"execution_policy": _TERMINAL_TASK_POLICY}
+                if owner_comment_id is None
+                else {}
+            ),
             "before_oid": plan.before_oid,
             "candidate_oid": candidate_oid,
             "task_id": obs["task_id"],
             "comment_id": intent["comment_id"],
             "registry_persisted": True,
             "projection_published": True,
-            "owner_authorization_observed": True,
+            "owner_authorization_observed": owner_comment_id is not None,
             **_FLAGS,
         }
     finally:
@@ -3217,6 +3294,7 @@ def inspect_cooperative_terminal_task(
 
 __all__ = [
     "render_terminal_owner_authorization",
+    "terminal_task_policy_evidence_sha256",
     "execute_cooperative_terminal_task",
     "inspect_cooperative_terminal_task",
     "render_terminal_ack_readback_authorization",

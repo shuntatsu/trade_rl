@@ -3,8 +3,10 @@
 The production writer accepts only the exact fresh terminal witness and
 reviewed runtime, with a new owner comment. Uncertain dispatch is never
 retried. Inspection is an independent read-only classification; separate
-owner-bound resolution records may accept an exact after image or dispatch a
-first projection only when the original journal precedes any projection intent.
+resolution records may accept an exact after image or dispatch a first
+projection only when the original journal precedes any projection intent.
+Refreshed semantic v4 repair uses the reviewed authenticated-owner policy,
+without a new human approval comment; legacy receipts remain unchanged.
 """
 
 from __future__ import annotations
@@ -113,7 +115,12 @@ _FRESH_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_authorization_v2"
 _FRESH_READBACK_SCHEMA = "cooperative_terminal_repair_readback_authorization_v2"
 _REBOUND_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_authorization_v3"
 _REBOUND_READBACK_SCHEMA = "cooperative_terminal_repair_readback_authorization_v3"
-_REFRESHED_REPAIR_SCHEMAS = (_FRESH_REPAIR_SCHEMA, _REBOUND_REPAIR_SCHEMA)
+_AUTONOMOUS_REPAIR_SCHEMA = "cooperative_terminal_projection_repair_policy_v4"
+_AUTONOMOUS_READBACK_SCHEMA = "cooperative_terminal_repair_readback_policy_v4"
+_AUTONOMOUS_POLICY = "authenticated_owner_exact_reviewed_projection_only_v1"
+_SEMANTIC_REPAIR_SCHEMAS = (_REBOUND_REPAIR_SCHEMA, _AUTONOMOUS_REPAIR_SCHEMA)
+_REFRESHED_REPAIR_SCHEMAS = (_FRESH_REPAIR_SCHEMA, *_SEMANTIC_REPAIR_SCHEMAS)
+_AUTONOMOUS_SCHEMAS = (_AUTONOMOUS_REPAIR_SCHEMA, _AUTONOMOUS_READBACK_SCHEMA)
 _FRESH_REPAIR_STATEMENT = (
     "I authorize exactly one first terminal projection PATCH under the newly "
     "bound visible inventory and current reviewed implementation. I accept "
@@ -516,12 +523,15 @@ def _fresh_repair_manifest(
     implementation: dict[str, Any],
     original_integration_evidence_sha256: str | None = None,
     refreshed_integration_evidence_sha256: str | None = None,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     if (original_integration_evidence_sha256 is None) != (
         refreshed_integration_evidence_sha256 is None
     ):
         raise ValueError("refreshed integration digest pair required")
     rebound = original_integration_evidence_sha256 is not None
+    if autonomous and not rebound:
+        raise ValueError("autonomous repair requires semantic observation")
     base = _projection_repair_manifest(
         expected_before_oid=expected_before_oid,
         expected_candidate_oid=expected_candidate_oid,
@@ -534,9 +544,17 @@ def _fresh_repair_manifest(
     chain, _ = core._implementation_review_chain(implementation)
     if chain[-1]["merge_sha"] != base["main_sha"]:
         raise ValueError("refreshed repair implementation must end at current main")
+    if autonomous:
+        base.pop("owner_statement")
     return {
         **base,
-        "schema": _REBOUND_REPAIR_SCHEMA if rebound else _FRESH_REPAIR_SCHEMA,
+        "schema": (
+            _AUTONOMOUS_REPAIR_SCHEMA
+            if autonomous
+            else _REBOUND_REPAIR_SCHEMA
+            if rebound
+            else _FRESH_REPAIR_SCHEMA
+        ),
         "historical_main_sha": _sha(historical_main_sha, "historical terminal main"),
         "fresh_inventory_sha256": core._digest_pin(
             fresh_inventory_sha256, "refreshed repair inventory"
@@ -559,10 +577,16 @@ def _fresh_repair_manifest(
             if rebound
             else {}
         ),
-        "owner_statement": (
-            _FRESH_REPAIR_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
-            if rebound
-            else _FRESH_REPAIR_STATEMENT
+        **(
+            {"execution_policy": _AUTONOMOUS_POLICY}
+            if autonomous
+            else {
+                "owner_statement": (
+                    _FRESH_REPAIR_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
+                    if rebound
+                    else _FRESH_REPAIR_STATEMENT
+                )
+            }
         ),
     }
 
@@ -617,13 +641,18 @@ _FRESH_REPAIR_FIELDS = {
 
 
 def _fresh_manifest_from_observation(
-    observation: dict[str, Any], implementation: dict[str, Any]
+    observation: dict[str, Any],
+    implementation: dict[str, Any],
+    *,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     _native_json(observation)
     rebound = (
         type(observation) is dict
         and observation.get("schema") == "terminal_repair_fresh_material_observation_v2"
     )
+    if autonomous and not rebound:
+        raise ValueError("autonomous repair requires semantic observation")
     core._mapping(
         observation,
         _FRESH_OBSERVATION_FIELDS
@@ -677,6 +706,7 @@ def _fresh_manifest_from_observation(
         fresh_inventory_sha256=observation["fresh_inventory_sha256"],
         preserved_journals_sha256=observation["preserved_journals_sha256"],
         implementation=implementation,
+        autonomous=autonomous,
         **(
             {
                 "original_integration_evidence_sha256": core._digest_pin(
@@ -704,11 +734,19 @@ def render_refreshed_terminal_projection_repair_authorization(
 def _validated_fresh_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     _native_json(manifest)
     rebound = (
-        type(manifest) is dict and manifest.get("schema") == _REBOUND_REPAIR_SCHEMA
+        type(manifest) is dict and manifest.get("schema") in _SEMANTIC_REPAIR_SCHEMAS
+    )
+    autonomous = (
+        type(manifest) is dict and manifest.get("schema") == _AUTONOMOUS_REPAIR_SCHEMA
+    )
+    fields = (
+        _FRESH_REPAIR_FIELDS - {"owner_statement"} | {"execution_policy"}
+        if autonomous
+        else _FRESH_REPAIR_FIELDS
     )
     core._mapping(
         manifest,
-        _FRESH_REPAIR_FIELDS
+        fields
         | (
             {
                 "original_integration_evidence_sha256",
@@ -730,6 +768,7 @@ def _validated_fresh_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         fresh_inventory_sha256=manifest["fresh_inventory_sha256"],
         preserved_journals_sha256=manifest["preserved_journals_sha256"],
         implementation=manifest["implementation"],
+        autonomous=autonomous,
         **(
             {
                 "original_integration_evidence_sha256": core._digest_pin(
@@ -768,7 +807,7 @@ def _fresh_manifest_from_original(
         )
     ):
         raise ValueError("refreshed repair manifest differs from original journal")
-    if validated["schema"] == _REBOUND_REPAIR_SCHEMA:
+    if validated["schema"] in _SEMANTIC_REPAIR_SCHEMAS:
         _, obs = _witness(original[0][0]["intent"]["history_message"])
         if (
             validated["original_integration_evidence_sha256"]
@@ -792,19 +831,32 @@ def _fresh_repair_readback_manifest(
     ):
         raise ValueError("refreshed readback requires an interrupted refreshed repair")
     expected = _validated_fresh_manifest(manifest)
-    rebound = expected["schema"] == _REBOUND_REPAIR_SCHEMA
+    autonomous = expected["schema"] == _AUTONOMOUS_REPAIR_SCHEMA
+    rebound = expected["schema"] in _SEMANTIC_REPAIR_SCHEMAS
     return {
         **expected,
-        "schema": _REBOUND_READBACK_SCHEMA if rebound else _FRESH_READBACK_SCHEMA,
+        "schema": (
+            _AUTONOMOUS_READBACK_SCHEMA
+            if autonomous
+            else _REBOUND_READBACK_SCHEMA
+            if rebound
+            else _FRESH_READBACK_SCHEMA
+        ),
         "repair_journal_sha256": core._digest_pin(
             expected_repair_sha256, "refreshed repair journal"
         ),
         "repair_journal_stage": expected_repair_stage,
         "observed_state": "AFTER_OBSERVED_UNATTRIBUTED",
-        "owner_statement": (
-            _FRESH_READBACK_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
-            if rebound
-            else _FRESH_READBACK_STATEMENT
+        **(
+            {}
+            if autonomous
+            else {
+                "owner_statement": (
+                    _FRESH_READBACK_STATEMENT + _REBOUND_EVIDENCE_STATEMENT
+                    if rebound
+                    else _FRESH_READBACK_STATEMENT
+                )
+            }
         ),
     }
 
@@ -1011,7 +1063,7 @@ def _readback_manifest_from_original(
 
 
 def _ack_rollover(
-    directory: int, intent: dict[str, Any], owner_comment_id: int
+    directory: int, intent: dict[str, Any], owner_comment_id: int | None
 ) -> tuple[list[dict[str, Any]], str, tuple[int, ...]]:
     _, obs = _witness(intent["history_message"])
     original = tx._read_journal(
@@ -1094,6 +1146,14 @@ def _repair_manifest_from_original(
     )
 
 
+def _recovery_comment(manifest: dict[str, Any], value: object) -> int | None:
+    if manifest["schema"] in _AUTONOMOUS_SCHEMAS:
+        if value is not None:
+            raise ValueError("autonomous recovery cannot claim a new owner comment")
+        return None
+    return core._positive(value, "terminal recovery owner comment")
+
+
 def _repair_intent(
     directory: int,
     original: tuple[list[dict[str, Any]], str],
@@ -1106,14 +1166,16 @@ def _repair_intent(
         if refreshed_manifest is None
         else _fresh_manifest_from_original(original, refreshed_manifest)
     )
-    comment = core._positive(owner_comment_id, "terminal repair owner")
+    comment = _recovery_comment(manifest, owner_comment_id)
     old = original[0][0]["intent"]
     _ack_rollover(directory, old, comment)
     return {
         "manifest": manifest,
         "evidence_sha256": _hash(tx._canonical_record(manifest)),
         "owner_comment_id": comment,
-        "owner_body_sha256": _hash(_readback_body(manifest).encode()),
+        "owner_body_sha256": (
+            _hash(_readback_body(manifest).encode()) if comment is not None else None
+        ),
         "comment_id": old["comment_id"],
     }
 
@@ -1133,11 +1195,18 @@ def _repair_stage_row(
         row["receipt"] = {
             **_FLAGS,
             "schema": (
-                "cooperative_terminal_projection_repair_v3"
+                "cooperative_terminal_projection_repair_v4"
+                if manifest["schema"] == _AUTONOMOUS_REPAIR_SCHEMA
+                else "cooperative_terminal_projection_repair_v3"
                 if manifest["schema"] == _REBOUND_REPAIR_SCHEMA
                 else "cooperative_terminal_projection_repair_v2"
                 if manifest["schema"] == _FRESH_REPAIR_SCHEMA
                 else "cooperative_terminal_projection_repair_v1"
+            ),
+            **(
+                {"owner_authorization_observed": False}
+                if manifest["schema"] == _AUTONOMOUS_REPAIR_SCHEMA
+                else {}
             ),
             "terminal_projection_repair_verified": True,
             "terminal_ack_readback_verified": False,
@@ -1220,8 +1289,8 @@ def _repair_readback_receipt(
     verified_at_us: object,
 ) -> dict[str, Any]:
     manifest = _repair_readback_manifest_from_journals(original, repair)
-    comment = core._positive(owner_comment_id, "terminal repair readback owner")
-    if comment == repair[0][0]["intent"]["owner_comment_id"]:
+    comment = _recovery_comment(manifest, owner_comment_id)
+    if comment is not None and comment == repair[0][0]["intent"]["owner_comment_id"]:
         raise ValueError("terminal repair readback requires a distinct owner approval")
     _ack_rollover(directory, original[0][0]["intent"], comment)
     when = core._positive(verified_at_us, "terminal repair readback time")
@@ -1230,11 +1299,18 @@ def _repair_readback_receipt(
     return {
         **_FLAGS,
         "schema": (
-            "cooperative_terminal_repair_readback_v3"
+            "cooperative_terminal_repair_readback_v4"
+            if manifest["schema"] == _AUTONOMOUS_READBACK_SCHEMA
+            else "cooperative_terminal_repair_readback_v3"
             if manifest["schema"] == _REBOUND_READBACK_SCHEMA
             else "cooperative_terminal_repair_readback_v2"
             if manifest["schema"] == _FRESH_READBACK_SCHEMA
             else "cooperative_terminal_repair_readback_v1"
+        ),
+        **(
+            {"owner_authorization_observed": False}
+            if manifest["schema"] == _AUTONOMOUS_READBACK_SCHEMA
+            else {}
         ),
         "terminal_repair_readback_verified": True,
         "terminal_projection_repair_verified": False,
@@ -1786,7 +1862,7 @@ def _material_state(
         raise ValueError("terminal after PR or workflow history differs")
 
     # Recheck the actual gate responses, not merely the status of a run ID.
-    if refreshed is not None and refreshed["schema"] == _REBOUND_REPAIR_SCHEMA:
+    if refreshed is not None and refreshed["schema"] in _SEMANTIC_REPAIR_SCHEMAS:
         if (
             refreshed["original_integration_evidence_sha256"]
             != obs["integration_evidence_sha256"]
@@ -2146,7 +2222,7 @@ class _TerminalProjectionRepairApi(_TerminalAckReadApi):
         intent: dict[str, Any],
         source: Path,
         repair_intent: dict[str, Any],
-        approval: _WriterApi,
+        approval: _WriterApi | None,
     ) -> None:
         manifest = repair_intent["manifest"]
         super().__init__(
@@ -2163,9 +2239,19 @@ class _TerminalProjectionRepairApi(_TerminalAckReadApi):
 
     def require_repair_approval(self) -> None:
         intent = self._repair_intent
-        self._repair_approval.require_owner_acceptance(
-            intent["owner_comment_id"], _readback_body(intent["manifest"])
-        )
+        if intent["manifest"]["schema"] == _AUTONOMOUS_REPAIR_SCHEMA:
+            if (
+                self._repair_approval is not None
+                or intent["owner_comment_id"] is not None
+            ):
+                raise ValueError("autonomous repair policy differs")
+            self.identity()
+        else:
+            if self._repair_approval is None:
+                raise ValueError("legacy repair requires exact owner approval")
+            self._repair_approval.require_owner_acceptance(
+                intent["owner_comment_id"], _readback_body(intent["manifest"])
+            )
 
     def dispatch_repair_projection(
         self, preview: Any, check: Callable[[], None]
@@ -2465,17 +2551,24 @@ def execute_refreshed_terminal_projection_repair(
     *,
     observation: dict[str, Any],
     implementation: dict[str, Any],
-    owner_comment_id: int,
     source_repository: Path,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
-    """One first projection PATCH with freshly authorized material; no CAS."""
+    """One first projection PATCH; v4 needs no new comment or human confirmation.
+
+    Explicit machine apply=True, authenticated owner identity, semantic evidence,
+    exact reviewed runtime and all existing journal/material fences remain required.
+    Passing a comment selects the legacy v2/v3 contract unchanged.
+    """
     if apply is not True:
-        raise ValueError("refreshed repair requires explicit owner apply=True")
+        raise ValueError("refreshed repair requires explicit apply=True")
     return _record_terminal_readback(
         token,
-        manifest=_fresh_manifest_from_observation(observation, implementation),
+        manifest=_fresh_manifest_from_observation(
+            observation, implementation, autonomous=owner_comment_id is None
+        ),
         owner_comment_id=owner_comment_id,
         source_repository=source_repository,
         journal_directory=journal_directory,
@@ -2491,9 +2584,9 @@ def record_refreshed_terminal_repair_readback(
     manifest: dict[str, Any],
     expected_repair_sha256: str,
     expected_repair_stage: str,
-    owner_comment_id: int,
     source_repository: Path,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     record: bool = False,
 ) -> dict[str, Any]:
     """Accept an interrupted refreshed repair's exact after image; no remote writes."""
@@ -2517,7 +2610,7 @@ def _record_terminal_readback(
     token: str,
     *,
     manifest: dict[str, Any],
-    owner_comment_id: int,
+    owner_comment_id: int | None,
     source_repository: Path,
     journal_directory: Path,
     record: bool,
@@ -2535,7 +2628,7 @@ def _record_terminal_readback(
         raise ValueError(
             "terminal readback requires explicit local record and native source"
         )
-    comment = core._positive(owner_comment_id, "terminal ACK readback owner")
+    comment = _recovery_comment(manifest, owner_comment_id)
     before, candidate = manifest["before_oid"], manifest["candidate_oid"]
     name = f"terminal-{before}.jsonl"
     readback = (
@@ -2601,33 +2694,41 @@ def _record_terminal_readback(
         intent = first[0][0]["intent"]
         original = _ack_rollover(directory, intent, comment)
         _, obs = _witness(intent["history_message"])
-        approval = _WriterApi(
-            token,
-            task_id=obs["task_id"],
-            epoch=obs["epoch"] - 1,
-            candidate_oid=before,
-            source_repository=source_repository,
-            owner_comment_id=comment,
-            authorization_body=_readback_body(manifest),
-            enabled=False,
-        )
-        prior_repair_approval = None
-        if repair_record is not None:
-            prior_repair_intent = repair_record[0][0]["intent"]
-            if comment == prior_repair_intent["owner_comment_id"]:
-                raise ValueError(
-                    "terminal repair readback requires a distinct owner approval"
-                )
-            prior_repair_approval = _WriterApi(
+        approval = (
+            _WriterApi(
                 token,
                 task_id=obs["task_id"],
                 epoch=obs["epoch"] - 1,
                 candidate_oid=before,
                 source_repository=source_repository,
-                owner_comment_id=prior_repair_intent["owner_comment_id"],
-                authorization_body=_readback_body(prior_repair_intent["manifest"]),
+                owner_comment_id=comment,
+                authorization_body=_readback_body(manifest),
                 enabled=False,
             )
+            if comment is not None
+            else None
+        )
+        prior_repair_approval = None
+        if repair_record is not None:
+            prior_repair_intent = repair_record[0][0]["intent"]
+            prior_comment = _recovery_comment(
+                prior_repair_intent["manifest"], prior_repair_intent["owner_comment_id"]
+            )
+            if prior_comment is not None:
+                if comment == prior_comment:
+                    raise ValueError(
+                        "terminal repair readback requires a distinct owner approval"
+                    )
+                prior_repair_approval = _WriterApi(
+                    token,
+                    task_id=obs["task_id"],
+                    epoch=obs["epoch"] - 1,
+                    candidate_oid=before,
+                    source_repository=source_repository,
+                    owner_comment_id=prior_comment,
+                    authorization_body=_readback_body(prior_repair_intent["manifest"]),
+                    enabled=False,
+                )
 
         def require_recovery_approvals() -> None:
             if prior_repair_approval is not None:
@@ -2636,7 +2737,13 @@ def _record_terminal_readback(
                 prior_repair_approval.require_owner_acceptance(
                     prior["owner_comment_id"], _readback_body(prior["manifest"])
                 )
-            approval.require_owner_acceptance(comment, _readback_body(manifest))
+            if approval is not None:
+                assert comment is not None
+                approval.require_owner_acceptance(comment, _readback_body(manifest))
+            else:
+                # The policy is reviewed source, not a self-generated approval.
+                # Never bypass authentication even though no new comment is needed.
+                api.identity()
 
         repair_intent = (
             _repair_intent(
@@ -2790,6 +2897,8 @@ def _record_terminal_readback(
                 return _repair_readback_receipt(
                     directory, first, repair_record, comment, when
                 )
+            if comment is None:
+                raise ValueError("legacy terminal readback requires owner approval")
             return _readback_receipt(directory, first, comment, when)
 
         def read_receipt() -> dict[str, Any]:

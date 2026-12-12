@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -183,6 +186,24 @@ def _transient_get_delay(exc: urllib.error.HTTPError) -> int | None:
     return max(2, int(values[0]))
 
 
+def _is_transient_connection_failure(exc: BaseException) -> bool:
+    """Recognize only transport interruptions for an identical GET retry.
+
+    URLError may carry arbitrary text or permanent TLS/DNS/auth-related errors.
+    Do not infer transience from messages, or accept a partial response body.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        return isinstance(reason, ssl.SSLEOFError)
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == socket.EAI_AGAIN
+    return isinstance(
+        reason, (TimeoutError, ConnectionError, http.client.IncompleteRead)
+    )
+
+
 def _page(query: dict[str, str] | None, limit: int) -> bool:
     return (
         query is not None
@@ -334,9 +355,13 @@ class _ProductionHistoryReadApi:
                 not_modified = True
             finally:
                 exc.close()
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, OSError, http.client.IncompleteRead) as exc:
             if cache is not None:
                 cache.forget(url)
+            # Use the existing single-retry and shared request-budget path.
+            # A failed stream is discarded; no cached or partial bytes are used.
+            if _is_transient_connection_failure(exc):
+                raise _TransientGetFailure(2) from None
             raise RuntimeError("production history GET failed") from None
         if not raw or len(raw) > _MAX_BYTES:
             if cache is not None:

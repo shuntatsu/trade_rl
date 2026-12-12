@@ -733,11 +733,12 @@ class _WriterApi(_ProductionRolloverReadApi):
         merge = evidence["merge_sha"]
         self.identity()
 
-        def pull() -> dict[str, Any]:
+        def pull() -> tuple[dict[str, Any], tuple[object, ...]]:
             pr = _mapping(
                 self._request_json("GET", f"pulls/{pr_num}"), "implementation PR"
             )
-            num, head, base, _, head_repo, branch = _pull_identity(pr, REPOSITORY)
+            identity = _pull_identity(pr, REPOSITORY)
+            num, head, base, _, head_repo, _ = identity
             if (
                 num != pr_num
                 or head != pr_head
@@ -751,9 +752,25 @@ class _WriterApi(_ProductionRolloverReadApi):
                 raise ValueError("implementation PR exact normal merge differs")
             for side in ("base", "head"):
                 _repo_pin(_mapping(pr.get(side), "PR side").get("repo"))
-            return pr
+            # Both repository identities are pinned above on every read. Only
+            # compare validated identity and reviewed source facts, not the
+            # nested repo/user payloads (e.g. pushed_at, size, counters) that
+            # unrelated GitHub activity can update during this read-only gate.
+            # Snapshot the author too: exact-head review resolution consumes it.
+            author = _mapping(pr.get("user"), "implementation PR author")
+            material = (
+                _positive(pr.get("id"), "implementation PR ID"),
+                _text(pr.get("node_id"), "implementation PR node ID"),
+                _positive(author.get("id"), "implementation PR author ID"),
+                *identity,
+                pr["merged"],
+                pr["state"],
+                pr["merge_commit_sha"],
+                pr["draft"],
+            )
+            return pr, material
 
-        first = pull()
+        first, first_material = pull()
         branch = first["head"]["ref"]
         pr_tree = _pinned_tree(self, repo, pr_head)
         merge_tree = _pinned_tree(self, repo, merge)
@@ -833,20 +850,9 @@ class _WriterApi(_ProductionRolloverReadApi):
             event="pull_request_review",
             required={"Generic Independent Research Review"},
         )
-        final = pull()
-        for key in (
-            "id",
-            "node_id",
-            "number",
-            "head",
-            "base",
-            "merged",
-            "state",
-            "merge_commit_sha",
-            "draft",
-        ):
-            if final.get(key) != first.get(key):
-                raise ValueError("implementation PR changed during gate")
+        _, final_material = pull()
+        if final_material != first_material:
+            raise ValueError("implementation PR changed during gate")
         self.identity()
         return merge
 

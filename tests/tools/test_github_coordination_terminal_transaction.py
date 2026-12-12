@@ -1489,3 +1489,260 @@ def test_terminal_repair_after_image_readback_without_any_new_dispatch(
     assert {key: (journal.parent / key).read_bytes() for key in before} == before
     assert wire.git("for-each-ref") == refs and wire.comment == comment
     assert sends == ["refs", "repair-projection"]
+
+
+@pytest.mark.parametrize("mode", ["ack", "lost-ack", "unapplied"])
+def test_autonomous_original_terminal_readback(terminal_tx, monkeypatch, mode):
+    import hashlib
+    import os
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, sends, fault, journal, _ = terminal_tx
+    if mode == "ack":
+        _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch)
+    else:
+        fault["kind"] = (
+            "projection_ack_loss" if mode == "lost-ack" else "projection_not_applied"
+        )
+        with pytest.raises(tx.RolloverReconciliationRequired):
+            execute_cooperative_terminal_task(TOKEN, **args)
+        fault["kind"] = None
+
+    record = (
+        terminal.record_acknowledged_terminal_readback
+        if mode == "ack"
+        else terminal.record_observed_terminal_outcome
+    )
+    other = (
+        terminal.record_observed_terminal_outcome
+        if mode == "ack"
+        else terminal.record_acknowledged_terminal_readback
+    )
+    recovery = dict(
+        expected_before_oid=args["plan"].before_oid,
+        expected_candidate_oid=args["candidate_oid"],
+        expected_evidence_sha256=args["expected_evidence_sha256"],
+        expected_journal_sha256=hashlib.sha256(journal.read_bytes()).hexdigest(),
+        expected_main_sha=pins["expected_main_sha"],
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        record=True,
+    )
+    frozen = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+    parent_comments = wire.parent_issue["comments"]
+    for invalid in (
+        {"record": False},
+        {"expected_journal_sha256": "f" * 64},
+        {"expected_main_sha": "a" * 40},
+    ):
+        with pytest.raises(ValueError):
+            record(TOKEN, **(recovery | invalid))
+    with pytest.raises(ValueError):
+        other(TOKEN, **recovery)
+    assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == frozen
+    if mode == "unapplied":
+        with pytest.raises(ValueError, match="projection or registry image differs"):
+            record(TOKEN, **recovery)
+        assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == frozen
+    else:
+        with monkeypatch.context() as patch:
+            patch.setitem(wire.repo["permissions"], "push", False)
+            with pytest.raises(ValueError, match="identity or permissions"):
+                record(TOKEN, **recovery)
+        assert {p.name: p.read_bytes() for p in journal.parent.iterdir()} == frozen
+        receipt = record(TOKEN, **recovery)
+        assert receipt["schema"] == (
+            "cooperative_terminal_ack_readback_v2"
+            if mode == "ack"
+            else "cooperative_terminal_observed_outcome_v2"
+        )
+        assert receipt["owner_comment_id"] is None
+        assert receipt["owner_authorization_observed"] is False
+        assert (
+            receipt["manifest"]["execution_policy"]
+            == "authenticated_owner_exact_terminal_readback_only_v1"
+        )
+        assert "owner_statement" not in receipt["manifest"]
+        assert receipt["terminal_ack_readback_verified"] is (mode == "ack")
+        assert receipt["projection_ack_observed"] is (mode == "ack")
+        assert receipt["write_attribution_verified"] is False
+        assert receipt["remote_writes"] is receipt["retry_authorized"] is False
+        directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+        try:
+            terminal._require_no_unresolved_terminal(directory)
+            path = journal.parent / terminal._terminal_readback_name(
+                args["plan"].before_oid
+            )
+            raw = path.read_bytes()
+            rows = [json.loads(line) for line in raw.splitlines()]
+            assert [row["stage"] for row in rows] == list(terminal._READBACK_STAGES)
+            assert rows[-1]["receipt"] == receipt
+            rows[-1]["receipt"]["owner_authorization_observed"] = True
+            path.write_bytes(
+                b"".join(tx._canonical_record(row) + b"\n" for row in rows)
+            )
+            with pytest.raises(ValueError, match="receipt differs"):
+                terminal._require_no_unresolved_terminal(directory)
+            path.write_bytes(raw)
+            terminal._require_no_unresolved_terminal(directory)
+        finally:
+            os.close(directory)
+        observed = inspect_cooperative_terminal_task(
+            TOKEN,
+            **{
+                k: v
+                for k, v in recovery.items()
+                if k not in ("record", "expected_journal_sha256")
+            },
+        )
+        assert observed["terminal_journal_resolution_pending"] is False
+        assert observed["terminal_ack_readback_recorded"] is (mode == "ack")
+        assert observed["terminal_outcome_readback_recorded"] is (mode != "ack")
+        with pytest.raises(FileExistsError):
+            record(TOKEN, **recovery)
+    assert all((journal.parent / n).read_bytes() == b for n, b in frozen.items())
+    assert wire.git("for-each-ref") == refs
+    assert wire.comment == comment
+    assert wire.parent_issue["comments"] == parent_comments
+    assert sends == ["refs", "projection"]
+
+
+@pytest.mark.parametrize("mode", ["ack", "outcome"])
+def test_autonomous_original_terminal_readback_cli(tmp_path, monkeypatch, capsys, mode):
+    from tools import github_coordination_terminal_repair_cli as cli
+    from tools import github_coordination_terminal_transaction as terminal
+
+    before, candidate, evidence, main, digest = (
+        "a" * 40,
+        "b" * 40,
+        "c" * 64,
+        "d" * 40,
+        "e" * 64,
+    )
+    token = TOKEN
+    monkeypatch.setenv("GH_TOKEN", token)
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("unexpected prompt"))
+    import os
+
+    tmp_path.chmod(0o700)
+
+    def journal(fd, name):
+        assert os.fstat(fd).st_ino == tmp_path.stat().st_ino
+        assert name == f"terminal-{before}.jsonl"
+        return (
+            [{"intent": {"candidate_oid": candidate, "evidence_sha256": evidence}}],
+            digest,
+        )
+
+    monkeypatch.setattr(terminal, "_read_terminal_journal", journal)
+    calls = []
+
+    def record(value, **kwargs):
+        assert value == token
+        assert kwargs["record"] is True
+        assert kwargs["expected_before_oid"] == before
+        assert kwargs["expected_candidate_oid"] == candidate
+        assert kwargs["expected_evidence_sha256"] == evidence
+        assert kwargs["expected_journal_sha256"] == digest
+        assert kwargs["expected_main_sha"] == main
+        assert "owner_comment_id" not in kwargs
+        calls.append(mode)
+        return {"verified": True}
+
+    name = (
+        "record_acknowledged_terminal_readback"
+        if mode == "ack"
+        else "record_observed_terminal_outcome"
+    )
+    monkeypatch.setattr(terminal, name, record)
+    args = [
+        f"--record-terminal-{mode}",
+        "--before-oid",
+        before,
+        "--candidate-oid",
+        candidate,
+        "--evidence-sha256",
+        evidence,
+        "--journal-sha256",
+        digest,
+        "--main-sha",
+        main,
+        "--source-repository",
+        str(tmp_path),
+        "--journal-directory",
+        str(tmp_path),
+    ]
+    assert cli.main(args) == 0
+    assert calls == [mode]
+    assert json.loads(capsys.readouterr().out) == {"verified": True}
+    bad = args.copy()
+    bad[bad.index("--journal-sha256") + 1] = "f" * 64
+    assert cli.main(bad) == 2
+    assert calls == [mode]
+    assert json.loads(capsys.readouterr().out)["retry_authorized"] is False
+    with pytest.raises(SystemExit) as error:
+        cli.main([*args, "--repair-stage", "REPAIR-ACKNOWLEDGED"])
+    assert error.value.code == 2
+    assert calls == [mode]
+
+
+def test_autonomous_original_terminal_readback_revoked_review_after_prepare(
+    terminal_tx, monkeypatch
+):
+    import hashlib
+    import os
+
+    from tools import github_coordination_terminal_transaction as terminal
+
+    wire, pins, args, sends, _, journal, _ = terminal_tx
+    _interrupt_after_terminal_projection_ack(terminal_tx, monkeypatch)
+    recovery = dict(
+        expected_before_oid=args["plan"].before_oid,
+        expected_candidate_oid=args["candidate_oid"],
+        expected_evidence_sha256=args["expected_evidence_sha256"],
+        expected_journal_sha256=hashlib.sha256(journal.read_bytes()).hexdigest(),
+        expected_main_sha=pins["expected_main_sha"],
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        record=True,
+    )
+    original_files = {p.name: p.read_bytes() for p in journal.parent.iterdir()}
+    refs = wire.git("for-each-ref")
+    comment = deepcopy(wire.comment)
+    parent_comments = wire.parent_issue["comments"]
+    original_record = tx._record
+
+    def revoke(stream, stage, **fields):
+        original_record(stream, stage, **fields)
+        if stage == "READBACK-PREPARED":
+            wire.block_review_pr = wire.impl_pr
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx, "_record", revoke)
+        with pytest.raises(ValueError, match="exact-head review"):
+            terminal.record_acknowledged_terminal_readback(TOKEN, **recovery)
+    readback = journal.parent / terminal._terminal_readback_name(
+        args["plan"].before_oid
+    )
+    rows = [json.loads(line) for line in readback.read_bytes().splitlines()]
+    assert [row["stage"] for row in rows] == ["READBACK-PREPARED"]
+    directory = terminal._open_journal_directory(journal.parent, exclusive=True)
+    try:
+        with pytest.raises(ValueError, match="not durably verified"):
+            terminal._require_no_unresolved_terminal(directory)
+    finally:
+        os.close(directory)
+    wire.block_review_pr = None
+    with pytest.raises(FileExistsError):
+        terminal.record_acknowledged_terminal_readback(TOKEN, **recovery)
+    assert all(
+        (journal.parent / name).read_bytes() == raw
+        for name, raw in original_files.items()
+    )
+    assert wire.git("for-each-ref") == refs
+    assert wire.comment == comment
+    assert wire.parent_issue["comments"] == parent_comments
+    assert sends == ["refs", "projection"]

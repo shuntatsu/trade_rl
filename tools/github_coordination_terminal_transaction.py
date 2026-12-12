@@ -6,7 +6,8 @@ retried. Inspection is an independent read-only classification; separate
 resolution records may accept an exact after image or dispatch a first
 projection only when the original journal precedes any projection intent.
 Refreshed semantic v4 repair uses the reviewed authenticated-owner policy,
-without a new human approval comment; legacy receipts remain unchanged.
+without a new human approval comment. Original ACK and outcome readbacks
+use their own read-only policy; legacy receipts remain unchanged.
 """
 
 from __future__ import annotations
@@ -120,7 +121,20 @@ _AUTONOMOUS_READBACK_SCHEMA = "cooperative_terminal_repair_readback_policy_v4"
 _AUTONOMOUS_POLICY = "authenticated_owner_exact_reviewed_projection_only_v1"
 _SEMANTIC_REPAIR_SCHEMAS = (_REBOUND_REPAIR_SCHEMA, _AUTONOMOUS_REPAIR_SCHEMA)
 _REFRESHED_REPAIR_SCHEMAS = (_FRESH_REPAIR_SCHEMA, *_SEMANTIC_REPAIR_SCHEMAS)
-_AUTONOMOUS_SCHEMAS = (_AUTONOMOUS_REPAIR_SCHEMA, _AUTONOMOUS_READBACK_SCHEMA)
+_AUTONOMOUS_ACK_SCHEMA = "cooperative_terminal_ack_readback_policy_v2"
+_AUTONOMOUS_OUTCOME_SCHEMA = "cooperative_terminal_observed_outcome_policy_v2"
+_AUTONOMOUS_ORIGINAL_READBACK_POLICY = (
+    "authenticated_owner_exact_terminal_readback_only_v1"
+)
+_AUTONOMOUS_ORIGINAL_READBACK_SCHEMAS = (
+    _AUTONOMOUS_ACK_SCHEMA,
+    _AUTONOMOUS_OUTCOME_SCHEMA,
+)
+_AUTONOMOUS_SCHEMAS = (
+    _AUTONOMOUS_REPAIR_SCHEMA,
+    _AUTONOMOUS_READBACK_SCHEMA,
+    *_AUTONOMOUS_ORIGINAL_READBACK_SCHEMAS,
+)
 _FRESH_REPAIR_STATEMENT = (
     "I authorize exactly one first terminal projection PATCH under the newly "
     "bound visible inventory and current reviewed implementation. I accept "
@@ -1040,8 +1054,24 @@ def render_terminal_observed_outcome_authorization(
     )
 
 
+def _original_readback_policy_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Bind machine policy without inventing a human approval statement."""
+    schema = {
+        "cooperative_terminal_ack_readback_authorization_v1": _AUTONOMOUS_ACK_SCHEMA,
+        "cooperative_terminal_observed_outcome_authorization_v1": _AUTONOMOUS_OUTCOME_SCHEMA,
+    }[manifest["schema"]]
+    return {
+        **{key: value for key, value in manifest.items() if key != "owner_statement"},
+        "schema": schema,
+        "execution_policy": _AUTONOMOUS_ORIGINAL_READBACK_POLICY,
+    }
+
+
 def _readback_manifest_from_original(
-    original: tuple[list[dict[str, Any]], str], *, observed_outcome: bool
+    original: tuple[list[dict[str, Any]], str],
+    *,
+    observed_outcome: bool,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     rows, digest = original
     expected_stage = _OUTCOME_STAGE if observed_outcome else _ACK_STAGE
@@ -1053,13 +1083,14 @@ def _readback_manifest_from_original(
         raise ValueError("readback requires exact durable terminal projection ACK")
     intent = rows[0]["intent"]
     render = _outcome_manifest if observed_outcome else _ack_manifest
-    return render(
+    manifest = render(
         expected_before_oid=intent["before_oid"],
         expected_candidate_oid=intent["candidate_oid"],
         expected_evidence_sha256=intent["evidence_sha256"],
         expected_journal_sha256=digest,
         expected_main_sha=intent["manifest"]["main_sha"],
     )
+    return _original_readback_policy_manifest(manifest) if autonomous else manifest
 
 
 def _ack_rollover(
@@ -1093,14 +1124,18 @@ def _readback_receipt(
     original: tuple[list[dict[str, Any]], str],
     owner_comment_id: object,
     verified_at_us: object,
+    *,
+    autonomous: bool = False,
 ) -> dict[str, Any]:
     # Determine the receipt kind from the original immutable journal, never
     # from a caller-supplied flag or a potentially altered receipt.
     observed_outcome = original[0][-1]["stage"] == _OUTCOME_STAGE
     manifest = _readback_manifest_from_original(
-        original, observed_outcome=observed_outcome
+        original,
+        observed_outcome=observed_outcome,
+        autonomous=autonomous,
     )
-    comment = core._positive(owner_comment_id, "terminal ACK readback owner")
+    comment = _recovery_comment(manifest, owner_comment_id)
     _ack_rollover(directory, original[0][0]["intent"], comment)
     when = core._positive(verified_at_us, "terminal ACK readback time")
     if when < original[0][-1]["observed_at_us"]:
@@ -1108,9 +1143,18 @@ def _readback_receipt(
     return {
         **_FLAGS,
         "schema": (
-            "cooperative_terminal_observed_outcome_v1"
+            f"cooperative_terminal_observed_outcome_v{2 if autonomous else 1}"
             if observed_outcome
-            else "cooperative_terminal_ack_readback_v1"
+            else f"cooperative_terminal_ack_readback_v{2 if autonomous else 1}"
+        ),
+        **(
+            {
+                "owner_authorization_observed": False,
+                "projection_ack_observed": not observed_outcome,
+                "write_attribution_verified": False,
+            }
+            if autonomous
+            else {}
         ),
         "terminal_ack_readback_verified": not observed_outcome,
         **(
@@ -1397,17 +1441,23 @@ def _read_terminal_readback(
     )
     proposal = _object(first["proposal"], "terminal ACK readback proposal")
     receipt = _object(last["receipt"], "terminal ACK readback receipt")
+    autonomous = receipt.get("schema") in (
+        "cooperative_terminal_ack_readback_v2",
+        "cooperative_terminal_observed_outcome_v2",
+    )
     expected = _readback_receipt(
         directory,
         original,
         receipt.get("owner_comment_id"),
         receipt.get("verified_at_us"),
+        autonomous=autonomous,
     )
     expected_proposal = _readback_receipt(
         directory,
         original,
         expected["owner_comment_id"],
         proposal.get("verified_at_us"),
+        autonomous=autonomous,
     )
     if (
         expected["verified_at_us"] < expected_proposal["verified_at_us"]
@@ -2418,20 +2468,25 @@ def record_acknowledged_terminal_readback(
     expected_evidence_sha256: str,
     expected_journal_sha256: str,
     expected_main_sha: str,
-    owner_comment_id: int,
     source_repository: Path,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     record: bool = False,
 ) -> dict[str, Any]:
-    """Resolve only a durable PATCH ACK by fresh readback; no remote writes."""
+    """Resolve a durable PATCH ACK; omitting the comment selects read-only policy."""
+    manifest = _ack_manifest(
+        expected_before_oid=expected_before_oid,
+        expected_candidate_oid=expected_candidate_oid,
+        expected_evidence_sha256=expected_evidence_sha256,
+        expected_journal_sha256=expected_journal_sha256,
+        expected_main_sha=expected_main_sha,
+    )
     return _record_terminal_readback(
         token,
-        manifest=_ack_manifest(
-            expected_before_oid=expected_before_oid,
-            expected_candidate_oid=expected_candidate_oid,
-            expected_evidence_sha256=expected_evidence_sha256,
-            expected_journal_sha256=expected_journal_sha256,
-            expected_main_sha=expected_main_sha,
+        manifest=(
+            _original_readback_policy_manifest(manifest)
+            if owner_comment_id is None
+            else manifest
         ),
         owner_comment_id=owner_comment_id,
         source_repository=source_repository,
@@ -2449,20 +2504,25 @@ def record_observed_terminal_outcome(
     expected_evidence_sha256: str,
     expected_journal_sha256: str,
     expected_main_sha: str,
-    owner_comment_id: int,
     source_repository: Path,
     journal_directory: Path,
+    owner_comment_id: int | None = None,
     record: bool = False,
 ) -> dict[str, Any]:
-    """Accept an exact observed after image, without inferring the missing ACK."""
+    """Accept an exact after image without inferring ACK or requiring a new comment."""
+    manifest = _outcome_manifest(
+        expected_before_oid=expected_before_oid,
+        expected_candidate_oid=expected_candidate_oid,
+        expected_evidence_sha256=expected_evidence_sha256,
+        expected_journal_sha256=expected_journal_sha256,
+        expected_main_sha=expected_main_sha,
+    )
     return _record_terminal_readback(
         token,
-        manifest=_outcome_manifest(
-            expected_before_oid=expected_before_oid,
-            expected_candidate_oid=expected_candidate_oid,
-            expected_evidence_sha256=expected_evidence_sha256,
-            expected_journal_sha256=expected_journal_sha256,
-            expected_main_sha=expected_main_sha,
+        manifest=(
+            _original_readback_policy_manifest(manifest)
+            if owner_comment_id is None
+            else manifest
         ),
         owner_comment_id=owner_comment_id,
         source_repository=source_repository,
@@ -2669,7 +2729,9 @@ def _record_terminal_readback(
             else _repair_manifest_from_original(first)
             if repair
             else _readback_manifest_from_original(
-                first, observed_outcome=observed_outcome
+                first,
+                observed_outcome=observed_outcome,
+                autonomous=manifest["schema"] in _AUTONOMOUS_ORIGINAL_READBACK_SCHEMAS,
             )
         )
         if tx._canonical_record(expected_manifest) != tx._canonical_record(manifest):
@@ -2897,9 +2959,13 @@ def _record_terminal_readback(
                 return _repair_readback_receipt(
                     directory, first, repair_record, comment, when
                 )
-            if comment is None:
-                raise ValueError("legacy terminal readback requires owner approval")
-            return _readback_receipt(directory, first, comment, when)
+            return _readback_receipt(
+                directory,
+                first,
+                comment,
+                when,
+                autonomous=manifest["schema"] in _AUTONOMOUS_ORIGINAL_READBACK_SCHEMAS,
+            )
 
         def read_receipt() -> dict[str, Any]:
             if repair_record is not None:

@@ -41,6 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--inspect", action="store_true")
     mode.add_argument("--record-readback", action="store_true")
+    mode.add_argument("--record-terminal-ack", action="store_true")
+    mode.add_argument("--record-terminal-outcome", action="store_true")
     parser.add_argument("--before-oid", required=True)
     parser.add_argument("--candidate-oid", required=True)
     parser.add_argument("--evidence-sha256", required=True)
@@ -139,6 +141,18 @@ def main(argv: list[str] | None = None) -> int:
                         journal_directory=args.journal_directory,
                         record=True,
                     )
+                elif args.record_terminal_ack or args.record_terminal_outcome:
+                    record = (
+                        terminal.record_acknowledged_terminal_readback
+                        if args.record_terminal_ack
+                        else terminal.record_observed_terminal_outcome
+                    )
+                    result = record(
+                        token,
+                        **pins,
+                        expected_journal_sha256=args.journal_sha256,
+                        record=True,
+                    )
                 else:
                     result = terminal.inspect_cooperative_terminal_task(token, **pins)
         print(json.dumps(result, sort_keys=True, ensure_ascii=False, allow_nan=False))
@@ -152,7 +166,12 @@ def main(argv: list[str] | None = None) -> int:
                     "result": "TERMINAL_REPAIR_HOLD",
                     "error_type": type(exc).__name__,
                     "retry_authorized": False,
-                    "inspect_required": args.apply or args.record_readback,
+                    "inspect_required": (
+                        args.apply
+                        or args.record_readback
+                        or args.record_terminal_ack
+                        or args.record_terminal_outcome
+                    ),
                 }
             )
         )

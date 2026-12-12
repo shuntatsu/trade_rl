@@ -1024,3 +1024,69 @@ def test_autonomous_cli_uses_fresh_observation_without_prompt(
     with pytest.raises(SystemExit) as error:
         cli.main([*args, "--observe"])
     assert error.value.code == 2 and calls == []
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_autonomous_repair_ci_get_recovers_only_bounded_transport_failure(
+    terminal_tx, monkeypatch, persistent
+):
+    import urllib.error
+    import urllib.parse
+    from types import SimpleNamespace
+
+    from tools import github_coordination_production_workflow_history as history
+
+    wire, _, args, sends, _, journal, _ = terminal_tx
+    _interrupt_before_terminal_projection(terminal_tx, monkeypatch, "REF-ACKNOWLEDGED")
+    observation = _observe(_pins(terminal_tx) | {"refresh_integration_evidence": True})
+    frozen = _snapshot(terminal_tx)
+    endpoint = (
+        f"/repos/{REPOSITORY}/actions/runs/{args['implementation']['fast_run_id']}"
+    )
+    original = wire.open
+    attempts = []
+    sleeps = []
+    monkeypatch.setattr(history, "time", SimpleNamespace(sleep=sleeps.append))
+
+    def open_request(request, timeout):
+        if (
+            request.get_method() == "GET"
+            and urllib.parse.urlsplit(request.full_url).path == endpoint
+        ):
+            attempts.append(request.full_url)
+            if len(attempts) == 1 or persistent:
+                assert sends == ["refs"]
+                raise urllib.error.URLError(TimeoutError("synthetic CI GET failure"))
+        return original(request, timeout)
+
+    monkeypatch.setattr(wire, "open", open_request)
+    recovery = dict(
+        observation=observation,
+        implementation=args["implementation"],
+        source_repository=wire.root,
+        journal_directory=journal.parent,
+        apply=True,
+    )
+    if persistent:
+        with pytest.raises(RuntimeError, match="production history GET failed"):
+            terminal.execute_refreshed_terminal_projection_repair(TOKEN, **recovery)
+        assert len(attempts) == 2
+        assert _snapshot(terminal_tx) == frozen
+    else:
+        receipt = terminal.execute_refreshed_terminal_projection_repair(
+            TOKEN, **recovery
+        )
+        assert receipt["schema"] == "cooperative_terminal_projection_repair_v4"
+        assert receipt["terminal_projection_repair_verified"] is True
+        assert (
+            receipt["owner_comment_id"] is None
+            and receipt["registry_cas_dispatched"] is False
+        )
+        assert sends == ["refs", "repair-projection"]
+        assert wire.git("for-each-ref") == frozen[0]
+        assert all(
+            (journal.parent / name).read_bytes() == value
+            for name, value in frozen[3].items()
+        )
+    assert len(attempts) >= 2 and attempts[0] == attempts[1]
+    assert sleeps == [2]

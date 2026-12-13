@@ -40,11 +40,11 @@
 
 ## Research / documentation / branch retention
 
-以下は通常退役経路の規則。末尾の2026-11-27限定手動例外と2026-12-02の固定archive集約だけを別扱いとする。
+以下は通常のremote退役経路の規則。末尾の2026-11-27限定手動例外と2026-12-02の固定archive集約を別扱いとする。ローカル作業線の保全・退役は [docs/AGENTS.md](docs/AGENTS.md#作業環境の保有予算と管理責任-1057) に従う。
 
 - causal/point-in-time data、現実的執行費用、common accounting、hard risk、unused data、研究証拠の不変性を維持する。結果後の合格条件変更・leakage・過去の封印結果の再分類は禁止。研究変更はG0–G2のresult-blind反証と必要な独立reviewを先に行う。
 - `tools.agent_repo` のsource-derived出力は便利な補助であり、GitHub PR/branch現況・実コード・Full CIの代替ではない。生成reportをcommitしない。
-- `main`、保護ref、open PR head/base、未完了workflow（requested/waiting/pending/queued/in_progress）、研究・freeze・seal・run・evidence、`provenance/branch-retention`を保持する。**mainに未統合のbranchも削除しない。** 元PRがclosedでも、別のmain向けmerged PRの実際のnormal mergeがそのexact source tipを初めてmainへ導入したことを確認できる場合に限り、集約済みsourceとして扱える。 現在使うTaskはopen PRまたは明示された実行中workflowで参照を残し、統合済み旧branchの恒久保存は原則要求しない（次のM1監査例外を除く）。
+- `main`、保護ref、open PR head/base、未完了workflow（requested/waiting/pending/queued/in_progress）、研究・freeze・seal・run・evidence、`provenance/branch-retention`を保持する。**通常のremote退役ではmainに未統合のbranchを削除しない。** ローカルの終了済み作業線は、mainへの統合ではなく独立した復元可能性を条件として保全退役できる。 元PRがclosedでも、別のmain向けmerged PRの実際のnormal mergeがそのexact source tipを初めてmainへ導入したことを確認できる場合に限り、集約済みsourceとして扱える。 現在使うTaskはopen PRまたは明示された実行中workflowで参照を残し、統合済み旧branchの恒久保存は原則要求しない（次のM1監査例外を除く）。
 - **マージ済みPRのexact source tipがmainに到達可能であれば、保全はmainのGit historyで完了している。** 旧契約の「1本ごとにretention追加parent、1時間grace、手動1件」条件は、統合済みbranchの定常削除には適用しない。未統合履歴や封印済み研究成果の保全条件は変更しない。
 - **M1監査の限定保全例外**：`tools.branch_hygiene.plan_merged_retirement` は `fix/m1-*`、`fix/windows-job-child-pid-marker-20261105`、`fix/issue1112-m1-audit-20261123`、`fix/issue1112-junit-nested-counts-20261124` を `m1-source-preservation` として通常のmerged-PR source削除から除外する。M1の検証引継ぎのためにマージ後も元branch refを保持する明示的な例外であり、他の統合済みbranchへの恒久保存の一般化やTask/研究/実売買の承認ではない。例外の変更・解除には別途source/tests/docsと安全な削除条件の再検証を要する。
 - 旧手動`prune-merged-branch.yml`はソースから廃止し、GitHub上で`disabled_manually`だった旧`branch-hygiene.yml`もtracked treeから除去した。現行の自動退役workflowは`.github/workflows/retire-merged-pr-branches.yml`（workflow ID `409000620`）の単一経路に限定する。GitHub Actionsで`active`と確認済みだが状態は変わり得るため、実行・統合時には都度readbackし、二つの削除workflowを同時に有効化しない。

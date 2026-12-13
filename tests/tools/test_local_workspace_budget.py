@@ -640,3 +640,167 @@ def test_packed_roster_accepts_peeled_tag_and_loose_shadow(
     assert b"\n^" in (repo / ".git" / "packed-refs").read_bytes()
     assert main([], cwd=repo) == 0
     assert json.loads(capsys.readouterr().out)["local_branches"] == 1
+
+
+def test_retired_unmerged_ref_archive_transaction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Archive is a reversible local ref move, not proof of main integration."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+
+    def commit(message: str) -> None:
+        git(
+            repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+        )
+
+    commit("base")
+    main_oid = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-b", "old-research")
+    (repo / "unique.py").write_bytes(b"unique synthetic research source\n")
+    git(repo, "add", "unique.py")
+    commit("unique history")
+    old_oid = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "main")
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "merge-base",
+                "--is-ancestor",
+                old_oid.decode(),
+                "main",
+            ],
+            check=False,
+        ).returncode
+        == 1
+    )
+
+    backup = tmp_path / "backup.git"
+    git(repo, "clone", "--bare", "--no-local", str(repo), str(backup))
+    assert git(backup, "rev-parse", "refs/heads/old-research").strip() == old_oid
+    assert git(backup, "show", "refs/heads/old-research:unique.py") == (
+        b"unique synthetic research source\n"
+    )
+    git(backup, "fsck", "--full", "--strict")
+    assert not (backup / "objects" / "info" / "alternates").exists()
+    source = "refs/heads/old-research"
+    archive = "refs/archive/local-retired/old-research"
+
+    def snapshot() -> bytes:
+        return git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
+
+    def relocate(expected_oid: bytes) -> int:
+        commands = (
+            f"start\ncreate {archive} {old_oid.decode()}\n"
+            f"delete {source} {expected_oid.decode()}\nprepare\ncommit\n"
+        )
+        return subprocess.run(
+            ["git", "-C", str(repo), "update-ref", "--stdin"],
+            input=commands.encode(),
+            capture_output=True,
+            check=False,
+        ).returncode
+
+    before = snapshot()
+    assert relocate(main_oid) != 0
+    assert snapshot() == before
+    git(repo, "update-ref", archive, main_oid.decode())
+    collision = snapshot()
+    assert relocate(old_oid) != 0
+    assert snapshot() == collision
+    git(repo, "update-ref", "-d", archive, main_oid.decode())
+
+    assert relocate(old_oid) == 0
+    assert git(repo, "rev-parse", archive).strip() == old_oid
+    assert git(repo, "rev-parse", "HEAD").strip() == main_oid
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["local_branches"] == 1
+    git(repo, "branch", "old-research", archive)
+    assert git(repo, "rev-parse", source).strip() == old_oid
+    assert git(repo, "rev-parse", archive).strip() == old_oid
+    git(repo, "fsck", "--full", "--strict")
+
+
+def test_retired_unmerged_clean_worktree_can_be_restored_from_backup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Clean local retirement does not require importing history into main."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+
+    def commit(path: Path, message: str) -> None:
+        git(
+            path,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+        )
+
+    commit(repo, "base")
+    main_oid = git(repo, "rev-parse", "HEAD").strip()
+    linked = tmp_path / "retired"
+    git(repo, "worktree", "add", "--detach", str(linked))
+    (linked / "unique.py").write_bytes(b"unique synthetic source\n")
+    git(linked, "add", "unique.py")
+    commit(linked, "unmerged local source")
+    oid = git(linked, "rev-parse", "HEAD").strip()
+    tree = git(linked, "rev-parse", "HEAD^{tree}")
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "merge-base",
+                "--is-ancestor",
+                oid.decode(),
+                "main",
+            ],
+            check=False,
+        ).returncode
+        == 1
+    )
+    assert not git(linked, "status", "--porcelain=v1", "--untracked-files=all")
+
+    backup = tmp_path / "backup.git"
+    backup.mkdir()
+    git(backup, "init", "--bare")
+    git(backup, "fetch", "--no-tags", str(repo), f"{oid.decode()}:refs/heads/preserved")
+    assert git(backup, "rev-parse", "refs/heads/preserved").strip() == oid
+    assert git(backup, "rev-parse", "refs/heads/preserved^{tree}") == tree
+    git(backup, "fsck", "--full", "--strict")
+    assert not (backup / "objects" / "info" / "alternates").exists()
+
+    git(repo, "worktree", "remove", str(linked))
+    assert not linked.exists()
+    assert git(repo, "rev-parse", "HEAD").strip() == main_oid
+    assert main([], cwd=repo) == 0
+    assert json.loads(capsys.readouterr().out)["worktrees"] == 1
+
+    restored = tmp_path / "restored"
+    git(
+        repo, "clone", "--no-local", "--branch", "preserved", str(backup), str(restored)
+    )
+    assert git(restored, "rev-parse", "HEAD").strip() == oid
+    assert git(restored, "rev-parse", "HEAD^{tree}") == tree
+    assert (restored / "unique.py").read_bytes() == b"unique synthetic source\n"
+    assert not git(restored, "status", "--porcelain=v1", "--untracked-files=all")
+    git(restored, "fsck", "--full", "--strict")

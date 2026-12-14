@@ -911,7 +911,15 @@ projection, signed principal and cash/cost transitions must reconcile
 exactly; the batch covers every filled/partial_fill event and reconciles
 the actual ordered order-fill cost (a costed margin/insolvency forced close
 is in the result `interval_cost` but not in this observation). Rejected fills
-emit no committed row.
+emit no committed row. The read-only `NativeFillCashRecord.quantity_legs`
+view splits the accepted exact contract-quantity delta into signed
+`closing` (reducing the prior position) and `opening` (new or additional
+exposure) fractions. For example, a position changing from +3 to -2 has
+closing -3 and opening -2, not an opening of -5. The two legs sum exactly
+to the original signed delta, including sub-float residuals. This does not
+create two execution events, split the observed cost, allocate carry or
+compute realized PnL; the original fill remains authoritative and its
+serialized fields are unchanged.
 This is an observation, not a new book or cost allocation. Non-order
 delisting/settlement, margin flattening, split, funding, dividend, interest
 and other carry are outside the per-fill cash transition. It cannot prove

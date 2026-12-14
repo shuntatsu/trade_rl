@@ -408,3 +408,82 @@ def test_contract_multiplier_uses_actual_native_cash_principal():
     assert row.signed_notional == 250
     assert row.cost_amount == 0.25
     assert row.cash_after == result.book.cash == 749.75
+
+
+@pytest.mark.parametrize("direction", (1, -1))
+def test_native_fill_quantity_legs_split_reversal_and_scale_changes(direction):
+    data = _market(contract_multipliers=np.array([2.0]))
+    observed = []
+    executor = MarketExecutor(
+        data,
+        replace(_cost(lot_size=0.1), allow_short=True),
+        fill_cash_observer=observed.append,
+    )
+    book = _zero_book(data)
+    orders = OrderBookState.empty()
+    # Open, add, reduce, cross zero, then close. Expected legs are literal
+    # contract quantities, not floats derived from the reported fill sizes.
+    changes = (
+        (1.3, "0", "13/10"),
+        (0.7, "0", "7/10"),
+        (-0.6, "-3/5", "0"),
+        (-2.0, "-7/5", "-3/5"),
+        (0.6, "3/5", "0"),
+    )
+    for i, (requested, closing, opening) in enumerate(changes):
+        result = executor.execute_orders(
+            book,
+            orders,
+            (
+                _intent(
+                    executor,
+                    direction * requested,
+                    submit_index=i,
+                    eligible_index=i + 1,
+                    target_identity=f"leg-{i}",
+                ),
+            ),
+            start_index=i,
+            bars=1,
+        )
+        assert len(observed[-1].fills) == 1
+        row = observed[-1].fills[0]
+        payload = canonical_json_bytes(row)
+        legs = row.quantity_legs
+        assert legs.closing == direction * Fraction(closing)
+        assert legs.opening == direction * Fraction(opening)
+        assert isinstance(legs.closing, Fraction)
+        assert isinstance(legs.opening, Fraction)
+        assert legs.closing + legs.opening == (
+            Fraction(row.quantity_after) - Fraction(row.quantity_before)
+        )
+        assert canonical_json_bytes(row) == payload
+        assert "quantity_legs" not in asdict(row)
+        book, orders = result.book, result.order_book
+    assert book.exact_quantities == (Fraction(0),)
+
+
+def test_native_fill_quantity_legs_preserve_sub_float_residuals():
+    data = _market()
+    observed = []
+    executor = MarketExecutor(
+        data, replace(_cost(), allow_short=True), fill_cash_observer=observed.append
+    )
+    executor.execute_orders(
+        _zero_book(data),
+        OrderBookState.empty(),
+        (_intent(executor, -1.0),),
+        start_index=0,
+        bars=1,
+    )
+    row = observed[0].fills[0]
+    # Literal valid exact-quantity transitions with the same signed delta.
+    # A float-only comparison or epsilon test can hide the tiny reversal leg.
+    tiny = Fraction(1, 10**16)
+    for before, after, closing, opening in (
+        (1 + tiny, tiny, Fraction(-1), Fraction(0)),
+        (1 - tiny, -tiny, -1 + tiny, -tiny),
+    ):
+        witness = replace(row, quantity_before=str(before), quantity_after=str(after))
+        assert witness.quantity_legs.closing == closing
+        assert witness.quantity_legs.opening == opening

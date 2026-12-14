@@ -1115,6 +1115,8 @@ true flag without changing the ID fails. Pending partials preserve the flag.
 - volume unitもcapacity authorityの一部である。QUOTE_NOTIONALは既存のquote-notional poolだけを使う。BASE_ASSETとCONTRACTSは既存reference-price quote-notional poolに加えて、raw base quantity / raw contract countから導くnative quantity poolも同じparticipation limitで拘束し、actual fill priceがreferenceより低いだけでsource volume以上のquantityを生成しない。BASE_ASSETの注文quantity換算は `raw base volume / contract_multiplier`、CONTRACTSはraw countをそのまま使う。trigger-segmentのavailable-volume fractionはquote/native両poolへ同じ割合で適用する。terminal dustの仮想決済も同じcapacity authorityを使い、open segmentで両上限を満たす残存数量だけを評価し、impactはquote/native participationの大きい方を使う。
 - どちらのmodeも同じspread / impact / fee / accounting経路を使い、mode差だけで別のexecution-policy digestになる。`False` は将来volumeの予測モデルではなく、同一bar最終volumeへの依存を除くための保守的な既定値である。
 
+- 事後のシミュレーション約定参加率は `trade_rl.evaluation.robustness.fill_participation.audit_fill_participation` で別途監査できる。同一dataset・期間の別口座のshared-cash ledger（portfolio replayの場合は `result.ledger_evidence.intervals`）を入力とし、processing rowと銘柄ごとに注文fill/partial fill（通常のterminal settlementを含む）の絶対数量・notionalを集約する。反対売買を相殺せず、目標weight差分や最低取引金額による除外を使わない。QUOTE_NOTIONALはfill notional、BASE_ASSETはfill数量×contract multiplier、CONTRACTSはfill数量を分子とし、同じprocessing rowの観測済みraw volumeで割る。未観測・ゼロ出来高は不明（合格ではない）、閾値超過は丸め前の十進射影で判定する。空のfill集合は観測範囲内でのみ自明に成立する。経済的terminationの強制清算はorder event外なので、terminated/incomplete ledgerを拒否する。このobserverは口座の独立性・ledgerの真正性・市場実約定を証明せず、既定のcausal capacity、risk、執行、研究gateを変更しない。
+
 Candidate runのexecution overlayがzeroでも、datasetに含まれるpoint-in-time fee/spread等までzeroになるわけではない。既存execution fieldはcanonical executorを通る。
 
 ## Explicit insolvency valuation mode (software-only)

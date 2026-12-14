@@ -38,7 +38,7 @@ from trade_rl.evaluation.replay import (
     run_shared_portfolio_replay,
 )
 from trade_rl.evaluation.clocked_native_replay import NativePublicationSlot, ClockedNativeReplayResult, clocked_native_decision_schedule, run_clocked_native_portfolio_replay
-from trade_rl.evaluation.replay_exposure import ReplayExposureEvidence, mean_pre_interval_gross_from_ledger
+from trade_rl.evaluation.replay_exposure import ReplayExposureEvidence, mean_pre_interval_gross_from_ledger, AccountExposureLedger, AccountExposureRow, AccountExposureAudit, audit_account_exposure_from_ledgers
 from trade_rl.evaluation.runs.external_provenance import (
     ExternalPackageInput, ExternalSourceProvenance, PackageFilePin, PackageSourcePin,
     verify_external_source_provenance,
@@ -88,6 +88,10 @@ def consume(source: MarketDataSource, instruments: tuple[InstrumentContract, ...
     if result.ledger_evidence is not None:
         assert_type(result.ledger_evidence.exposure_evidence, ReplayExposureEvidence | None)
     assert_type(mean_pre_interval_gross_from_ledger(b"", expected_ledger_digest="a"*64, expected_dataset_id="b"*64, expected_execution_policy_digest="c"*64, expected_symbols=("A",), expected_start_index=0, expected_stop_index=2), float)
+    account = assert_type(AccountExposureLedger("account", b"", "a"*64, "b"*64), AccountExposureLedger)
+    exposure = assert_type(audit_account_exposure_from_ledgers((account,), expected_dataset_id="c"*64, expected_symbols=("A",), expected_start_index=0, expected_stop_index=2), AccountExposureAudit)
+    assert_type(exposure.rows, tuple[AccountExposureRow, ...])
+    assert_type(exposure.rows[0].gross_exposure, float)
     assert_type(runtime_execution_policy_digest(ExecutionCostConfig(), funding_price_rate_present=False), str)
     assert_type(runtime_execution_policy_digest(ExecutionCostConfig(), funding_price_rate_present=True, native_fixed_linear_carry=True), str)
     assert_type(run_shared_portfolio_replay(market, policy, start_index=0, stop_index=2, settle_terminal_position=True, native_fixed_linear_carry=True), SharedCashPortfolioReplayResult)
@@ -223,6 +227,8 @@ ExecutionCostConfig(fee_rate="wrong")  # expect: arg-type
 runtime_execution_policy_digest(ExecutionCostConfig(), funding_price_rate_present="unknown")  # expect: arg-type
 runtime_execution_policy_digest(ExecutionCostConfig())  # expect: call-arg
 mean_pre_interval_gross_from_ledger("bad", expected_ledger_digest="a"*64, expected_dataset_id="b"*64, expected_execution_policy_digest="c"*64, expected_symbols=("A",), expected_start_index=0, expected_stop_index=2)  # expect: arg-type
+AccountExposureLedger("account", "bad", "a"*64, "b"*64)  # expect: arg-type
+audit_account_exposure_from_ledgers([], expected_dataset_id="c"*64, expected_symbols=("A",), expected_start_index=0, expected_stop_index=2)  # expect: arg-type
 PreTradeRiskConfig(max_gross="wrong")  # expect: arg-type
 PackageFilePin("file.py", "bad", "a"*64)  # expect: arg-type
 training_execution_config_digest(PreTradeRiskConfig())  # expect: arg-type

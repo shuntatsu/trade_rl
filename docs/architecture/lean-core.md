@@ -394,6 +394,26 @@ sets and serialized v1/v2 records remain closed. Legacy intent ledger bytes
 remain unchanged. This seam does not change PPO's
 training/checkpoint contract or establish an economic result.
 
+The offline `evaluation.replay_exposure.audit_account_exposure_from_ledgers`
+accepts a caller-identified tuple of distinct account IDs and independently
+pinned canonical v2 exposure ledger bytes. Reuse the existing digest, schema,
+dataset/policy, ordered roster, row index/clock, exact quantity, native mark
+valuation and cash-plus-position equity validation. Require every account to
+cover the full same unterminated window, with identical row timestamps, marks
+and contract multipliers, and positive individual pre-interval equity.
+Per row, gross notional sums the absolute native marked position values of all
+account/symbol pairs; netted gross first sums signed values by symbol across
+accounts; signed net sums all signed values. Divide each by combined equity,
+never the unweighted mean of account leverage. The sums and ratios use exact
+rationals of the represented binary64 native position values and equity;
+reject overflow or a nonzero result that rounds to zero. Include terminal-reserve pre-interval rows, but not final post-interval
+holdings or intrabar peaks. The existing single-account mean retains its frozen
+nearest-quantity reporting formula and terminated-prefix behavior. The caller
+owns account distinctness, common quote unit and external pin authenticity;
+equal content alone is not proof of the same or different account. This is
+read-only observation, not a second accounting book, an order or exposure
+control, a shared margin model, an economic result, or live authorization.
+
 `evaluation/runs/portfolio_family_comparison.py` is an opt-in in-memory
 coordinator for four fixed families: explicit cash, built-in Trend, a
 caller-pinned Ridge artifact, and a verified joint-PPO inference bundle. It

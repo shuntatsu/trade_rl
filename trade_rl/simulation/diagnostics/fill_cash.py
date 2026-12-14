@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Final
+from fractions import Fraction
+from typing import Final, NamedTuple
 
 from trade_rl._validation import require_sha256
 from trade_rl.simulation.orders.model import OrderEvent
 from trade_rl.simulation.quantities import parse_quantity, project_quantity
 
 NATIVE_FILL_CASH_SCHEMA: Final = "native_fill_cash_observation_v1"
+
+
+class NativeFillQuantityLegs(NamedTuple):
+    """Signed exact contract quantities of a single fill, not two new fills.
+
+    Closing reduces existing exposure; opening includes both a fresh position
+    and additions to a same-side position. Both signs follow the fill direction.
+    """
+
+    closing: Fraction
+    opening: Fraction
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +86,23 @@ class NativeFillCashRecord:
             raise ValueError("observed fill cash transition does not reconcile")
         if self.total_cost_after != self.total_cost_before + self.cost_amount:
             raise ValueError("observed fill cost transition does not reconcile")
+
+    @property
+    def quantity_legs(self) -> NativeFillQuantityLegs:
+        """Split the exact accepted delta at zero without float rounding.
+
+        A reversal may have both legs. This is a derived quantity view only:
+        the observed execution price, total cost, and cash transition still
+        belong to one native fill. No cost, carry or realized PnL allocation.
+        """
+        before = parse_quantity(self.quantity_before)
+        delta = parse_quantity(self.quantity_after) - before
+        closing = Fraction(0)
+        if before > 0 and delta < 0:
+            closing = max(delta, -before)
+        elif before < 0 and delta > 0:
+            closing = min(delta, -before)
+        return NativeFillQuantityLegs(closing=closing, opening=delta - closing)
 
     @property
     def signed_notional(self) -> float:
@@ -144,5 +173,6 @@ class NativeFillCashObservation:
 __all__ = [
     "NATIVE_FILL_CASH_SCHEMA",
     "NativeFillCashRecord",
+    "NativeFillQuantityLegs",
     "NativeFillCashObservation",
 ]

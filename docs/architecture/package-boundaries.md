@@ -1117,7 +1117,7 @@ import先とsignatureを維持対象とする。別の実行engineや会計adapt
 | `trade_rl.risk.spot_cash` / `trade_rl.strategies.allocation.spot_cash` | `spot_cash_target_factor` / `SpotCashBudgetPolicy` |
 | `trade_rl.risk.cash_projection` | `MixedCashProjection`, `project_mixed_cash_budget`, `snapshot_drawdown_scale` |
 | `trade_rl.simulation.quantities` | `parse_quantity`（canonical rational string） |
-| `trade_rl.simulation.diagnostics.fill_cash` | `NativeFillCashRecord`, `NativeFillCashObservation` (opt-in native order-fill cash observer) |
+| `trade_rl.simulation.diagnostics.fill_cash` | `NativeFillCashRecord`, `NativeFillCashObservation`, `NativeFillQuantityLegs` (opt-in native order-fill cash observer; derived exact closing/opening quantities, not cost allocation) |
 | `trade_rl.evaluation.strict_spot_cash_path` | `StrictSpotCashPathEvidence`, `verify_strict_spot_cash_path` (restricted source-backed cash-path audit) |
 | `trade_rl.evaluation.replay` | `run_shared_portfolio_replay`, `SharedCashPortfolioReplayResult`, `SharedCashPortfolioReplayLedgerEvidence` |
 | `trade_rl.evaluation.session_returns` / `trade_rl.evaluation.series` / `trade_rl.evaluation.native_annualization` | `run_session_elapsed_portfolio_replay`, `session_elapsed_return_payload`, `load_session_elapsed_return_payload` / `SessionElapsedReturnSeries` / `evaluate_session_elapsed_annualization` (explicit caller-established session grid and duration evidence, including variable-session signed/strict Spot replay with independently pinned opens; existing shared replay) |

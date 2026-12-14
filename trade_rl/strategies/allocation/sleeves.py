@@ -33,6 +33,8 @@ Order of operations (exact):
 5. Sleeve weights ``w`` (non-negative, sum to 1) by ``FIXED``, ``INVERSE_VOL``
    (``w_k`` proportional to ``1 / sqrt(Sigma_kk)``) or ``EQUAL_RISK_CONTRIBUTION``
    (positive budgets ``b``; ``w_k (Sigma w)_k / (w' Sigma w) = b_k``).
+   If explicit per-sleeve mix limits are supplied, refuse any normalized
+   coefficient above its limit. Do not clip or redistribute the allocation.
 6. Net the sleeves: ``netted_j = sum_k w_k * target_kj``.
 7. Optional volatility target: ``scale = min(max_leverage, target / predicted_vol)``
    with ``predicted_vol = sqrt(periods_per_year * w' Sigma w)``; ``scale = 1`` with
@@ -145,7 +147,11 @@ class SleeveCombinerConfig:
     ``risk_budgets`` is only allowed with ``EQUAL_RISK_CONTRIBUTION`` and defaults
     to equal budgets. ``max_abs_weight`` is one cap for every symbol or one cap
     per symbol. ``erc_tolerance`` bounds the largest absolute deviation of a risk
-    contribution fraction from its budget.
+    contribution fraction from its budget. ``max_sleeve_weights`` optionally
+    limits the normalized mix coefficients, in sleeve input order, to values in
+    [0, 1]. The check uses the represented binary64 coefficients after exclusion
+    and normalization, before netting and volatility scaling. It refuses a
+    concentration breach without reallocating; it is not an exposure cap.
     """
 
     method: SleeveMethod
@@ -160,6 +166,7 @@ class SleeveCombinerConfig:
     vol_target: VolatilityTarget | None = None
     max_abs_weight: float | tuple[float, ...] | None = None
     max_gross: float | None = None
+    max_sleeve_weights: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.method, SleeveMethod):
@@ -224,6 +231,13 @@ class SleeveCombinerConfig:
             if gross <= 0.0:
                 raise SleeveCombinerError("config", "max_gross must be > 0")
             object.__setattr__(self, "max_gross", gross)
+        if self.max_sleeve_weights is not None:
+            caps = _real_tuple(self.max_sleeve_weights, name="max_sleeve_weights")
+            if any(not 0.0 <= value <= 1.0 for value in caps):
+                raise SleeveCombinerError(
+                    "config", "max_sleeve_weights must be within [0, 1]"
+                )
+            object.__setattr__(self, "max_sleeve_weights", caps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +331,7 @@ def combine_sleeves(
     for name, values in (
         ("fixed_weights", config.fixed_weights),
         ("risk_budgets", config.risk_budgets),
+        ("max_sleeve_weights", config.max_sleeve_weights),
     ):
         if values is not None and len(values) != k:
             raise SleeveCombinerError(
@@ -380,6 +395,16 @@ def combine_sleeves(
             unscaled = np.zeros(k)
             unscaled[active] = solved / relative[active]
             weights = _normalized_active(unscaled, active)
+
+    if config.max_sleeve_weights is not None:
+        for name, weight, cap in zip(
+            names, weights, config.max_sleeve_weights, strict=True
+        ):
+            if float(weight) > cap:
+                raise SleeveCombinerError(
+                    "sleeve_concentration",
+                    f"sleeve {name!r} mix weight {float(weight)!r} exceeds {cap!r}",
+                )
 
     # Risk in scale-free form: with ``v = relative_scale * w`` (the sleeve weights
     # in units of each sleeve's own volatility), ``z = v / max v`` and the

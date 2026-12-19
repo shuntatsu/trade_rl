@@ -472,6 +472,71 @@ def test_delete_local_branches_uses_safe_d(
     assert "refs/heads/feat/merged" in remote and "refs/heads/feat/diverged" in remote
 
 
+def test_branch_moved_after_worktree_removal_is_not_deleted(
+    env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wt = env.add("moved-tip")
+    env.age(wt)
+    old = git(wt, "rev-parse", "HEAD")
+    tree = git(wt, "rev-parse", "HEAD^{tree}")
+    new = git(env.repo, "commit-tree", tree, "-p", old, "-m", "new local work")
+    git(env.repo, "branch", "upstream-tip", new)
+    git(env.repo, "branch", "--set-upstream-to=upstream-tip", "feat/moved-tip")
+    original_git = wh._git
+    moved = False
+
+    def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal moved
+        result = original_git(cwd, *args)
+        if args == ("worktree", "remove", str(wt)) and result.returncode == 0:
+            git(env.repo, "update-ref", "refs/heads/feat/moved-tip", new, old)
+            moved = True
+        return result
+
+    monkeypatch.setattr(wh, "_git", run)
+    assert env.run("--apply", "--delete-local-branches", "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert moved and not wt.exists()
+    assert git(env.repo, "rev-parse", "refs/heads/feat/moved-tip") == new
+    assert git(env.repo, "rev-parse", "origin/main") == old
+    assert "tip changed" in report["results"][0]["branch_result"]
+
+
+@pytest.mark.parametrize("read_failure", ["exit", "malformed", "exception"])
+def test_branch_tip_read_failure_keeps_branch(
+    env: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    read_failure: str,
+) -> None:
+    wt = env.add("unknown-tip")
+    env.age(wt)
+    old = git(wt, "rev-parse", "HEAD")
+    original_git = wh._git
+    removed = False
+
+    def run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal removed
+        if removed and args == ("rev-parse", "--verify", "refs/heads/feat/unknown-tip"):
+            if read_failure == "exception":
+                raise wh.WorktreeHygieneError("unavailable")
+            return subprocess.CompletedProcess(
+                args, 1 if read_failure == "exit" else 0, "invalid", ""
+            )
+        result = original_git(cwd, *args)
+        if args == ("worktree", "remove", str(wt)) and result.returncode == 0:
+            removed = True
+        return result
+
+    monkeypatch.setattr(wh, "_git", run)
+    assert env.run("--apply", "--delete-local-branches", "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert removed and not wt.exists()
+    assert git(env.repo, "rev-parse", "refs/heads/feat/unknown-tip") == old
+    assert report["results"][0]["outcome"] == "removed"
+    assert "cannot read current tip" in report["results"][0]["branch_result"]
+
+
 def test_branches_are_kept_without_flag(env: Env) -> None:
     wt = env.add("plain")
     env.age(wt)

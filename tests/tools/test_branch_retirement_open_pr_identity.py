@@ -307,6 +307,10 @@ def test_invalid_base_repository_aborts(monkeypatch, name):
         "mixed-case-base",
         "foreign-head",
         "malformed-page",
+        "duplicate-number",
+        "missing-number",
+        "boolean-number",
+        "wrong-state",
         "dot-head",
     ],
 )
@@ -340,7 +344,15 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
         }
 
     last = row(101)
-    if case == "local-head":
+    if case == "duplicate-number":
+        last = row(100)
+    elif case == "missing-number":
+        del last["number"]
+    elif case == "boolean-number":
+        last["number"] = True
+    elif case == "wrong-state":
+        last["state"] = "closed"
+    elif case == "local-head":
         last["head"]["repo"] = {"full_name": "SHUNTATSU/Trade_RL"}
     elif case == "malformed-head":
         del last["head"]["repo"]
@@ -416,6 +428,10 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
             "mixed-case-base": "PR/workflow/protection changed before retirement",
             "malformed-head": "pull request head repository is missing",
             "malformed-page": "GitHub API pulls did not return a list",
+            "duplicate-number": "duplicate open pull request number",
+            "missing-number": "open pull request number is malformed",
+            "boolean-number": "open pull request number is malformed",
+            "wrong-state": "open pull request roster is malformed",
             "dot-head": "pull request head repository name is malformed",
         }[case]
         with pytest.raises(RuntimeError, match=f"^{expected}$"):

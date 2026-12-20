@@ -203,9 +203,18 @@ class GitHubApi:
 
     def open_pull_request_refs(self) -> tuple[OpenPullRequestRefs, ...]:
         result: list[OpenPullRequestRefs] = []
+        seen: set[int] = set()
         for item in self._list_pages("pulls", state="open"):
-            if not isinstance(item, dict):
-                raise RuntimeError("pull request entry is not an object")
+            if not isinstance(item, dict) or item.get("state") != "open":
+                raise RuntimeError("open pull request roster is malformed")
+            number = item.get("number")
+            if type(number) is not int or number <= 0:
+                raise RuntimeError("open pull request number is malformed")
+            # An overlapping page is observable evidence of an incomplete
+            # roster, even if the duplicate carries identical ref fields.
+            if number in seen:
+                raise RuntimeError("duplicate open pull request number")
+            seen.add(number)
             head = item.get("head")
             base = item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):

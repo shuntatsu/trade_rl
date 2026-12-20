@@ -1380,3 +1380,96 @@ def test_branch_inventory_rejects_oversized_page(
     with pytest.raises(RuntimeError, match="pagination budget"):
         api._list_pages(suffix, state=state)
     assert seen == [1]
+
+
+@pytest.mark.parametrize("consolidated", [False, True])
+@pytest.mark.parametrize(
+    "merged_at",
+    [
+        "not-a-timestamp",
+        " ",
+        "",
+        "2026-02-30T03:04:05Z",
+        "2026-12-20T25:04:05Z",
+        "2026-12-20T03:04:60Z",
+        "2026-12-20 03:04:05Z",
+        "2026-12-20T03:04:05+01:00",
+        "2026-12-20T03:04:05Z\n",
+        "2026-1-2T03:04:05Z",
+        123,
+        True,
+    ],
+)
+def test_closed_pr_rejects_invalid_merge_timestamp(
+    monkeypatch: pytest.MonkeyPatch, consolidated: bool, merged_at: object
+) -> None:
+    import tools.branch_hygiene as hygiene
+
+    repo = "shuntatsu/trade_rl"
+    api = hygiene.GitHubApi(
+        repository=repo, token="synthetic", api_url="https://api.github.com"
+    )
+    row = {
+        "number": 1,
+        "state": "closed",
+        "merged_at": merged_at,
+        "head": {"ref": "fix/example", "sha": "2" * 40, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo}},
+        "merge_commit_sha": "3" * 40,
+    }
+    monkeypatch.setattr(api, "_list_pages", lambda *args, **kwargs: [row])
+    monkeypatch.setattr(hygiene, "_consolidated_source_proofs", lambda *args: ())
+    with pytest.raises(
+        RuntimeError, match="merged pull request timestamp is malformed"
+    ):
+        if consolidated:
+            api.consolidated_pr_source_refs((), main_sha="3" * 40)
+        else:
+            api.merged_pr_source_refs()
+
+
+@pytest.mark.parametrize("consolidated", [False, True])
+@pytest.mark.parametrize(
+    "merged_at", [None, "2024-02-29T00:00:00Z", "2026-12-20T23:59:59Z"]
+)
+def test_closed_pr_merge_timestamp_controls(
+    monkeypatch: pytest.MonkeyPatch, consolidated: bool, merged_at: str | None
+) -> None:
+    import tools.branch_hygiene as hygiene
+
+    repo = "shuntatsu/trade_rl"
+    api = hygiene.GitHubApi(
+        repository=repo, token="synthetic", api_url="https://api.github.com"
+    )
+    row = {
+        "number": 1,
+        "state": "closed",
+        "merged_at": merged_at,
+        "head": {"ref": "fix/example", "sha": "2" * 40, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo}},
+        "merge_commit_sha": "3" * 40,
+    }
+    monkeypatch.setattr(api, "_list_pages", lambda *args, **kwargs: [row])
+    if consolidated:
+
+        def proofs(main_sha: str, sources: object, carriers: object) -> tuple[()]:
+            assert main_sha == "3" * 40
+            assert sources == (
+                [("fix/example", "2" * 40, 1)] if merged_at is None else []
+            )
+            assert carriers == ({} if merged_at is None else {("3" * 40, "2" * 40): 1})
+            return ()
+
+        monkeypatch.setattr(hygiene, "_consolidated_source_proofs", proofs)
+        assert (
+            api.consolidated_pr_source_refs(
+                (BranchInfo("fix/example", "2" * 40, False),), main_sha="3" * 40
+            )
+            == ()
+        )
+    else:
+        assert api.merged_pr_source_refs() == (
+            ()
+            if merged_at is None
+            else (hygiene.MergedPullRequestSource("fix/example", "2" * 40),)
+        )

@@ -69,7 +69,7 @@ class BranchDecision:
 
 
 def _validate_merge_timestamp(value: object) -> None:
-    """Require the documented GitHub REST UTC timestamp format."""
+    """Require canonical GitHub REST UTC seconds with Z; reject offsets and fractions."""
     if value is None:
         return
     if type(value) is not str or not re.fullmatch(
@@ -385,6 +385,10 @@ class GitHubApi:
             if number in seen:
                 raise RuntimeError("duplicate closed pull request number")
             seen.add(number)
+            if "merged_at" not in item:
+                raise RuntimeError("closed pull request timestamp is malformed")
+            merged_at = item["merged_at"]
+            _validate_merge_timestamp(merged_at)
             head, base = item.get("head"), item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
                 raise RuntimeError("closed pull request refs are malformed")
@@ -405,11 +409,8 @@ class GitHubApi:
                 or not _is_nonzero_oid(sha)
                 or not isinstance(base_name, str)
                 or not base_name
-                or "merged_at" not in item
             ):
                 raise RuntimeError("closed local PR source ref is malformed")
-            merged_at = item["merged_at"]
-            _validate_merge_timestamp(merged_at)
             if merged_at is not None and base_name == "main":
                 merge_sha = item.get("merge_commit_sha")
                 if not _is_nonzero_oid(merge_sha):

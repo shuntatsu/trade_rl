@@ -1596,3 +1596,276 @@ def test_closed_pr_timestamp_scope(
                 if local and kind == "valid" and base_ref == "main"
                 else ()
             )
+
+
+@pytest.mark.parametrize("entrypoint", ["rest", "planner"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        (BranchInfo("", "3" * 40, False),),
+        (BranchInfo("bad name", "3" * 40, False),),
+        (BranchInfo("bad/*", "3" * 40, False),),
+        (BranchInfo("bad/../ref", "3" * 40, False),),
+        (BranchInfo("bad/.lock", "3" * 40, False),),
+        (BranchInfo("bad/ref", "0" * 40, False),),
+        (BranchInfo("bad/ref", "xyz", False),),
+        (
+            BranchInfo("prefix", "3" * 40, False),
+            BranchInfo("prefix/child", "4" * 40, True),
+        ),
+        (
+            BranchInfo("prefix/child", "4" * 40, True),
+            BranchInfo("prefix", "3" * 40, False),
+        ),
+        (
+            BranchInfo("duplicate", "3" * 40, False),
+            BranchInfo("duplicate", "3" * 40, False),
+        ),
+    ],
+)
+def test_retirement_rejects_malformed_branch_roster(
+    monkeypatch: pytest.MonkeyPatch, bad: tuple[BranchInfo, ...], entrypoint: str
+) -> None:
+    from tools.branch_hygiene import (
+        GitHubApi,
+        MergedPullRequestSource,
+        plan_merged_retirement,
+    )
+
+    branches = (
+        BranchInfo("main", "1" * 40, False),
+        BranchInfo("fix/eligible", "2" * 40, False),
+        *bad,
+    )
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+
+    def request(method: str, path: str, *, query: dict[str, str]) -> list[dict]:
+        assert method == "GET" and path == "branches"
+        assert query == {"per_page": "100", "page": "1"}
+        return [
+            {"name": b.name, "commit": {"sha": b.sha}, "protected": b.protected}
+            for b in branches
+        ]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    # Exercise both the REST ingress and the independently callable planner.
+    if entrypoint == "rest":
+        with pytest.raises(RuntimeError, match="branch inventory"):
+            api.branches()
+        return
+    with pytest.raises(ValueError, match="branch inventory"):
+        plan_merged_retirement(
+            branches,
+            default_branch="main",
+            open_pull_request_refs=(),
+            active_workflow_branches=frozenset(),
+            reachable_from_main=frozenset({"1" * 40, "2" * 40}),
+            merged_pr_sources=(MergedPullRequestSource("fix/eligible", "2" * 40),),
+        )
+
+
+def test_retirement_valid_branch_roster_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.branch_hygiene import (
+        GitHubApi,
+        MergedPullRequestSource,
+        plan_merged_retirement,
+    )
+
+    branches = (
+        BranchInfo("main", "1" * 40, False),
+        BranchInfo("fix/eligible", "2" * 40, False),
+        BranchInfo("fix/日本語", "3" * 40, True),
+    )
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    monkeypatch.setattr(
+        api,
+        "_request_json",
+        lambda *args, **kwargs: [
+            {"name": b.name, "commit": {"sha": b.sha}, "protected": b.protected}
+            for b in branches
+        ],
+    )
+    assert api.branches() == branches
+    decisions = plan_merged_retirement(
+        branches,
+        default_branch="main",
+        open_pull_request_refs=(),
+        active_workflow_branches=frozenset(),
+        reachable_from_main=frozenset({"1" * 40, "2" * 40, "3" * 40}),
+        merged_pr_sources=(
+            MergedPullRequestSource("fix/eligible", "2" * 40),
+            MergedPullRequestSource("fix/日本語", "3" * 40),
+        ),
+    )
+    assert [d.branch.name for d in decisions if d.action == "delete"] == [
+        "fix/eligible"
+    ]
+
+
+@pytest.mark.parametrize(
+    "name,sha,protected",
+    [
+        (None, "3" * 40, False),
+        (1, "3" * 40, False),
+        ("bad/ref", None, False),
+        ("bad/ref", 1, False),
+        ("bad/ref", "3" * 40, 1),
+        ("bad/ref", "A" * 40, False),
+    ],
+)
+def test_planner_rejects_malformed_branch_field_types(
+    name: object, sha: object, protected: object
+) -> None:
+    from typing import cast
+
+    from tools.branch_hygiene import plan_merged_retirement
+
+    branch = BranchInfo(cast(str, name), cast(str, sha), cast(bool, protected))
+    with pytest.raises(ValueError, match="branch inventory"):
+        plan_merged_retirement(
+            (BranchInfo("main", "1" * 40, False), branch),
+            default_branch="main",
+            open_pull_request_refs=(),
+            active_workflow_branches=frozenset(),
+            reachable_from_main=frozenset({"1" * 40}),
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_branch_inventory_namespace_across_pages(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool, collision: bool
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    first, second = "prefix", "prefix/child" if collision else "prefix-child"
+    if reverse:
+        first, second = second, first
+    names = [first, *(f"keep/{i}" for i in range(99)), second]
+    pages: list[int] = []
+
+    def request(method: str, suffix: str, *, query: dict[str, str]) -> list[dict]:
+        assert method == "GET" and suffix == "branches"
+        assert query["per_page"] == "100"
+        page = int(query["page"])
+        pages.append(page)
+        return [
+            {"name": name, "commit": {"sha": "3" * 40}, "protected": False}
+            for name in names[(page - 1) * 100 : page * 100]
+        ]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    if collision:
+        with pytest.raises(RuntimeError, match="branch inventory"):
+            api.branches()
+    else:
+        assert [branch.name for branch in api.branches()] == names
+    assert pages == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "name,sha,protected,diagnostic",
+    [
+        (None, "3" * 40, False, "branch entry has an invalid shape"),
+        (1, "3" * 40, False, "branch entry has an invalid shape"),
+        ("bad/ref", None, False, "branch entry has an invalid shape"),
+        ("bad/ref", 1, False, "branch entry has an invalid shape"),
+        ("bad/ref", "3" * 40, 1, "branch entry has an invalid shape"),
+        ("bad/ref", "A" * 40, False, "invalid or duplicate branch inventory"),
+        ("bad/ref", "0" * 40, False, "invalid or duplicate branch inventory"),
+    ],
+)
+def test_rest_branch_inventory_rejects_malformed_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    name: object,
+    sha: object,
+    protected: object,
+    diagnostic: str,
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    monkeypatch.setattr(
+        api,
+        "_request_json",
+        lambda *args, **kwargs: [
+            {"name": "main", "commit": {"sha": "1" * 40}, "protected": False},
+            {"name": name, "commit": {"sha": sha}, "protected": protected},
+        ],
+    )
+    with pytest.raises(RuntimeError) as exc:
+        api.branches()
+    assert str(exc.value) == diagnostic
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("entrypoint", ["rest", "planner"])
+def test_branch_inventory_reports_bounded_cross_page_duplicates(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool, entrypoint: str
+) -> None:
+    from tools.branch_hygiene import GitHubApi, plan_merged_retirement
+
+    long_name = "dup/" + "a" * 130
+    duplicates = [long_name, "dup/b", "dup/c", "dup/d", "dup/e", "dup/f"]
+    if reverse:
+        duplicates.reverse()
+    names = [*duplicates, "main", *(f"keep/{i}" for i in range(93)), *duplicates]
+    branches = tuple(BranchInfo(name, "3" * 40, False) for name in names)
+    expected = (
+        "invalid or duplicate branch inventory: duplicate_names=6 "
+        "['dup/" + "a" * 116 + "...', 'dup/b', 'dup/c', 'dup/d', 'dup/e']"
+    )
+
+    if entrypoint == "planner":
+        with pytest.raises(ValueError) as exc:
+            plan_merged_retirement(
+                branches,
+                default_branch="main",
+                open_pull_request_refs=(),
+                active_workflow_branches=frozenset(),
+                reachable_from_main=frozenset({"3" * 40}),
+            )
+        assert str(exc.value) == expected
+        return
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    pages: list[int] = []
+
+    def request(method: str, suffix: str, *, query: dict[str, str]) -> list[dict]:
+        assert method == "GET" and suffix == "branches"
+        assert query["per_page"] == "100"
+        page = int(query["page"])
+        pages.append(page)
+        return [
+            {"name": name, "commit": {"sha": "3" * 40}, "protected": False}
+            for name in names[(page - 1) * 100 : page * 100]
+        ]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    with pytest.raises(RuntimeError) as exc:
+        api.branches()
+    assert str(exc.value) == expected
+    assert pages == [1, 2]

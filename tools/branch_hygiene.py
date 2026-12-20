@@ -18,6 +18,7 @@ from typing import Any, Iterable, Sequence, TypeGuard
 
 from tools.github_workflow_ref_guard import (
     _valid_branch_name,
+    _validated_branch_names,
     valid_repository_full_name,
 )
 
@@ -214,6 +215,10 @@ class GitHubApi:
             ):
                 raise RuntimeError("branch entry has an invalid shape")
             result.append(BranchInfo(name=name, sha=sha, protected=protected))
+        try:
+            _validate_branch_inventory(result)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         return tuple(result)
 
     def open_pull_request_refs(self) -> tuple[OpenPullRequestRefs, ...]:
@@ -791,6 +796,26 @@ RETIRED_MERGED_PRESERVED_PREFIXES = (
 )
 
 
+def _validate_branch_inventory(branches: Sequence[BranchInfo]) -> frozenset[str]:
+    """Reject malformed or ambiguous branch identities before retirement."""
+    message = "invalid or duplicate branch inventory"
+    names: set[str] = set()
+    duplicates: set[str] = set()
+    for branch in branches:
+        if (
+            not _valid_branch_name(branch.name)
+            or not _is_nonzero_oid(branch.sha)
+            or type(branch.protected) is not bool
+        ):
+            raise ValueError(message)
+        if branch.name in names:
+            duplicates.add(branch.name)
+        names.add(branch.name)
+    if duplicates:
+        raise ValueError(f"{message}: " + _name_summary("duplicate_names", duplicates))
+    return _validated_branch_names(frozenset(names), invalid_message=message)
+
+
 def plan_merged_retirement(
     branches: Sequence[BranchInfo],
     *,
@@ -803,21 +828,8 @@ def plan_merged_retirement(
 ) -> tuple[BranchDecision, ...]:
     """Retire exact integrated PR sources, never unclaimed branches."""
 
-    names: set[str] = set()
-    mains = 0
-    for branch in branches:
-        if (
-            not isinstance(branch.name, str)
-            or not branch.name
-            or branch.name in names
-            or not isinstance(branch.sha, str)
-            or not re.fullmatch(r"[0-9a-f]{40}", branch.sha)
-            or type(branch.protected) is not bool
-        ):
-            raise ValueError("invalid or duplicate branch inventory")
-        names.add(branch.name)
-        mains += branch.name == default_branch
-    if mains != 1 or not reachable_from_main:
+    names = _validate_branch_inventory(branches)
+    if default_branch not in names or not reachable_from_main:
         raise ValueError(
             "exactly one default branch and complete main history required"
         )

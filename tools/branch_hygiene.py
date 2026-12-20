@@ -202,8 +202,17 @@ class GitHubApi:
         return tuple(result)
 
     def open_pull_request_refs(self) -> tuple[OpenPullRequestRefs, ...]:
-        result: list[OpenPullRequestRefs] = []
-        seen: set[int] = set()
+        """Reject observable roster drift, not claim an atomic GitHub snapshot."""
+        roster = self._open_pull_request_roster()
+        # A full first page (even with an empty second page) can hide a PR
+        # shifted backwards by a concurrent close. Compare two bounded scans
+        # by PR number and retirement-relevant ref identity, not row order.
+        if len(roster) >= 100 and roster != self._open_pull_request_roster():
+            raise RuntimeError("open pull request roster changed during pagination")
+        return tuple(roster.values())
+
+    def _open_pull_request_roster(self) -> dict[int, OpenPullRequestRefs]:
+        result: dict[int, OpenPullRequestRefs] = {}
         for item in self._list_pages("pulls", state="open"):
             if not isinstance(item, dict) or item.get("state") != "open":
                 raise RuntimeError("open pull request roster is malformed")
@@ -212,9 +221,8 @@ class GitHubApi:
                 raise RuntimeError("open pull request number is malformed")
             # An overlapping page is observable evidence of an incomplete
             # roster, even if the duplicate carries identical ref fields.
-            if number in seen:
+            if number in result:
                 raise RuntimeError("duplicate open pull request number")
-            seen.add(number)
             head = item.get("head")
             base = item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
@@ -265,15 +273,13 @@ class GitHubApi:
                 head_name = raw_head_name
                 head_sha = raw_head_sha
 
-            result.append(
-                OpenPullRequestRefs(
-                    head_name=head_name,
-                    head_sha=head_sha,
-                    base_name=base_name,
-                    base_sha=base_sha,
-                )
+            result[number] = OpenPullRequestRefs(
+                head_name=head_name,
+                head_sha=head_sha,
+                base_name=base_name,
+                base_sha=base_sha,
             )
-        return tuple(result)
+        return result
 
     def merged_pr_source_refs(
         self, *, include_nested: bool = False

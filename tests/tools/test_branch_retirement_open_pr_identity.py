@@ -306,8 +306,12 @@ def test_invalid_base_repository_aborts(monkeypatch, name):
         "malformed-head",
         "mixed-case-base",
         "foreign-head",
+        "stable-full-page",
+        "reordered",
         "malformed-page",
         "duplicate-number",
+        "backward-shift",
+        "ref-drift",
         "missing-number",
         "boolean-number",
         "wrong-state",
@@ -352,6 +356,8 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
         last["number"] = True
     elif case == "wrong-state":
         last["state"] = "closed"
+    elif case == "backward-shift":
+        last["head"]["repo"] = {"full_name": _REPO}
     elif case == "local-head":
         last["head"]["repo"] = {"full_name": "SHUNTATSU/Trade_RL"}
     elif case == "malformed-head":
@@ -388,11 +394,30 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
             payload = [closed]
         elif suffix == "pulls" and query["state"] == ["open"]:
             assert page in (1, 2)
-            payload = (
-                [row(i) for i in range(1, 101)]
-                if page == 1
-                else ([last] if case != "malformed-page" else {"unexpected": "object"})
-            )
+            scan = requests.count(("pulls", "open", 1))
+            if case == "backward-shift":
+                # PR 1 closes between page reads; local PR 101 moves to page 1.
+                payload = (
+                    [row(i) for i in range(1, 101)]
+                    if scan == 1 and page == 1
+                    else [row(i) for i in range(2, 101)] + [last]
+                    if page == 1
+                    else []
+                )
+            elif case == "ref-drift" and scan > 1 and page == 2:
+                payload = [row(101, head_repo=_REPO)]
+            elif case == "stable-full-page":
+                payload = [row(i) for i in range(1, 101)] if page == 1 else []
+            elif case == "reordered" and scan > 1:
+                payload = [row(i) for i in range(101, 1, -1)] if page == 1 else [row(1)]
+            else:
+                payload = (
+                    [row(i) for i in range(1, 101)]
+                    if page == 1
+                    else (
+                        [last] if case != "malformed-page" else {"unexpected": "object"}
+                    )
+                )
         elif suffix == "actions/runs":
             assert page == 1
             payload = {"total_count": 0, "workflow_runs": []}
@@ -417,7 +442,7 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
             reachable_from_main=frozenset((_MAIN, _SOURCE)),
         )
 
-    if case == "foreign-head":
+    if case in {"foreign-head", "stable-full-page", "reordered"}:
         assert apply() == (_BRANCH,)
         assert deletion_calls == [(BranchInfo(_BRANCH, _SOURCE, False),)]
         assert branches == [BranchInfo("main", _MAIN, False)]
@@ -429,6 +454,8 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
             "malformed-head": "pull request head repository is missing",
             "malformed-page": "GitHub API pulls did not return a list",
             "duplicate-number": "duplicate open pull request number",
+            "backward-shift": "open pull request roster changed during pagination",
+            "ref-drift": "open pull request roster changed during pagination",
             "missing-number": "open pull request number is malformed",
             "boolean-number": "open pull request number is malformed",
             "wrong-state": "open pull request roster is malformed",
@@ -444,4 +471,17 @@ def test_retirement_revalidates_second_open_pr_page_at_transport_boundary(
     assert [item for item in requests if item[1] == "open"] == [
         ("pulls", "open", 1),
         ("pulls", "open", 2),
-    ]
+    ] * (
+        2
+        if case
+        in {
+            "foreign-head",
+            "stable-full-page",
+            "reordered",
+            "backward-shift",
+            "ref-drift",
+            "local-head",
+            "mixed-case-base",
+        }
+        else 1
+    )

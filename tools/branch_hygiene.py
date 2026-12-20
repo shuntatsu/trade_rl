@@ -411,22 +411,27 @@ class GitHubApi:
             if not isinstance(head, dict) or not isinstance(base, dict):
                 raise RuntimeError("closed pull request refs are malformed")
             head_repo, base_repo = head.get("repo"), base.get("repo")
+            if not isinstance(base_repo, dict):
+                raise RuntimeError("closed pull request repository is malformed")
+            base_name = base.get("ref")
+            if base_repo.get(
+                "full_name"
+            ) == self._repository and not _valid_branch_name(base_name):
+                raise RuntimeError("closed local PR base ref is malformed")
             if head_repo is None:
                 continue
-            if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+            if not isinstance(head_repo, dict):
                 raise RuntimeError("closed pull request repository is malformed")
             if (
                 head_repo.get("full_name") != self._repository
                 or base_repo.get("full_name") != self._repository
             ):
                 continue
-            name, sha, base_name = head.get("ref"), head.get("sha"), base.get("ref")
+            name, sha = head.get("ref"), head.get("sha")
             if (
                 not isinstance(name, str)
                 or not _valid_branch_name(name)
                 or not _is_nonzero_oid(sha)
-                or not isinstance(base_name, str)
-                or not _valid_branch_name(base_name)
             ):
                 raise RuntimeError("closed local PR source ref is malformed")
             if merged_at is not None and base_name == "main":

@@ -559,7 +559,7 @@ def test_consolidated_cli_rejects_invalid_scope_before_api(
         )
 
 
-@pytest.mark.parametrize("scope", ["direct", "nested", "consolidated"])
+@pytest.mark.parametrize("scope", ["direct", "nested", "consolidated", "constituent"])
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -577,6 +577,9 @@ def test_consolidated_cli_rejects_invalid_scope_before_api(
         ("head.ref", 3),
         ("head.sha", None),
         ("head.sha", 3),
+        ("head.sha", []),
+        ("head.sha", "G" * 40),
+        ("head.sha", "a" * 39),
     ],
 )
 def test_closed_pr_ref_identity_fail_closed(
@@ -589,8 +592,8 @@ def test_closed_pr_ref_identity_fail_closed(
         10,
         "fix/source",
         "a" * 40,
-        merged_sha="b" * 40,
-        base="fix/intermediate" if scope == "nested" else "main",
+        merged_sha=None if scope == "constituent" else "b" * 40,
+        base="fix/intermediate" if scope in {"nested", "constituent"} else "main",
     )
     side, key = field.split(".")
     record[side][key] = value
@@ -600,7 +603,7 @@ def test_closed_pr_ref_identity_fail_closed(
         lambda *a, **kw: pytest.fail("malformed identity reached carrier proof"),
     )
     with pytest.raises(RuntimeError, match="ref is malformed"):
-        if scope == "consolidated":
+        if scope in {"consolidated", "constituent"}:
             api.consolidated_pr_source_refs(
                 (BranchInfo("main", "b" * 40, False),), main_sha="b" * 40
             )
@@ -696,22 +699,28 @@ def test_consolidated_malformed_carrier_merge_identity(
         )
 
 
+@pytest.mark.parametrize("constituent", [False, True])
 def test_consolidated_unicode_and_out_of_scope_controls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, constituent: bool
 ) -> None:
     _, source, carrier, merged, _ = _graph(tmp_path)
     monkeypatch.chdir(tmp_path)
     api = GitHubApi(
         repository="shuntatsu/trade_rl", token="fake", api_url="https://github.invalid"
     )
-    deleted = _entry(4, "fix/deleted", source, merged_sha=merged)
+    shape = (
+        {"merged_sha": None, "base": "fix/中間"}
+        if constituent
+        else {"merged_sha": merged}
+    )
+    deleted = _entry(4, "fix/deleted", source, **shape)
     deleted["head"]["repo"] = None
-    foreign_base = _entry(5, "fix/foreign-base", source, merged_sha=merged)
+    foreign_base = _entry(5, "fix/foreign-base", source, **shape)
     foreign_base["base"]["repo"]["full_name"] = "other/repo"
     records = [
         _entry(10, "fix/carrier", carrier, merged_sha=merged),
         _entry(1, "fix/日本語", source, base="fix/中間"),
-        _entry(3, "fix/fork", source, merged_sha=merged, repo="other/repo"),
+        _entry(3, "fix/fork", source, repo="other/repo", **shape),
         deleted,
         foreign_base,
     ]
@@ -730,3 +739,75 @@ def test_consolidated_unicode_and_out_of_scope_controls(
     assert [
         (x.name, x.sha, x.source_pr_number, x.carrier_pr_number) for x in proof
     ] == [("fix/日本語", source, 1, 10)]
+
+
+@pytest.mark.parametrize("scope", ["direct", "nested", "carrier", "constituent"])
+@pytest.mark.parametrize("side", ["base", "head"])
+@pytest.mark.parametrize(
+    "bad_repo",
+    [
+        {},
+        {"full_name": None},
+        {"full_name": 3},
+        {"full_name": ""},
+        {"full_name": []},
+        {"full_name": "owner/../repo"},
+        {"full_name": "owner/."},
+        {"full_name": "owner /repo"},
+    ],
+)
+def test_closed_pr_repository_identity_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, scope: str, side: str, bad_repo: object
+) -> None:
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl", token="fake", api_url="https://github.invalid"
+    )
+    record = _entry(
+        10,
+        "fix/source",
+        "a" * 40,
+        merged_sha=None if scope == "constituent" else "b" * 40,
+        base="fix/intermediate" if scope in {"nested", "constituent"} else "main",
+    )
+    record[side]["repo"] = bad_repo
+    monkeypatch.setattr(api, "_request_json", lambda *a, **kw: [record])
+    monkeypatch.setattr(
+        "tools.branch_hygiene._consolidated_source_proofs",
+        lambda *a, **kw: pytest.fail("malformed repository reached proof"),
+    )
+    with pytest.raises(RuntimeError, match="repository"):
+        if scope in {"carrier", "constituent"}:
+            api.consolidated_pr_source_refs(
+                (BranchInfo("fix/source", "a" * 40, False),), main_sha="b" * 40
+            )
+        else:
+            api.merged_pr_source_refs(include_nested=scope == "nested")
+
+
+@pytest.mark.parametrize("scope", ["direct", "nested", "carrier", "constituent"])
+def test_closed_pr_missing_head_repo_is_not_deleted(
+    monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl", token="fake", api_url="https://github.invalid"
+    )
+    record = _entry(
+        10,
+        "fix/source",
+        "a" * 40,
+        merged_sha=None if scope == "constituent" else "b" * 40,
+        base="fix/intermediate" if scope in {"nested", "constituent"} else "main",
+    )
+    del record["head"]["repo"]
+    monkeypatch.setattr(api, "_request_json", lambda *a, **kw: [record])
+    monkeypatch.setattr(
+        "tools.branch_hygiene._consolidated_source_proofs",
+        lambda *a, **kw: pytest.fail("missing repository reached proof"),
+    )
+    with pytest.raises(RuntimeError, match="repository"):
+        if scope in {"carrier", "constituent"}:
+            api.consolidated_pr_source_refs(
+                (BranchInfo("fix/source", "a" * 40, False),), main_sha="b" * 40
+            )
+        else:
+            api.merged_pr_source_refs(include_nested=scope == "nested")

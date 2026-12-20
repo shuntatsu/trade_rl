@@ -198,6 +198,18 @@ class GitHubApi:
         return default_branch
 
     def branches(self) -> tuple[BranchInfo, ...]:
+        """Reject observable pagination drift, not claim an atomic snapshot."""
+        roster = self._branch_roster()
+        # A full first page (including an empty successor) can hide a branch
+        # shifted backwards by concurrent deletion. Compare all validated
+        # retirement-relevant fields by name, independently of response order.
+        if len(roster) >= 100 and {entry.name: entry for entry in roster} != {
+            entry.name: entry for entry in self._branch_roster()
+        }:
+            raise RuntimeError("branch roster changed during pagination")
+        return roster
+
+    def _branch_roster(self) -> tuple[BranchInfo, ...]:
         result: list[BranchInfo] = []
         for item in self._list_pages("branches"):
             if not isinstance(item, dict):

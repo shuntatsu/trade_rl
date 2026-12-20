@@ -1775,7 +1775,7 @@ def test_branch_inventory_namespace_across_pages(
             api.branches()
     else:
         assert [branch.name for branch in api.branches()] == names
-    assert pages == [1, 2]
+    assert pages == ([1, 2] if collision else [1, 2, 1, 2])
 
 
 @pytest.mark.parametrize(
@@ -1869,3 +1869,91 @@ def test_branch_inventory_reports_bounded_cross_page_duplicates(
         api.branches()
     assert str(exc.value) == expected
     assert pages == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "count"),
+    [
+        ("shift", 100),
+        ("missing", 101),
+        ("added", 100),
+        ("sha", 101),
+        ("protected", 101),
+        ("reordered", 101),
+        ("stable", 99),
+        ("stable", 100),
+        ("stable", 101),
+        ("malformed", 101),
+        ("duplicate", 101),
+    ],
+)
+def test_branch_inventory_pagination_stability(
+    monkeypatch: pytest.MonkeyPatch, scenario: str, count: int
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    original = [
+        {"name": f"keep/{i:03}", "commit": {"sha": "3" * 40}, "protected": False}
+        for i in range(count)
+    ]
+    second = list(original)
+    if scenario == "shift":
+        # A deletion after page one shifts the former last entry onto page one.
+        # The initial full page plus empty page two masks that omitted branch.
+        second = [
+            *original[1:],
+            {"name": "keep/100", "commit": {"sha": "3" * 40}, "protected": False},
+        ]
+    elif scenario == "missing":
+        second.pop(0)
+    elif scenario == "added":
+        second.append(
+            {"name": "keep/100", "commit": {"sha": "3" * 40}, "protected": False}
+        )
+    elif scenario == "sha":
+        second[-1] = {**second[-1], "commit": {"sha": "4" * 40}}
+    elif scenario == "protected":
+        second[-1] = {**second[-1], "protected": True}
+    elif scenario == "reordered":
+        second.reverse()
+    elif scenario == "malformed":
+        second[-1] = {**second[-1], "protected": 1}
+    elif scenario == "duplicate":
+        second[-1] = second[0]
+
+    pages: list[int] = []
+    scan = 0
+
+    def request(method: str, suffix: str, *, query: dict[str, str]) -> list[dict]:
+        nonlocal scan
+        assert method == "GET" and suffix == "branches"
+        assert query["per_page"] == "100"
+        page = int(query["page"])
+        pages.append(page)
+        if page == 1:
+            scan += 1
+        assert scan <= 2
+        roster = original if scan == 1 else second
+        return roster[(page - 1) * 100 : page * 100]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    if scenario in {"stable", "reordered"}:
+        assert [branch.name for branch in api.branches()] == [
+            entry["name"] for entry in original
+        ]
+    else:
+        diagnostic = (
+            "branch entry has an invalid shape"
+            if scenario == "malformed"
+            else "invalid or duplicate branch inventory"
+            if scenario == "duplicate"
+            else "branch roster changed during pagination"
+        )
+        with pytest.raises(RuntimeError, match=diagnostic):
+            api.branches()
+    assert pages == ([1] if count < 100 else [1, 2, 1, 2])

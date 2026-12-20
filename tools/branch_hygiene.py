@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TypeGuard
 
@@ -65,6 +66,20 @@ class BranchDecision:
     branch: BranchInfo
     action: str
     reason: str
+
+
+def _validate_merge_timestamp(value: object) -> None:
+    """Require canonical GitHub REST UTC seconds with Z; reject offsets and fractions."""
+    if value is None:
+        return
+    if type(value) is not str or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+    ):
+        raise RuntimeError("merged pull request timestamp is malformed")
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise RuntimeError("merged pull request timestamp is malformed") from exc
 
 
 class _WorkflowRosterChanged(RuntimeError):
@@ -306,11 +321,12 @@ class GitHubApi:
             if number in seen:
                 raise RuntimeError("duplicate closed pull request number")
             seen.add(number)
-            merged_at = item.get("merged_at")
+            if "merged_at" not in item:
+                raise RuntimeError("closed pull request timestamp is malformed")
+            merged_at = item["merged_at"]
             if merged_at is None:
                 continue
-            if not isinstance(merged_at, str) or not merged_at:
-                raise RuntimeError("merged pull request timestamp is malformed")
+            _validate_merge_timestamp(merged_at)
             head = item.get("head")
             base = item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
@@ -369,6 +385,10 @@ class GitHubApi:
             if number in seen:
                 raise RuntimeError("duplicate closed pull request number")
             seen.add(number)
+            if "merged_at" not in item:
+                raise RuntimeError("closed pull request timestamp is malformed")
+            merged_at = item["merged_at"]
+            _validate_merge_timestamp(merged_at)
             head, base = item.get("head"), item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
                 raise RuntimeError("closed pull request refs are malformed")
@@ -389,14 +409,8 @@ class GitHubApi:
                 or not _is_nonzero_oid(sha)
                 or not isinstance(base_name, str)
                 or not base_name
-                or "merged_at" not in item
             ):
                 raise RuntimeError("closed local PR source ref is malformed")
-            merged_at = item["merged_at"]
-            if merged_at is not None and (
-                not isinstance(merged_at, str) or not merged_at
-            ):
-                raise RuntimeError("merged pull request timestamp is malformed")
             if merged_at is not None and base_name == "main":
                 merge_sha = item.get("merge_commit_sha")
                 if not _is_nonzero_oid(merge_sha):

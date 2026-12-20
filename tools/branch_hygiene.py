@@ -351,9 +351,11 @@ class GitHubApi:
             base_repo = base.get("repo")
             if not isinstance(base_repo, dict):
                 raise RuntimeError("merged PR base repository is missing")
-            if base_repo.get("full_name") != self._repository or (
-                not include_nested and base.get("ref") != "main"
-            ):
+            if base_repo.get("full_name") != self._repository:
+                continue
+            if not _valid_branch_name(base.get("ref")):
+                raise RuntimeError("merged PR base ref is malformed")
+            if not include_nested and base.get("ref") != "main":
                 continue
             head_repo = head.get("repo")
             if head_repo is None:
@@ -366,9 +368,8 @@ class GitHubApi:
             name, sha = head.get("ref"), head.get("sha")
             if (
                 not isinstance(name, str)
-                or not name
-                or not isinstance(sha, str)
-                or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                or not _valid_branch_name(name)
+                or not _is_nonzero_oid(sha)
             ):
                 raise RuntimeError("merged PR source ref is malformed")
             result.append(MergedPullRequestSource(name, sha))
@@ -422,10 +423,10 @@ class GitHubApi:
             name, sha, base_name = head.get("ref"), head.get("sha"), base.get("ref")
             if (
                 not isinstance(name, str)
-                or not name
+                or not _valid_branch_name(name)
                 or not _is_nonzero_oid(sha)
                 or not isinstance(base_name, str)
-                or not base_name
+                or not _valid_branch_name(base_name)
             ):
                 raise RuntimeError("closed local PR source ref is malformed")
             if merged_at is not None and base_name == "main":

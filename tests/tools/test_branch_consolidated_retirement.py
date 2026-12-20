@@ -557,3 +557,64 @@ def test_consolidated_cli_rejects_invalid_scope_before_api(
                 *extra,
             ]
         )
+
+
+@pytest.mark.parametrize("scope", ["direct", "nested", "consolidated"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("head.ref", "bad ref"),
+        ("head.ref", "bad/*"),
+        ("head.ref", "bad/../ref"),
+        ("head.ref", "bad/.lock"),
+        ("head.sha", "0" * 40),
+        ("base.ref", "bad ref"),
+        ("base.ref", "bad/*"),
+    ],
+)
+def test_closed_pr_ref_identity_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, scope: str, field: str, value: str
+) -> None:
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl", token="fake", api_url="https://github.invalid"
+    )
+    record = _entry(
+        10,
+        "fix/source",
+        "a" * 40,
+        merged_sha="b" * 40,
+        base="fix/intermediate" if scope == "nested" else "main",
+    )
+    side, key = field.split(".")
+    record[side][key] = value
+    monkeypatch.setattr(api, "_request_json", lambda *a, **kw: [record])
+    monkeypatch.setattr(
+        "tools.branch_hygiene._consolidated_source_proofs",
+        lambda *a, **kw: pytest.fail("malformed identity reached carrier proof"),
+    )
+    with pytest.raises(RuntimeError, match="ref is malformed"):
+        if scope == "consolidated":
+            api.consolidated_pr_source_refs(
+                (BranchInfo("main", "b" * 40, False),), main_sha="b" * 40
+            )
+        else:
+            api.merged_pr_source_refs(include_nested=scope == "nested")
+
+
+def test_closed_pr_ref_identity_valid_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl", token="fake", api_url="https://github.invalid"
+    )
+    records = [
+        _entry(10, "fix/日本語", "a" * 40, merged_sha="b" * 40),
+        _entry(11, "fix/nested", "c" * 40, merged_sha="d" * 40, base="fix/中間"),
+        _entry(12, "fix/fork", "e" * 40, merged_sha="f" * 40, repo="other/repo"),
+    ]
+    monkeypatch.setattr(api, "_request_json", lambda *a, **kw: records)
+    assert api.merged_pr_source_refs() == (
+        MergedPullRequestSource("fix/日本語", "a" * 40),
+    )
+    assert api.merged_pr_source_refs(include_nested=True) == (
+        MergedPullRequestSource("fix/日本語", "a" * 40),
+        MergedPullRequestSource("fix/nested", "c" * 40),
+    )

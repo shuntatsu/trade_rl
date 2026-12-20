@@ -1614,6 +1614,10 @@ def test_closed_pr_timestamp_scope(
             BranchInfo("prefix/child", "4" * 40, True),
         ),
         (
+            BranchInfo("prefix/child", "4" * 40, True),
+            BranchInfo("prefix", "3" * 40, False),
+        ),
+        (
             BranchInfo("duplicate", "3" * 40, False),
             BranchInfo("duplicate", "3" * 40, False),
         ),
@@ -1706,3 +1710,69 @@ def test_retirement_valid_branch_roster_control(
     assert [d.branch.name for d in decisions if d.action == "delete"] == [
         "fix/eligible"
     ]
+
+
+@pytest.mark.parametrize(
+    "name,sha,protected",
+    [
+        (None, "3" * 40, False),
+        (1, "3" * 40, False),
+        ("bad/ref", None, False),
+        ("bad/ref", 1, False),
+        ("bad/ref", "3" * 40, 1),
+        ("bad/ref", "A" * 40, False),
+    ],
+)
+def test_planner_rejects_malformed_branch_field_types(
+    name: object, sha: object, protected: object
+) -> None:
+    from typing import cast
+
+    from tools.branch_hygiene import plan_merged_retirement
+
+    branch = BranchInfo(cast(str, name), cast(str, sha), cast(bool, protected))
+    with pytest.raises(ValueError, match="branch inventory"):
+        plan_merged_retirement(
+            (BranchInfo("main", "1" * 40, False), branch),
+            default_branch="main",
+            open_pull_request_refs=(),
+            active_workflow_branches=frozenset(),
+            reachable_from_main=frozenset({"1" * 40}),
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_branch_inventory_namespace_across_pages(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool, collision: bool
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    first, second = "prefix", "prefix/child" if collision else "prefix-child"
+    if reverse:
+        first, second = second, first
+    names = [first, *(f"keep/{i}" for i in range(99)), second]
+    pages: list[int] = []
+
+    def request(method: str, suffix: str, *, query: dict[str, str]) -> list[dict]:
+        assert method == "GET" and suffix == "branches"
+        assert query["per_page"] == "100"
+        page = int(query["page"])
+        pages.append(page)
+        return [
+            {"name": name, "commit": {"sha": "3" * 40}, "protected": False}
+            for name in names[(page - 1) * 100 : page * 100]
+        ]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    if collision:
+        with pytest.raises(RuntimeError, match="branch inventory"):
+            api.branches()
+    else:
+        assert [branch.name for branch in api.branches()] == names
+    assert pages == [1, 2]

@@ -800,15 +800,19 @@ def _validate_branch_inventory(branches: Sequence[BranchInfo]) -> frozenset[str]
     """Reject malformed or ambiguous branch identities before retirement."""
     message = "invalid or duplicate branch inventory"
     names: set[str] = set()
+    duplicates: set[str] = set()
     for branch in branches:
         if (
             not _valid_branch_name(branch.name)
-            or branch.name in names
             or not _is_nonzero_oid(branch.sha)
             or type(branch.protected) is not bool
         ):
             raise ValueError(message)
+        if branch.name in names:
+            duplicates.add(branch.name)
         names.add(branch.name)
+    if duplicates:
+        raise ValueError(f"{message}: " + _name_summary("duplicate_names", duplicates))
     return _validated_branch_names(frozenset(names), invalid_message=message)
 
 

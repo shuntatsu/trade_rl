@@ -1957,3 +1957,81 @@ def test_branch_inventory_pagination_stability(
         with pytest.raises(RuntimeError, match=diagnostic):
             api.branches()
     assert pages == ([1] if count < 100 else [1, 2, 1, 2])
+
+
+@pytest.mark.parametrize(
+    ("scenario", "count", "expected_pages"),
+    [
+        ("stable", 99, [1]),
+        ("shrink", 100, [1, 2, 1]),
+        ("stable", 200, [1, 2, 3, 1, 2, 3]),
+        ("reordered", 201, [1, 2, 3, 1, 2, 3]),
+        ("shrink", 201, [1, 2, 3, 1, 2, 3]),
+        ("first_scan_delete", 102, [1, 2, 1, 2]),
+        ("sha", 201, [1, 2, 3, 1, 2, 3]),
+        ("protected", 201, [1, 2, 3, 1, 2, 3]),
+    ],
+)
+def test_branch_inventory_pagination_boundary_oracles(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    count: int,
+    expected_pages: list[int],
+) -> None:
+    from tools.branch_hygiene import BranchInfo, GitHubApi
+
+    api = GitHubApi(
+        repository="shuntatsu/trade_rl",
+        token="synthetic",
+        api_url="https://api.github.com",
+    )
+    # Distinct OIDs and mixed protection attributes make the return-value
+    # oracle sensitive to field corruption, not merely to the name roster.
+    expected = tuple(
+        BranchInfo(name=f"keep/{i:03}", sha=f"{i + 1:040x}", protected=i % 2 == 0)
+        for i in range(count)
+    )
+    original = [
+        {"name": item.name, "commit": {"sha": item.sha}, "protected": item.protected}
+        for item in expected
+    ]
+    second = list(original)
+    if scenario in {"shrink", "first_scan_delete"}:
+        second.pop(0)
+    elif scenario == "reordered":
+        second.reverse()
+    elif scenario == "sha":
+        second[-1] = {**second[-1], "commit": {"sha": "f" * 40}}
+    elif scenario == "protected":
+        second[-1] = {**second[-1], "protected": not expected[-1].protected}
+
+    pages: list[int] = []
+    scan = 0
+
+    def request(method: str, suffix: str, *, query: dict[str, str]) -> list[dict]:
+        nonlocal scan
+        assert method == "GET" and suffix == "branches"
+        assert query["per_page"] == "100"
+        page = int(query["page"])
+        pages.append(page)
+        if page == 1:
+            scan += 1
+        assert scan <= 2
+        # During the first scan a real offset shift is emulated: page 1
+        # predates a deletion, while later pages see the shortened roster.
+        roster = (
+            second
+            if scan == 2 or (scenario == "first_scan_delete" and page > 1)
+            else original
+        )
+        return roster[(page - 1) * 100 : page * 100]
+
+    monkeypatch.setattr(api, "_request_json", request)
+    if scenario in {"stable", "reordered"}:
+        assert api.branches() == expected
+    else:
+        with pytest.raises(
+            RuntimeError, match="branch roster changed during pagination"
+        ):
+            api.branches()
+    assert pages == expected_pages

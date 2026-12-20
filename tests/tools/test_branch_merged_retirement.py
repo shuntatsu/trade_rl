@@ -361,12 +361,14 @@ def test_only_closed_and_merged_local_pr_final_heads_count_as_evidence(
     )
 
     def entry(
+        pr_number: int,
         name: str,
         sha: str,
         merged: bool = True,
         head_repo: str | None = "shuntatsu/trade_rl",
     ) -> dict[str, object]:
         return {
+            "number": pr_number,
             "state": "closed",
             "merged_at": "2026-11-06T00:00:00Z" if merged else None,
             "head": {
@@ -381,10 +383,10 @@ def test_only_closed_and_merged_local_pr_final_heads_count_as_evidence(
         api,
         "_list_pages",
         lambda *args, **kwargs: [
-            entry("feature/merged", B),
-            entry("feature/closed-unmerged", B, merged=False),
-            entry("feature/fork", B, head_repo="different/repo"),
-            entry("feature/deleted", B, head_repo=None),
+            entry(1, "feature/merged", B),
+            entry(2, "feature/closed-unmerged", B, merged=False),
+            entry(3, "feature/fork", B, head_repo="different/repo"),
+            entry(4, "feature/deleted", B, head_repo=None),
         ],
     )
     assert api.merged_pr_source_refs() == (
@@ -637,3 +639,38 @@ def test_merged_fenced_agent_lease_ref_is_preserved_without_task_end_proof() -> 
     assert _apply(api) == ("feature/done",)
     assert api.deleted == ["feature/done"]
     assert {entry.name for entry in api.current} == {"main", lease_ref}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "mode", ["duplicate", "conflicting", "missing", "bool", "zero"]
+)
+def test_closed_pr_identity_rejected(
+    monkeypatch: pytest.MonkeyPatch, nested: bool, mode: str
+) -> None:
+    from tools.branch_hygiene import GitHubApi
+
+    repo = "shuntatsu/trade_rl"
+    api = GitHubApi(
+        repository=repo, token="synthetic", api_url="https://api.github.test"
+    )
+    row = {
+        "number": 17,
+        "state": "closed",
+        "merged_at": "2026-12-01T01:02:03Z",
+        "head": {"ref": "fix/synthetic", "sha": "2" * 40, "repo": {"full_name": repo}},
+        "base": {"ref": "main", "repo": {"full_name": repo}},
+    }
+    if mode == "duplicate":
+        rows = [row, dict(row)]
+    elif mode == "conflicting":
+        rows = [row, dict(row, merged_at=None)]
+    elif mode == "missing":
+        rows = [{k: v for k, v in row.items() if k != "number"}]
+    elif mode == "bool":
+        rows = [dict(row, number=True)]
+    else:
+        rows = [dict(row, number=0)]
+    monkeypatch.setattr(api, "_list_pages", lambda *args, **kwargs: rows)
+    with pytest.raises(RuntimeError, match="closed pull request number"):
+        api.merged_pr_source_refs(include_nested=nested)

@@ -774,8 +774,11 @@ def test_nested_merged_pr_exact_tip_opt_in_does_not_weaken_normal_cleanup(
         repository=repo, token="synthetic", api_url="https://api.github.test"
     )
 
-    def entry(name: str, sha: str, base: str, merged: bool = True) -> dict:
+    def entry(
+        pr_number: int, name: str, sha: str, base: str, merged: bool = True
+    ) -> dict:
         return {
+            "number": pr_number,
             "state": "closed",
             "merged_at": "2026-11-10T03:04:05Z" if merged else None,
             "head": {"ref": name, "sha": sha, "repo": {"full_name": repo}},
@@ -783,10 +786,10 @@ def test_nested_merged_pr_exact_tip_opt_in_does_not_weaken_normal_cleanup(
         }
 
     closed = [
-        entry("fix/direct", "2" * 40, "main"),
-        entry("fix/nested", "3" * 40, "fix/intermediate"),
-        entry("fix/closed-unmerged", "4" * 40, "main", merged=False),
-        entry("fix/remote-base", "5" * 40, "main")
+        entry(1, "fix/direct", "2" * 40, "main"),
+        entry(2, "fix/nested", "3" * 40, "fix/intermediate"),
+        entry(3, "fix/closed-unmerged", "4" * 40, "main", merged=False),
+        entry(4, "fix/remote-base", "5" * 40, "main")
         | {"base": {"ref": "main", "repo": {"full_name": "other/repo"}}},
     ]
 

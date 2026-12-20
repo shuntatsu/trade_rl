@@ -296,9 +296,16 @@ class GitHubApi:
         """
 
         result: list[MergedPullRequestSource] = []
+        seen: set[int] = set()
         for item in self._list_pages("pulls", state="closed"):
             if not isinstance(item, dict) or item.get("state") != "closed":
                 raise RuntimeError("closed pull request roster is malformed")
+            number = item.get("number")
+            if type(number) is not int or number <= 0:
+                raise RuntimeError("closed pull request number is malformed")
+            if number in seen:
+                raise RuntimeError("duplicate closed pull request number")
+            seen.add(number)
             merged_at = item.get("merged_at")
             if merged_at is None:
                 continue

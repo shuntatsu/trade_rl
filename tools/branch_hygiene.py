@@ -321,7 +321,9 @@ class GitHubApi:
             if number in seen:
                 raise RuntimeError("duplicate closed pull request number")
             seen.add(number)
-            merged_at = item.get("merged_at")
+            if "merged_at" not in item:
+                raise RuntimeError("closed pull request timestamp is malformed")
+            merged_at = item["merged_at"]
             if merged_at is None:
                 continue
             _validate_merge_timestamp(merged_at)

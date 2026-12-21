@@ -147,6 +147,7 @@ def test_local_pr_identity_handles_repository_name_casing() -> None:
     api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
     api.pull_rows = [
         {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/current",
@@ -212,6 +213,7 @@ def test_open_stacked_pr_refs_are_protected_and_ancestry_is_explicit() -> None:
     )
     api.pull_rows = [
         {
+            "state": "open",
             "number": 999,
             "head": {
                 "ref": "feature/stack",
@@ -247,6 +249,7 @@ def test_nonlocal_pr_ancestry_is_explicitly_uncompared(
     api = FakeWorkApi()
     api.pull_rows = [
         {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/fork",
@@ -277,6 +280,7 @@ def test_local_pr_head_must_match_branch_but_base_sha_can_be_old() -> None:
     api = FakeWorkApi()
     api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
     pr = {
+        "state": "open",
         "number": 123,
         "head": {
             "ref": "feature/current",
@@ -391,6 +395,7 @@ def test_work_inventory_rejects_pr_created_during_readback() -> None:
             return []
         return [
             {
+                "state": "open",
                 "number": 1057,
                 "head": {"sha": "a" * 40, "ref": "feature/new", "repo": None},
                 "base": {
@@ -409,6 +414,7 @@ def test_work_inventory_rejects_pr_created_during_readback() -> None:
 def test_work_inventory_rejects_duplicate_pr_and_issue_pages() -> None:
     api = FakeWorkApi()
     pr = {
+        "state": "open",
         "number": 100,
         "head": {
             "sha": "d" * 40,
@@ -891,6 +897,7 @@ def test_inventory_rejects_zero_oid_as_commit(location: str) -> None:
     else:
         api.pull_rows = [
             {
+                "state": "open",
                 "number": 123,
                 "head": {
                     "ref": "feature/fork",
@@ -1047,6 +1054,7 @@ def test_inventory_rejects_foreign_repository_identity(
     else:
         api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
         row = {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/current",
@@ -1131,7 +1139,7 @@ def test_inventory_rejects_foreign_nested_pr_identity(location: str) -> None:
         "repo": {"full_name": api.repository},
     }
     base = {"ref": "main", "sha": "a" * 40, "repo": {"full_name": api.repository}}
-    pr = {"number": 123, "head": head, "base": base}
+    pr = {"state": "open", "number": 123, "head": head, "base": base}
     if location == "head-ref":
         head["ref"] = _ForeignText("feature/current")
     elif location == "base-ref":
@@ -1219,6 +1227,7 @@ def _roster_pr(
     repository: str, base_name: str, head_repo: dict[str, str] | None
 ) -> dict[str, object]:
     return {
+        "state": "open",
         "number": 123,
         "head": {
             "ref": "feature/unregistered",
@@ -1407,6 +1416,7 @@ def test_nonlocal_pr_roster_preserves_observed_identity(
         )
         return [
             {
+                "state": "open",
                 "number": 123,
                 "head": {
                     "ref": ref,
@@ -1822,3 +1832,46 @@ def test_open_issue_snapshot_rejects_unicode_casefold_collision() -> None:
     ]
     with pytest.raises(ValueError, match="comment Issue identity"):
         build_inventory(api)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("read_index", [1, 2, 3])
+@pytest.mark.parametrize("state", ["closed", None, 1, "OPEN", _ForeignText("open")])
+def test_open_pr_roster_rejects_invalid_state_at_every_read(
+    monkeypatch: pytest.MonkeyPatch, read_index: int, state: object
+) -> None:
+    api = FakeWorkApi()
+    calls = 0
+
+    def read_pulls() -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        row = _roster_pr(api.repository, "main", {"full_name": api.repository})
+        if calls == read_index:
+            row["state"] = state
+        return [row]
+
+    monkeypatch.setattr(api, "open_pulls", read_pulls)
+    with pytest.raises(ValueError, match="open PR state"):
+        build_inventory(api)  # type: ignore[arg-type]
+    assert calls == read_index
+
+
+@pytest.mark.parametrize("read_index", [1, 2, 3])
+def test_open_pr_roster_rejects_missing_state_at_every_read(
+    monkeypatch: pytest.MonkeyPatch, read_index: int
+) -> None:
+    api = FakeWorkApi()
+    calls = 0
+
+    def read_pulls() -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        row = _roster_pr(api.repository, "main", {"full_name": api.repository})
+        if calls == read_index:
+            del row["state"]
+        return [row]
+
+    monkeypatch.setattr(api, "open_pulls", read_pulls)
+    with pytest.raises(ValueError, match="open PR state"):
+        build_inventory(api)  # type: ignore[arg-type]
+    assert calls == read_index

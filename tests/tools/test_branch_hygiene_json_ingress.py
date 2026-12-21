@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -89,7 +90,8 @@ def test_malformed_json_response_refuses_without_payload_diagnostic(
 ) -> None:
     with pytest.raises(RuntimeError, match="response JSON is malformed") as error:
         _api(monkeypatch, raw)._request_json("GET", "branches")
-    assert "secret" not in str(error.value)
+    assert str(error.value) == "GitHub API GET branches response JSON is malformed"
+    assert error.value.__suppress_context__ is True
 
 
 def test_valid_branch_and_open_pr_raw_json_controls(
@@ -121,3 +123,30 @@ def test_valid_json_response_control(
     monkeypatch: pytest.MonkeyPatch, raw: bytes, expected: Any
 ) -> None:
     assert _api(monkeypatch, raw)._request_json("GET", "branches") == expected
+
+
+def test_excessive_json_nesting_refuses_without_payload_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    depth = max(10000, sys.getrecursionlimit() + 100)
+    raw = b"[" * depth + b"0" + b"]" * depth
+    with pytest.raises(RuntimeError, match="response JSON is malformed") as error:
+        _api(monkeypatch, raw)._request_json("GET", "branches")
+    assert str(error.value) == "GitHub API GET branches response JSON is malformed"
+    assert error.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize("raw", [b"", b"null"])
+def test_missing_branch_roster_is_not_an_empty_roster(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes
+) -> None:
+    with pytest.raises(RuntimeError, match="did not return a list"):
+        _api(monkeypatch, raw).branches()
+
+
+def test_unicode_escaped_duplicate_key_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = b'{"name":"first","' + bytes([92]) + b'u006eame":"second"}'
+    with pytest.raises(RuntimeError, match="response JSON is malformed"):
+        _api(monkeypatch, raw)._request_json("GET", "branches")

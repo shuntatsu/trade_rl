@@ -211,7 +211,7 @@ class GitHubApi:
                 object_pairs_hook=_unique_json_object,
                 parse_constant=_reject_json_constant,
             )
-        except ValueError:
+        except (ValueError, RecursionError):
             # Never interpret a duplicate key as last-write-wins or expose
             # untrusted payload bytes in error diagnostics.
             raise RuntimeError(

@@ -147,6 +147,7 @@ def test_local_pr_identity_handles_repository_name_casing() -> None:
     api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
     api.pull_rows = [
         {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/current",
@@ -212,6 +213,7 @@ def test_open_stacked_pr_refs_are_protected_and_ancestry_is_explicit() -> None:
     )
     api.pull_rows = [
         {
+            "state": "open",
             "number": 999,
             "head": {
                 "ref": "feature/stack",
@@ -247,6 +249,7 @@ def test_nonlocal_pr_ancestry_is_explicitly_uncompared(
     api = FakeWorkApi()
     api.pull_rows = [
         {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/fork",
@@ -277,6 +280,7 @@ def test_local_pr_head_must_match_branch_but_base_sha_can_be_old() -> None:
     api = FakeWorkApi()
     api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
     pr = {
+        "state": "open",
         "number": 123,
         "head": {
             "ref": "feature/current",
@@ -391,6 +395,7 @@ def test_work_inventory_rejects_pr_created_during_readback() -> None:
             return []
         return [
             {
+                "state": "open",
                 "number": 1057,
                 "head": {"sha": "a" * 40, "ref": "feature/new", "repo": None},
                 "base": {
@@ -409,6 +414,7 @@ def test_work_inventory_rejects_pr_created_during_readback() -> None:
 def test_work_inventory_rejects_duplicate_pr_and_issue_pages() -> None:
     api = FakeWorkApi()
     pr = {
+        "state": "open",
         "number": 100,
         "head": {
             "sha": "d" * 40,
@@ -891,6 +897,7 @@ def test_inventory_rejects_zero_oid_as_commit(location: str) -> None:
     else:
         api.pull_rows = [
             {
+                "state": "open",
                 "number": 123,
                 "head": {
                     "ref": "feature/fork",
@@ -1047,6 +1054,7 @@ def test_inventory_rejects_foreign_repository_identity(
     else:
         api.branch_rows += (BranchInfo("feature/current", "d" * 40, False),)
         row = {
+            "state": "open",
             "number": 123,
             "head": {
                 "ref": "feature/current",
@@ -1131,7 +1139,7 @@ def test_inventory_rejects_foreign_nested_pr_identity(location: str) -> None:
         "repo": {"full_name": api.repository},
     }
     base = {"ref": "main", "sha": "a" * 40, "repo": {"full_name": api.repository}}
-    pr = {"number": 123, "head": head, "base": base}
+    pr = {"state": "open", "number": 123, "head": head, "base": base}
     if location == "head-ref":
         head["ref"] = _ForeignText("feature/current")
     elif location == "base-ref":
@@ -1219,6 +1227,7 @@ def _roster_pr(
     repository: str, base_name: str, head_repo: dict[str, str] | None
 ) -> dict[str, object]:
     return {
+        "state": "open",
         "number": 123,
         "head": {
             "ref": "feature/unregistered",
@@ -1407,6 +1416,7 @@ def test_nonlocal_pr_roster_preserves_observed_identity(
         )
         return [
             {
+                "state": "open",
                 "number": 123,
                 "head": {
                     "ref": ref,
@@ -1822,3 +1832,138 @@ def test_open_issue_snapshot_rejects_unicode_casefold_collision() -> None:
     ]
     with pytest.raises(ValueError, match="comment Issue identity"):
         build_inventory(api)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("read_index", [1, 2, 3])
+@pytest.mark.parametrize(
+    "state", ["closed", None, 1, True, False, "OPEN", " open ", _ForeignText("open")]
+)
+def test_open_pr_roster_rejects_invalid_state_at_every_read(
+    monkeypatch: pytest.MonkeyPatch, read_index: int, state: object
+) -> None:
+    api = FakeWorkApi()
+    calls = 0
+
+    def read_pulls() -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        row = _roster_pr(api.repository, "main", {"full_name": api.repository})
+        if calls == read_index:
+            row["state"] = state
+        return [row]
+
+    monkeypatch.setattr(api, "open_pulls", read_pulls)
+    with pytest.raises(ValueError, match="open PR state"):
+        build_inventory(api)  # type: ignore[arg-type]
+    assert calls == read_index
+
+
+@pytest.mark.parametrize("read_index", [1, 2, 3])
+def test_open_pr_roster_rejects_missing_state_at_every_read(
+    monkeypatch: pytest.MonkeyPatch, read_index: int
+) -> None:
+    api = FakeWorkApi()
+    calls = 0
+
+    def read_pulls() -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        row = _roster_pr(api.repository, "main", {"full_name": api.repository})
+        if calls == read_index:
+            del row["state"]
+        return [row]
+
+    monkeypatch.setattr(api, "open_pulls", read_pulls)
+    with pytest.raises(ValueError, match="open PR state"):
+        build_inventory(api)  # type: ignore[arg-type]
+    assert calls == read_index
+
+
+@pytest.mark.parametrize("read_index", [1, 2, 3])
+@pytest.mark.parametrize("invalid", ["closed", None, "missing", "valid"])
+def test_live_adapter_multi_pr_state_at_each_read(
+    monkeypatch: pytest.MonkeyPatch, read_index: int, invalid: str | None
+) -> None:
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    calls = 0
+    comparisons = 0
+    issue_reads = 0
+
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            nonlocal calls, comparisons, issue_reads
+            url = urllib.parse.urlsplit(request.full_url)
+            assert url.netloc == "api.github.com"
+            assert request.get_method() == "GET"
+            suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
+            query = urllib.parse.parse_qs(url.query)
+            if not suffix:
+                result = {"default_branch": "main"}
+            elif suffix == "branches":
+                result = [
+                    {"name": name, "commit": {"sha": sha}, "protected": False}
+                    for name, sha in (
+                        ("main", "a" * 40),
+                        ("feature/unregistered", "b" * 40),
+                        ("feature/second", "c" * 40),
+                    )
+                ]
+            elif suffix == "pulls":
+                assert query["state"] == ["open"]
+                assert query["page"] == ["1"]
+                calls += 1
+                first = _roster_pr(
+                    api.repository, "main", {"full_name": api.repository}
+                )
+                second = {
+                    **first,
+                    "number": 124,
+                    "head": {
+                        "ref": "feature/second",
+                        "sha": "c" * 40,
+                        "repo": {"full_name": api.repository},
+                    },
+                }
+                if calls == read_index and invalid != "valid":
+                    if invalid == "missing":
+                        del second["state"]
+                    else:
+                        second["state"] = invalid
+                result = [first, second]
+            elif suffix == "issues":
+                assert query["state"] == ["all"]
+                issue_reads += 1
+                result = []
+            elif suffix.startswith("compare/"):
+                comparisons += 1
+                head = suffix.split("/")[1].split("...")[0]
+                result = {
+                    "status": "behind",
+                    "ahead_by": 0,
+                    "behind_by": 1,
+                    "base_commit": {"sha": head},
+                    "merge_base_commit": {"sha": "a" * 40},
+                    "url": request.full_url,
+                }
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    if invalid == "valid":
+        report = build_inventory(api, compare_prs=True, include_closed_issues=True)
+        assert calls == issue_reads == 3
+        assert comparisons == 2
+        assert [row["number"] for row in report["pull_requests"]] == [123, 124]
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False
+        assert report["task_projection_trusted"] is False
+    else:
+        with pytest.raises(ValueError, match="^open PR state must be native open$"):
+            build_inventory(api, compare_prs=True, include_closed_issues=True)
+        assert calls == read_index

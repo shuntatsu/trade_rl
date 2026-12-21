@@ -203,6 +203,17 @@ def _pull_identity(
     return number, head_sha, base_name, base_sha, head_repository, head_ref
 
 
+def _open_pull_identity(
+    value: Any, repository: str
+) -> tuple[int, str, str, str, str | None, str]:
+    """Validate state on every open-roster observation, not closed merge evidence."""
+    pr = _mapping(value, "open PR")
+    state = pr.get("state")
+    if type(state) is not str or state != "open":
+        raise ValueError("open PR state must be native open")
+    return _pull_identity(pr, repository)
+
+
 class GitHubWorkApi:
     """Read-only public adapter; the underlying shared client is not a security boundary."""
 
@@ -499,7 +510,7 @@ def build_inventory(
     pull_identities: list[tuple[int, str, str, str, str | None, str]] = []
     seen_pr_numbers: set[int] = set()
     for item in _native_rows(api.open_pulls(), "open PR roster"):
-        identity = _pull_identity(item, repository)
+        identity = _open_pull_identity(item, repository)
         number, head_sha, base_name, base_sha, head_repository, head_ref = identity
         head_name = head_ref if head_repository == repository.casefold() else None
         if number in seen_pr_numbers:
@@ -623,7 +634,7 @@ def build_inventory(
     # changes before publication, but are not an atomic GitHub snapshot.
     def check_pull_roster() -> None:
         observed = [
-            _pull_identity(item, repository)
+            _open_pull_identity(item, repository)
             for item in _native_rows(api.open_pulls(), "open PR roster")
         ]
         if sorted(pull_identities, key=lambda row: row[0]) != sorted(

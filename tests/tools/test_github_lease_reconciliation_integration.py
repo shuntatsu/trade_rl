@@ -297,6 +297,7 @@ def test_expired_lease_used_as_pr_base_is_observed_by_real_inventory() -> None:
     # The PR base SHA is historical, not necessarily the current branch tip.
     branch = lease_branch_name(TASK, 1, "agent-a")
     pr = {
+        "state": "open",
         "number": 17,
         "head": {
             "ref": "feature/fork",

@@ -25,6 +25,7 @@ class _RepositoryAlias(str):
 
 def _pr(head_repository_fields: dict[str, object]) -> dict[str, object]:
     return {
+        "state": "open",
         "number": 123,
         "head": {
             "ref": "feature/current",

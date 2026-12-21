@@ -70,6 +70,7 @@ def test_fresh_material_binds_unrelated_new_pr_without_dispatch(
             return [
                 {
                     "number": 9999,
+                    "state": "open",
                     "head": {
                         "sha": wire.main,
                         "ref": "fixture/unrelated",

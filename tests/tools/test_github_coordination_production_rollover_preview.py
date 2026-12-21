@@ -314,6 +314,7 @@ class Wire:
                 return [
                     {
                         "number": 7,
+                        "state": "open",
                         "head": {
                             "sha": self.old,
                             "ref": self.branch,

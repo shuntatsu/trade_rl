@@ -2087,7 +2087,17 @@ def test_live_adapter_refuses_crosswired_repository_metadata(
 
 @pytest.mark.parametrize("include_closed", [False, True])
 @pytest.mark.parametrize("bad_read", [1, 2, 3])
-@pytest.mark.parametrize("marker", [None, False, 7, "pr", [], {"url": "fixture"}])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        None,
+        False,
+        7,
+        "pr",
+        [],
+        {"url": "https://api.github.com/repos/shuntatsu/trade_rl/pulls/999"},
+    ],
+)
 def test_issue_roster_pr_marker_requires_object_on_each_wire_read(
     monkeypatch: pytest.MonkeyPatch,
     include_closed: bool,
@@ -2134,7 +2144,10 @@ def test_issue_roster_pr_marker_requires_object_on_each_wire_read(
                 result = [
                     issue,
                     {
+                        **issue,
                         "number": 999,
+                        "id": 102,
+                        "node_id": "PR_TEST_999",
                         "pull_request": marker if reads == bad_read else {},
                     },
                 ]
@@ -2152,6 +2165,9 @@ def test_issue_roster_pr_marker_requires_object_on_each_wire_read(
         assert report["open_issue_count"] == int(not include_closed)
         if include_closed:
             assert report["closed_issue_count"] == 1
+            assert report["task_projections"] == []
+        else:
+            assert "closed_issue_count" not in report
         assert report["cleanup_authorized"] is False
         assert report["task_registry_complete"] is False
         assert report["task_projection_trusted"] is False
@@ -2163,3 +2179,25 @@ def test_issue_roster_pr_marker_requires_object_on_each_wire_read(
             build_inventory(api, include_closed_issues=include_closed)
         assert reads == bad_read
         assert comment_reads == bad_read - 1
+
+
+class _ForeignPrMarker(dict[str, object]):
+    pass
+
+
+class _ForeignPrMarkerKey(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [_ForeignPrMarker(), {_ForeignPrMarkerKey("url"): "fixture"}, {1: "fixture"}],
+)
+def test_pr_issue_marker_rejects_non_native_mapping_or_keys(marker: object) -> None:
+    from tools.github_work_inventory import _is_pull_request_issue
+
+    with pytest.raises(
+        ValueError,
+        match="^Issue pull_request marker must be a native object with native string keys$",
+    ):
+        _is_pull_request_issue({"pull_request": marker})

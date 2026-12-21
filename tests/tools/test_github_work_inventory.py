@@ -2201,3 +2201,33 @@ def test_pr_issue_marker_rejects_non_native_mapping_or_keys(marker: object) -> N
         match="^Issue pull_request marker must be a native object with native string keys$",
     ):
         _is_pull_request_issue({"pull_request": marker})
+
+
+class _ExplosiveInventoryFlag:
+    def __bool__(self) -> bool:
+        raise AssertionError("foreign truthiness must not run")
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["compare_prs", "include_workflow_refs", "include_closed_issues", "bulk_comments"],
+)
+@pytest.mark.parametrize(
+    "invalid", [0, 1, None, "false", [], _ExplosiveInventoryFlag()]
+)
+def test_inventory_scope_flags_reject_nonbool_before_transport(
+    monkeypatch: pytest.MonkeyPatch, option: str, invalid: object
+) -> None:
+    api = GitHubWorkApi(repository="owner/repo", token="fake")
+    calls: list[tuple[str, str]] = []
+
+    def reject_transport(method: str, suffix: str) -> object:
+        calls.append((method, suffix))
+        raise AssertionError("invalid scope must not perform HTTP requests")
+
+    monkeypatch.setattr(api._reader, "_request_json", reject_transport)
+    with pytest.raises(
+        ValueError, match="inventory scope options must be native booleans"
+    ):
+        build_inventory(api, **{option: invalid})  # type: ignore[arg-type]
+    assert calls == []

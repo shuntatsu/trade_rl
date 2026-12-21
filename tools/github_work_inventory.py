@@ -491,7 +491,15 @@ def build_inventory(
     bulk_comments: bool = False,
 ) -> dict[str, Any]:
     """Make a deterministic, non-authoritative snapshot. Never return delete eligibility."""
-    if type(include_closed_issues) is not bool or type(bulk_comments) is not bool:
+    if any(
+        type(option) is not bool
+        for option in (
+            compare_prs,
+            include_workflow_refs,
+            include_closed_issues,
+            bulk_comments,
+        )
+    ):
         raise ValueError("inventory scope options must be native booleans")
     if bulk_comments and not include_closed_issues:
         raise ValueError("bulk comments require all visible Issues and PRs")

@@ -194,3 +194,29 @@ def test_finite_json_float_controls(
     monkeypatch: pytest.MonkeyPatch, raw: bytes, expected: Any
 ) -> None:
     assert _api(monkeypatch, raw)._request_json("GET", "branches") == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"default_branch":"main"}',
+        b'{"default_branch":"main","full_name":null}',
+        b'{"default_branch":"main","full_name":7}',
+        b'{"default_branch":"main","full_name":"other/repo"}',
+        b'{"default_branch":"main","full_name":"shuntatsu/trade_rl "}',
+        b'{"default_branch":"main","full_name":"shuntatsu//trade_rl"}',
+    ],
+)
+def test_repository_default_branch_rejects_crosswired_metadata(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes
+) -> None:
+    with pytest.raises(RuntimeError, match="repository metadata identity differs"):
+        _api(monkeypatch, raw).repository_default_branch()
+
+
+@pytest.mark.parametrize("name", ["shuntatsu/trade_rl", "SHUNTATSU/Trade_RL"])
+def test_repository_default_branch_accepts_bound_metadata(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    raw = f'{{"default_branch":"main","full_name":"{name}"}}'.encode()
+    assert _api(monkeypatch, raw).repository_default_branch() == "main"

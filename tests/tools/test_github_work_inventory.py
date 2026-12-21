@@ -1903,7 +1903,7 @@ def test_live_adapter_multi_pr_state_at_each_read(
             suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
             query = urllib.parse.parse_qs(url.query)
             if not suffix:
-                result = {"default_branch": "main"}
+                result = {"default_branch": "main", "full_name": api.repository}
             elif suffix == "branches":
                 result = [
                     {"name": name, "commit": {"sha": sha}, "protected": False}
@@ -1967,3 +1967,31 @@ def test_live_adapter_multi_pr_state_at_each_read(
         with pytest.raises(ValueError, match="^open PR state must be native open$"):
             build_inventory(api, compare_prs=True, include_closed_issues=True)
         assert calls == read_index
+
+
+@pytest.mark.parametrize("bad_read", [1, 2])
+def test_live_adapter_refuses_crosswired_repository_metadata(
+    monkeypatch: pytest.MonkeyPatch, bad_read: int
+) -> None:
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    reads = 0
+
+    def response(method, suffix, **kwargs):
+        nonlocal reads
+        assert method == "GET"
+        if not suffix:
+            reads += 1
+            return {
+                "default_branch": "main",
+                "full_name": "other/repo" if reads == bad_read else api.repository,
+            }
+        if suffix == "branches":
+            return [{"name": "main", "commit": {"sha": "a" * 40}, "protected": False}]
+        if suffix in ("pulls", "issues"):
+            return []
+        pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+
+    monkeypatch.setattr(api._reader, "_request_json", response)
+    with pytest.raises(RuntimeError, match="repository metadata identity differs"):
+        build_inventory(api)
+    assert reads == bad_read

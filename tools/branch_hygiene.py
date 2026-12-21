@@ -250,6 +250,12 @@ class GitHubApi:
         payload = self._request_json("GET", "")
         if not isinstance(payload, dict):
             raise RuntimeError("repository metadata is not an object")
+        full_name = payload.get("full_name")
+        if (
+            not valid_repository_full_name(full_name)
+            or full_name.casefold() != self._repository.casefold()
+        ):
+            raise RuntimeError("repository metadata identity differs")
         default_branch = payload.get("default_branch")
         if not isinstance(default_branch, str) or not default_branch:
             raise RuntimeError("repository default_branch is missing")

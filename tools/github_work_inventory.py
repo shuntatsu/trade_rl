@@ -589,6 +589,18 @@ def build_inventory(
             number = _number(row.get("number"), "Issue number")
             if marker:
                 _require_issue_repository_identity(row, repository, "PR marker")
+                # A marker need not claim a URL; a supplied identity must agree.
+                if "url" in row["pull_request"]:
+                    url = row["pull_request"]["url"]
+                    expected = (
+                        f"https://api.github.com/repos/{repository}/pulls/{number}"
+                    )
+                    if (
+                        type(url) is not str
+                        or not url.isascii()
+                        or url.casefold() != expected.casefold()
+                    ):
+                        raise ValueError("PR marker URL identity differs")
             if (marker and number in issue_numbers) or (
                 not marker and number in marker_numbers
             ):

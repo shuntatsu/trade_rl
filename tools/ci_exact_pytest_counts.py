@@ -46,6 +46,19 @@ def require_exact_junit_tests(report: Path, *, expected_tests: int) -> None:
     if counts != (expected_tests, 0, 0, 0):
         raise ValueError(f"Unexpected JUnit test or skipped/failed counts: {counts}")
 
+    # pytest normally omits aggregate counters on its testsuites wrapper.
+    # When supplied, each must agree with the sole suite's validated count.
+    if root is not suite:
+        for counter_name, count in zip(names, counts, strict=True):
+            if counter_name not in root.attrib:
+                continue
+            try:
+                aggregate = int(root.attrib[counter_name])
+            except ValueError as error:
+                raise ValueError("JUnit aggregate counter is invalid") from error
+            if aggregate != count:
+                raise ValueError("JUnit aggregate counter conflicts with testsuite")
+
     cases = suite.findall("testcase")
     if (
         len(cases) != expected_tests

@@ -232,3 +232,45 @@ def test_namespaced_counter_cannot_conflict_with_pytest_counter(
     doc.write(report, encoding="utf-8", xml_declaration=True)
     with pytest.raises(ValueError, match="namespace"):
         require_exact_junit_tests(report, expected_tests=2)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"tests": "3"},
+        {"tests": "0"},
+        {"failures": "1"},
+        {"errors": "1"},
+        {"skipped": "1"},
+        {"tests": "invalid"},
+        {"errors": ""},
+    ],
+)
+def test_contradictory_aggregate_counters_refuse(
+    tmp_path: Path, attributes: dict[str, str]
+) -> None:
+    report = _report(tmp_path)
+    doc = ET.parse(report)
+    doc.getroot().attrib.update(attributes)
+    doc.write(report, encoding="utf-8", xml_declaration=True)
+    with pytest.raises(ValueError, match="aggregate"):
+        require_exact_junit_tests(report, expected_tests=2)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {},
+        {"name": "pytest"},
+        {"tests": "2"},
+        {"tests": "2", "failures": "0", "errors": "0", "skipped": "0"},
+    ],
+)
+def test_absent_or_consistent_aggregate_counters_accept(
+    tmp_path: Path, attributes: dict[str, str]
+) -> None:
+    report = _report(tmp_path)
+    doc = ET.parse(report)
+    doc.getroot().attrib.update(attributes)
+    doc.write(report, encoding="utf-8", xml_declaration=True)
+    require_exact_junit_tests(report, expected_tests=2)

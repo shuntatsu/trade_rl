@@ -1970,28 +1970,116 @@ def test_live_adapter_multi_pr_state_at_each_read(
 
 
 @pytest.mark.parametrize("bad_read", [1, 2])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"full_name": None},
+        {"full_name": 7},
+        {"full_name": "other/repo"},
+        {"full_name": "ſhuntatsu/trade_rl"},
+        {"full_name": " shuntatsu/trade_rl"},
+        {"full_name": "shuntatsu/trade_rl "},
+        {"full_name": "shuntatsu/.."},
+        {"full_name": "shuntatsu//trade_rl"},
+        {"full_name": "shuntatsu/trade_rl/extra"},
+        None,
+    ],
+)
 def test_live_adapter_refuses_crosswired_repository_metadata(
-    monkeypatch: pytest.MonkeyPatch, bad_read: int
+    monkeypatch: pytest.MonkeyPatch, bad_read: int, bad: dict[str, object] | None
 ) -> None:
-    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api = GitHubWorkApi(repository="ShUnTaTsU/TrAdE_RL", token="fixture-only")
     reads = 0
+    trace: list[str] = []
+    compare = f"compare/{'b' * 40}...{'a' * 40}"
+    complete_trace = [
+        "",
+        "branches",
+        "pulls",
+        compare,
+        "issues",
+        "pulls",
+        "issues",
+        "issues",
+        "branches",
+        "pulls",
+        "",
+    ]
 
-    def response(method, suffix, **kwargs):
-        nonlocal reads
-        assert method == "GET"
-        if not suffix:
-            reads += 1
-            return {
-                "default_branch": "main",
-                "full_name": "other/repo" if reads == bad_read else api.repository,
-            }
-        if suffix == "branches":
-            return [{"name": "main", "commit": {"sha": "a" * 40}, "protected": False}]
-        if suffix in ("pulls", "issues"):
-            return []
-        pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            nonlocal reads
+            url = urllib.parse.urlsplit(request.full_url)
+            assert url.scheme == "https"
+            assert url.netloc == "api.github.com"
+            assert request.get_method() == "GET"
+            prefix = f"/repos/{api.repository}"
+            assert url.path == prefix or url.path.startswith(prefix + "/")
+            suffix = url.path.removeprefix(prefix).lstrip("/")
+            trace.append(suffix)
+            query = urllib.parse.parse_qs(url.query)
+            if not suffix:
+                reads += 1
+                valid = {
+                    "full_name": ("SHUNTATSU/trade_rl", "shuntatsu/TRADE_RL")[reads - 1]
+                }
+                result = {
+                    "default_branch": "main",
+                    **(bad if reads == bad_read and bad is not None else valid),
+                }
+            elif suffix == "branches":
+                result = [
+                    {"name": name, "commit": {"sha": sha}, "protected": False}
+                    for name, sha in (
+                        ("main", "a" * 40),
+                        ("feature/unregistered", "b" * 40),
+                    )
+                ]
+            elif suffix == "pulls":
+                assert query["state"] == ["open"]
+                result = [
+                    _roster_pr(
+                        "shuntatsu/trade_rl",
+                        "main",
+                        {"full_name": "SHUNTATSU/TRADE_RL"},
+                    )
+                ]
+            elif suffix == compare:
+                result = {
+                    "status": "behind",
+                    "ahead_by": 0,
+                    "behind_by": 1,
+                    "base_commit": {"sha": "b" * 40},
+                    "merge_base_commit": {"sha": "a" * 40},
+                    "url": request.full_url,
+                }
+            elif suffix == "issues":
+                assert query["state"] == ["all"]
+                result = []
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
 
-    monkeypatch.setattr(api._reader, "_request_json", response)
-    with pytest.raises(RuntimeError, match="repository metadata identity differs"):
-        build_inventory(api)
-    assert reads == bad_read
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    if bad is not None:
+        with pytest.raises(
+            RuntimeError, match="^repository metadata identity differs$"
+        ):
+            build_inventory(api, compare_prs=True, include_closed_issues=True)
+        assert reads == bad_read
+        assert trace == ([""] if bad_read == 1 else complete_trace)
+    else:
+        report = build_inventory(api, compare_prs=True, include_closed_issues=True)
+        assert reads == 2
+        assert trace == complete_trace
+        assert report["main_sha"] == "a" * 40
+        assert report["pull_requests"][0]["relation_to_main"] == "main_in_head"
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False
+        assert report["task_projection_trusted"] is False

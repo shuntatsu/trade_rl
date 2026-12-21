@@ -220,3 +220,21 @@ def test_repository_default_branch_accepts_bound_metadata(
 ) -> None:
     raw = f'{{"default_branch":"main","full_name":"{name}"}}'.encode()
     assert _api(monkeypatch, raw).repository_default_branch() == "main"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\u017fhuntatsu/trade_rl",
+        " shuntatsu/trade_rl",
+        "shuntatsu/.",
+        "shuntatsu/..",
+        "shuntatsu/trade_rl/extra",
+    ],
+)
+def test_repository_metadata_rejects_path_and_unicode_aliases(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    raw = f'{{"default_branch":"main","full_name":"{name}"}}'.encode()
+    with pytest.raises(RuntimeError, match="^repository metadata identity differs$"):
+        _api(monkeypatch, raw).repository_default_branch()

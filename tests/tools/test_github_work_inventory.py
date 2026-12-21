@@ -2322,6 +2322,7 @@ def test_issue_pr_collision_on_real_comment_routes(
     import json
     import urllib.parse
     import urllib.request
+    from dataclasses import replace
 
     api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
     repo_url = f"https://api.github.com/repos/{api.repository}"
@@ -2365,11 +2366,31 @@ def test_issue_pr_collision_on_real_comment_routes(
         },
         "base": {"ref": "main", "sha": "a" * 40, "repo": {"full_name": api.repository}},
     }
+    issue_status = replace(
+        _closed_projection(),
+        task_id="T810-01",
+        lease_branch=lease_branch_name("T810-01", 2, "agent-a"),
+    )
+    pr_status = replace(
+        _closed_projection(),
+        task_id="T999-01",
+        lease_branch=lease_branch_name("T999-01", 2, "agent-a"),
+    )
     by_number = {
-        810: [_ordinary_comment(comment_id=901, issue_number=810)],
+        810: [
+            _ordinary_comment(
+                comment_id=901,
+                issue_number=810,
+                body=render_status_comment(issue_status),
+            )
+        ],
         811: [_ordinary_comment(comment_id=902, issue_number=811)],
-        # A PR discussion must not become a Task projection.
-        999: [_ordinary_comment(comment_id=903, issue_number=999)],
+        # A valid Task payload on a PR must never be treated as an Issue projection.
+        999: [
+            _ordinary_comment(
+                comment_id=903, issue_number=999, body=render_status_comment(pr_status)
+            )
+        ],
     }
 
     class Wire:
@@ -2383,7 +2404,17 @@ def test_issue_pr_collision_on_real_comment_routes(
                 result = {"full_name": api.repository, "default_branch": "main"}
             elif suffix == "branches":
                 result = [
-                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False}
+                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False},
+                    {
+                        "name": issue_status.lease_branch,
+                        "commit": {"sha": "f" * 40},
+                        "protected": False,
+                    },
+                    {
+                        "name": pr_status.lease_branch,
+                        "commit": {"sha": "f" * 40},
+                        "protected": False,
+                    },
                 ]
             elif suffix == "pulls":
                 assert query == {"state": ["open"], "per_page": ["100"], "page": ["1"]}
@@ -2449,9 +2480,22 @@ def test_issue_pr_collision_on_real_comment_routes(
         assert comment_requests == expected_comments * 2
         assert report["open_issue_count"] == 1 + (32 if scope == "bulk" else 0)
         assert report["open_pr_count"] == 1
-        assert report["task_projection_count"] == 0
+        assert report["task_projection_count"] == 1
+        reasons = {row["name"]: row["reason"] for row in report["branches"]}
+        assert reasons[issue_status.lease_branch] == "unverified_task_comment"
+        assert reasons[pr_status.lease_branch] == "unclassified"
         if all_visible:
             assert report["closed_issue_count"] == 1
+            assert report["task_projections"] == [
+                {
+                    "issue_number": 810,
+                    "issue_node_id": "I_TEST_810",
+                    "issue_state": "open",
+                    "comment_id": 901,
+                    "publisher_user_id": 77,
+                    "status": issue_status.canonical_payload(),
+                }
+            ]
         assert report["cleanup_authorized"] is False
         assert report["task_projection_trusted"] is False
         assert report["task_registry_complete"] is False

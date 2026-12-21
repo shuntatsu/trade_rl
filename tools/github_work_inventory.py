@@ -585,6 +585,8 @@ def build_inventory(
                 not marker and number in marker_numbers
             ):
                 raise RuntimeError("Issue/PR number collision in Issue roster")
+            if marker and number in marker_numbers:
+                raise RuntimeError("duplicate PR marker number in Issue roster")
             (marker_numbers if marker else issue_numbers).add(number)
         return rows
 

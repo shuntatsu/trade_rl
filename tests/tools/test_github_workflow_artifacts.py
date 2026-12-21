@@ -707,3 +707,27 @@ def test_artifact_observation_accepts_valid_head_ref_without_authority(
     assert report["task_registry_complete"] is False
     assert report["lease_reassignment_authorized"] is False
     assert report["cleanup_authorized"] is False
+
+
+@pytest.mark.parametrize("name", [".github", ".github-private"])
+def test_artifact_observer_accepts_dot_github_repository(name: str) -> None:
+    api = FakeGet()
+    expected = f"owner/{name}"
+    api.repo["full_name"] = expected.upper()
+    report = observe_workflow_artifacts(api, expected_repository=expected, run_id=RUN)
+    assert report["repository"] == expected
+    assert report["artifact_count"] == 2
+    assert report["cleanup_authorized"] is False
+    assert api.repo_reads == api.run_reads == api.scans == 2
+
+
+@pytest.mark.parametrize(
+    "name", ["owner/.", "owner/..", "./repo", "../repo", "owner/.github/extra"]
+)
+def test_artifact_observer_rejects_repository_path_segments_before_get(
+    name: str,
+) -> None:
+    api = FakeGet()
+    with pytest.raises(ValueError, match="expected_repository"):
+        observe_workflow_artifacts(api, expected_repository=name, run_id=RUN)
+    assert api.calls == []

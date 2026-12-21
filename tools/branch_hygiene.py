@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import subprocess
@@ -121,6 +122,13 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _finite_json_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("JSON number is not finite")
+    return result
+
+
 def _reject_json_constant(_value: str) -> NoReturn:
     raise ValueError("non-standard JSON constant")
 
@@ -210,6 +218,7 @@ class GitHubApi:
                 payload.decode("utf-8"),
                 object_pairs_hook=_unique_json_object,
                 parse_constant=_reject_json_constant,
+                parse_float=_finite_json_float,
             )
         except (ValueError, RecursionError):
             # Never interpret a duplicate key as last-write-wins or expose

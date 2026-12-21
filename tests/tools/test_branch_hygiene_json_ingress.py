@@ -150,3 +150,47 @@ def test_unicode_escaped_duplicate_key_refuses(
     raw = b'{"name":"first","' + bytes([92]) + b'u006eame":"second"}'
     with pytest.raises(RuntimeError, match="response JSON is malformed"):
         _api(monkeypatch, raw)._request_json("GET", "branches")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"extra":1e309}',
+        b'{"extra":-1e309}',
+        b'{"extra":[{"value":9.99e999}]}',
+    ],
+)
+def test_float_overflow_response_refuses_without_payload_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes
+) -> None:
+    with pytest.raises(RuntimeError, match="response JSON is malformed") as error:
+        _api(monkeypatch, raw)._request_json("GET", "branches")
+    assert str(error.value) == "GitHub API GET branches response JSON is malformed"
+    assert error.value.__suppress_context__ is True
+
+
+def test_overflow_in_unused_branch_metadata_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = (
+        f'[{{"name":"fix/source","commit":{{"sha":"{SHA}"}},'
+        '"protected":false,"extra":1e309}]'
+    )
+    with pytest.raises(RuntimeError, match="response JSON is malformed"):
+        _api(monkeypatch, raw.encode()).branches()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b'{"extra":1.25e2}', {"extra": 125.0}),
+        (
+            b'{"extra":[-1.5e-3,1.7976931348623157e308]}',
+            {"extra": [-0.0015, 1.7976931348623157e308]},
+        ),
+    ],
+)
+def test_finite_json_float_controls(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes, expected: Any
+) -> None:
+    assert _api(monkeypatch, raw)._request_json("GET", "branches") == expected

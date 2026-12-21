@@ -14,9 +14,11 @@ import re
 from typing import Any, NamedTuple, Protocol, TypedDict
 
 from tools.github_workflow_attempts import _scalar_text, validate_workflow_state
-from tools.github_workflow_ref_guard import _valid_branch_name
+from tools.github_workflow_ref_guard import (
+    _valid_branch_name,
+    valid_repository_full_name,
+)
 
-_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PAGE_SIZE = 100
@@ -222,7 +224,7 @@ def observe_workflow_artifacts(
     observations are not atomic, do not bind artifacts to run attempts, and
     cannot authorize an expired-lease decision or repository cleanup.
     """
-    if type(expected_repository) is not str or not _REPO.fullmatch(expected_repository):
+    if not valid_repository_full_name(expected_repository):
         raise ValueError("expected_repository must be owner/name")
     run_id = _positive(run_id, "run_id")
     repo = _repo(api, expected_repository)

@@ -2328,6 +2328,7 @@ def test_issue_inventory_rejects_open_pr_number_as_issue(
         "marker_disappears",
         "marker_appears",
         "marker_repo",
+        "marker_url",
     ],
 )
 def test_issue_pr_collision_on_real_comment_routes(
@@ -2459,6 +2460,11 @@ def test_issue_pr_collision_on_real_comment_routes(
                             **pr_row,
                             "repository_url": "https://api.github.com/repos/other/repo",
                         }
+                    elif collision_kind == "marker_url":
+                        result[-1] = {
+                            **pr_row,
+                            "pull_request": {"url": f"{repo_url}/pulls/998"},
+                        }
                     elif duplicate_marker:
                         result.append(dict(pr_row))
                     elif collision_kind == "marker_disappears":
@@ -2503,6 +2509,11 @@ def test_issue_pr_collision_on_real_comment_routes(
     )
     if collision_kind == "marker_repo" and collision_at is not None:
         with pytest.raises(ValueError, match="PR marker repository identity differs"):
+            build_inventory(api, **options)
+        assert issue_reads == collision_at
+        assert comment_requests == expected_comments * (collision_at - 1)
+    elif collision_kind == "marker_url" and collision_at is not None:
+        with pytest.raises(ValueError, match="PR marker URL identity differs"):
             build_inventory(api, **options)
         assert issue_reads == collision_at
         assert comment_requests == expected_comments * (collision_at - 1)
@@ -2792,3 +2803,67 @@ def test_pr_marker_outer_repository_identity_is_required_and_case_insensitive(
         assert report["task_projection_count"] == 0
         assert report["cleanup_authorized"] is False
         assert report["task_registry_complete"] is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        False,
+        9,
+        "",
+        "https://api.github.com/repos/other/repo/pulls/999",
+        "https://api.github.com/repos/shuntatsu/trade_rl/pulls/998",
+        "https://api.github.com/repos/shuntatsu/trade_rl/pulls/0999",
+        "https://api.github.com/repos/shuntatsu/trade_rl/pulls/999/",
+        "https://api.github.com/repos/shuntatsu/trade_rl/pulls/999?x=1",
+        "https://api.github.com/repos/ſhuntatsu/trade_rl/pulls/999",
+        _ForeignPrMarkerKey(
+            "https://api.github.com/repos/shuntatsu/trade_rl/pulls/999"
+        ),
+    ],
+)
+def test_pr_marker_claimed_url_rejects_invalid_identity(url: object) -> None:
+    class BadMarker(FakeAllIssueApi):
+        def open_issues(self) -> list[dict[str, object]]:
+            return [
+                *super().open_issues(),
+                {
+                    "number": 999,
+                    "pull_request": {"url": url},
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                    "comments": 0,
+                },
+            ]
+
+        def issue_comments(self, issue_number: int) -> list[dict[str, object]]:
+            pytest.fail("invalid marker URL must be refused before comments")
+
+    with pytest.raises(ValueError, match="PR marker URL identity differs"):
+        build_inventory(BadMarker(), include_closed_issues=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [{}, {"url": "HTTPS://API.GITHUB.COM/REPOS/SHUNTATSU/TRADE_RL/PULLS/999"}],
+)
+def test_pr_marker_claimed_url_accepts_exact_ascii_or_no_claim(
+    marker: dict[str, str],
+) -> None:
+    class Marker(FakeAllIssueApi):
+        def open_issues(self) -> list[dict[str, object]]:
+            return [
+                *super().open_issues(),
+                {
+                    "number": 999,
+                    "pull_request": marker,
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                    "comments": 0,
+                },
+            ]
+
+    report = build_inventory(Marker(), include_closed_issues=True)  # type: ignore[arg-type]
+    assert report["open_issue_count"] == 1
+    assert report["task_projection_count"] == 0
+    assert report["cleanup_authorized"] is False
+    assert report["task_registry_complete"] is False

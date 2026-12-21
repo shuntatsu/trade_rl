@@ -83,6 +83,7 @@ class ScaledWire(TwoEpochWire):
         self.pr_rows = [
             {
                 "pull_request": {},
+                "repository_url": self.issue["repository_url"],
                 "state": "closed",
                 "number": 20000 + i,
                 "comments": 1 + int(i < 716),

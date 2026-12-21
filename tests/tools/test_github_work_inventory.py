@@ -1605,7 +1605,11 @@ def test_all_issue_mode_does_not_read_pr_comments_or_use_open_only_api() -> None
 
         def all_issues(self):
             return [
-                {"pull_request": {}, "number": 999},
+                {
+                    "pull_request": {},
+                    "number": 999,
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                },
                 {
                     "number": 811,
                     "id": 101,
@@ -2317,7 +2321,14 @@ def test_issue_inventory_rejects_open_pr_number_as_issue(
 @pytest.mark.parametrize("collision_at", [None, 1, 2, 3])
 @pytest.mark.parametrize(
     "collision_kind",
-    ["open_pr", "mixed", "duplicate_marker", "marker_disappears", "marker_appears"],
+    [
+        "open_pr",
+        "mixed",
+        "duplicate_marker",
+        "marker_disappears",
+        "marker_appears",
+        "marker_repo",
+    ],
 )
 def test_issue_pr_collision_on_real_comment_routes(
     monkeypatch: pytest.MonkeyPatch,
@@ -2443,7 +2454,12 @@ def test_issue_pr_collision_on_real_comment_routes(
                 assert query == expected
                 result = [*ordinary, pr_row]
                 if issue_reads == collision_at:
-                    if duplicate_marker:
+                    if collision_kind == "marker_repo":
+                        result[-1] = {
+                            **pr_row,
+                            "repository_url": "https://api.github.com/repos/other/repo",
+                        }
+                    elif duplicate_marker:
                         result.append(dict(pr_row))
                     elif collision_kind == "marker_disappears":
                         result.pop()
@@ -2485,7 +2501,12 @@ def test_issue_pr_collision_on_real_comment_routes(
         if all_visible
         else ["issues/810/comments"]
     )
-    if marker_drift and collision_at is not None:
+    if collision_kind == "marker_repo" and collision_at is not None:
+        with pytest.raises(ValueError, match="PR marker repository identity differs"):
+            build_inventory(api, **options)
+        assert issue_reads == collision_at
+        assert comment_requests == expected_comments * (collision_at - 1)
+    elif marker_drift and collision_at is not None:
         # An initial missing marker with a returned PR comment is already
         # rejected on the bulk route as unknown. Otherwise the next roster
         # observation must detect the changed marker set.
@@ -2581,6 +2602,7 @@ def test_combined_issue_roster_rejects_mixed_number_collision(
             marker = {
                 "number": 999 if self.reads != bad_read else 810,
                 "pull_request": {},
+                "repository_url": f"https://api.github.com/repos/{self.repository}",
                 "state": "open" if scope == "open" else "closed",
                 "comments": 0,
             }
@@ -2627,7 +2649,12 @@ def test_combined_roster_rejects_duplicate_pr_marker(scope: str, bad_read: int) 
         def open_issues(self) -> list[dict[str, object]]:
             self.reads += 1
             rows = super().open_issues()
-            marker = {"number": 999, "pull_request": {}, "comments": 0}
+            marker = {
+                "number": 999,
+                "pull_request": {},
+                "comments": 0,
+                "repository_url": f"https://api.github.com/repos/{self.repository}",
+            }
             return (
                 [*rows, marker, dict(marker)]
                 if self.reads == bad_read
@@ -2663,13 +2690,28 @@ def test_marker_set_readback_is_order_independent_but_not_count_only(
             self.reads += 1
             rows = super().open_issues()
             markers = [
-                {"number": 998, "pull_request": {}, "comments": 0},
-                {"number": 999, "pull_request": {}, "comments": 0},
+                {
+                    "number": 998,
+                    "pull_request": {},
+                    "comments": 0,
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                },
+                {
+                    "number": 999,
+                    "pull_request": {},
+                    "comments": 0,
+                    "repository_url": f"https://api.github.com/repos/{self.repository}",
+                },
             ]
             if self.reads == 2:
                 markers.reverse()
                 if replace_marker:
-                    markers[0] = {"number": 997, "pull_request": {}, "comments": 0}
+                    markers[0] = {
+                        "number": 997,
+                        "pull_request": {},
+                        "comments": 0,
+                        "repository_url": f"https://api.github.com/repos/{self.repository}",
+                    }
             return [*rows, *markers]
 
     api = MarkerReadback()
@@ -2686,6 +2728,66 @@ def test_marker_set_readback_is_order_independent_but_not_count_only(
     else:
         report = build_inventory(api, **options)  # type: ignore[arg-type]
         assert api.reads == 3
+        assert report["open_issue_count"] == 1
+        assert report["task_projection_count"] == 0
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False
+
+
+@pytest.mark.parametrize(
+    "repository_url",
+    [
+        None,
+        False,
+        7,
+        "",
+        "https://api.github.com/repos/shuntatsu/trade_rl/",
+        "https://api.github.com/repos/\u017fhuntatsu/trade_rl",
+        _ForeignPrMarkerKey("https://api.github.com/repos/shuntatsu/trade_rl"),
+    ],
+)
+def test_pr_marker_outer_repository_identity_rejects_invalid(
+    repository_url: object,
+) -> None:
+    class BadMarker(FakeAllIssueApi):
+        def open_issues(self) -> list[dict[str, object]]:
+            marker = {
+                "number": 999,
+                "pull_request": {},
+                "comments": 0,
+                "repository_url": repository_url,
+            }
+            return [*super().open_issues(), marker]
+
+        def issue_comments(self, issue_number: int) -> list[dict[str, object]]:
+            pytest.fail("invalid marker repository must be refused before comments")
+
+    with pytest.raises(ValueError, match="PR marker repository identity differs"):
+        build_inventory(BadMarker(), include_closed_issues=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_pr_marker_outer_repository_identity_is_required_and_case_insensitive(
+    missing: bool,
+) -> None:
+    class Marker(FakeAllIssueApi):
+        def open_issues(self) -> list[dict[str, object]]:
+            marker: dict[str, object] = {
+                "number": 999,
+                "pull_request": {},
+                "comments": 0,
+            }
+            if not missing:
+                marker["repository_url"] = (
+                    "HTTPS://API.GITHUB.COM/REPOS/SHUNTATSU/TRADE_RL"
+                )
+            return [*super().open_issues(), marker]
+
+    if missing:
+        with pytest.raises(ValueError, match="PR marker repository identity differs"):
+            build_inventory(Marker(), include_closed_issues=True)  # type: ignore[arg-type]
+    else:
+        report = build_inventory(Marker(), include_closed_issues=True)  # type: ignore[arg-type]
         assert report["open_issue_count"] == 1
         assert report["task_projection_count"] == 0
         assert report["cleanup_authorized"] is False

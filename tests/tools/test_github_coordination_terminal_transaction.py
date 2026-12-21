@@ -404,6 +404,7 @@ def test_terminal_capacity_with_server_revalidated_reads(merged_task, monkeypatc
     extra_prs = [
         {
             "pull_request": {},
+            "repository_url": wire.issue["repository_url"],
             "state": "closed",
             "number": 20000 + i,
             "comments": 1 + int(i < 716),

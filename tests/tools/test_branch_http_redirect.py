@@ -29,7 +29,7 @@ def test_api_does_not_follow_redirect(
 ) -> None:
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     observed: list[tuple[str, str | None]] = []
-    payload = b'{"default_branch":"main"}'
+    payload = b'{"default_branch":"main","full_name":"shuntatsu/trade_rl"}'
 
     class Target(BaseHTTPRequestHandler):
         def do_GET(self) -> None:

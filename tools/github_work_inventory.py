@@ -183,8 +183,8 @@ def _pull_identity(
     ):
         raise ValueError("PR base points at a different repository")
     base_name = base.get("ref")
-    if type(base_name) is not str or not base_name:
-        raise ValueError("PR base branch missing")
+    if type(base_name) is not str or not _valid_branch_name(base_name):
+        raise ValueError("PR base branch missing or malformed native ref")
     base_sha = _sha(base.get("sha"), "PR base SHA")
     head_sha = _sha(head.get("sha"), "PR head SHA")
     head_repository: str | None = None

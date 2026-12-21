@@ -2315,12 +2315,12 @@ def test_issue_inventory_rejects_open_pr_number_as_issue(
 
 @pytest.mark.parametrize("scope", ["open", "all", "bulk"])
 @pytest.mark.parametrize("collision_at", [None, 1, 2, 3])
-@pytest.mark.parametrize("mixed_roster", [False, True])
+@pytest.mark.parametrize("collision_kind", ["open_pr", "mixed", "duplicate_marker"])
 def test_issue_pr_collision_on_real_comment_routes(
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
     collision_at: int | None,
-    mixed_roster: bool,
+    collision_kind: str,
 ) -> None:
     import io
     import json
@@ -2333,6 +2333,8 @@ def test_issue_pr_collision_on_real_comment_routes(
     comment_requests: list[str] = []
     issue_reads = 0
     all_visible = scope != "open"
+    mixed_roster = collision_kind != "open_pr"
+    duplicate_marker = collision_kind == "duplicate_marker"
 
     def issue_row(
         number: int, *, state: str = "open", count: int = 0
@@ -2437,7 +2439,9 @@ def test_issue_pr_collision_on_real_comment_routes(
                 assert query == expected
                 result = [*ordinary, pr_row]
                 if issue_reads == collision_at:
-                    if mixed_roster:
+                    if duplicate_marker:
+                        result.append(dict(pr_row))
+                    elif mixed_roster:
                         result.append(conflicting_issue)
                     else:
                         result[-1] = conflicting_issue
@@ -2472,7 +2476,9 @@ def test_issue_pr_collision_on_real_comment_routes(
         with pytest.raises(
             RuntimeError,
             match=(
-                "Issue/PR number collision in Issue roster"
+                "duplicate PR marker number in Issue roster"
+                if duplicate_marker
+                else "Issue/PR number collision in Issue roster"
                 if mixed_roster
                 else "Issue number conflicts with open PR: #999"
             ),
@@ -2484,7 +2490,9 @@ def test_issue_pr_collision_on_real_comment_routes(
         with pytest.raises(
             RuntimeError,
             match=(
-                "Issue/PR number collision in Issue roster"
+                "duplicate PR marker number in Issue roster"
+                if duplicate_marker
+                else "Issue/PR number collision in Issue roster"
                 if mixed_roster
                 else "open Issue roster or metadata changed during inventory"
             ),
@@ -2570,3 +2578,40 @@ def test_combined_issue_roster_rejects_invalid_marker_number(number: object) -> 
 
     with pytest.raises(ValueError, match="Issue number must be a positive integer"):
         build_inventory(BadMarker())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("bad_read", [1, 2, 3])
+def test_combined_roster_rejects_duplicate_pr_marker(scope: str, bad_read: int) -> None:
+    class DuplicateMarker(FakeAllIssueApi):
+        reads = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.comment_requests: list[int] = []
+
+        def open_issues(self) -> list[dict[str, object]]:
+            self.reads += 1
+            rows = super().open_issues()
+            marker = {"number": 999, "pull_request": {}, "comments": 0}
+            return (
+                [*rows, marker, dict(marker)]
+                if self.reads == bad_read
+                else [*rows, marker]
+            )
+
+        def issue_comments(self, issue_number: int) -> list[dict[str, object]]:
+            self.comment_requests.append(issue_number)
+            return super().issue_comments(issue_number)
+
+    api = DuplicateMarker()
+    with pytest.raises(
+        RuntimeError, match="duplicate PR marker number in Issue roster"
+    ):
+        build_inventory(
+            api,  # type: ignore[arg-type]
+            include_closed_issues=scope != "open",
+            bulk_comments=scope == "bulk",
+        )
+    assert api.reads == bad_read
+    assert api.comment_requests == [810] * (bad_read - 1)

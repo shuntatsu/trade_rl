@@ -13,6 +13,7 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -1110,6 +1111,23 @@ class _WriterApi(_ProductionRolloverReadApi):
             return cid
 
 
+def _historical_pr_timestamp(value: object, name: str) -> str:
+    """Validate canonical GitHub REST UTC seconds without changing evidence bytes."""
+    if (
+        type(value) is not str
+        or re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value
+        )
+        is None
+    ):
+        raise ValueError(f"{name} must be exact UTC seconds")
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        raise ValueError(f"{name} must be exact UTC seconds") from None
+    return value
+
+
 def _visible_pr_history(
     api: GitObjectReadApi, branches: tuple[str, ...]
 ) -> list[dict[str, Any]]:
@@ -1185,12 +1203,14 @@ def _visible_pr_history(
                             raise ValueError(
                                 "open affected historical PR requires HOLD"
                             )
-                        closed = _text(row.get("closed_at"), "PR closed_at")
+                        closed = _historical_pr_timestamp(
+                            row.get("closed_at"), "PR closed_at"
+                        )
                         if "merged_at" not in row:
                             raise ValueError("historical PR merged_at missing")
                         merged = row["merged_at"]
                         if merged is not None:
-                            _text(merged, "PR merged_at")
+                            merged = _historical_pr_timestamp(merged, "PR merged_at")
                         entry = {
                             "number": number,
                             "id": _positive(row.get("id"), "historical PR id"),
@@ -1202,7 +1222,9 @@ def _visible_pr_history(
                             "base_sha": base_sha,
                             "closed_at": closed,
                             "merged_at": merged,
-                            "updated_at": _text(row.get("updated_at"), "PR updated_at"),
+                            "updated_at": _historical_pr_timestamp(
+                                row.get("updated_at"), "PR updated_at"
+                            ),
                         }
                         if number in seen and seen[number] != entry:
                             raise ValueError("historical PR observation drift")

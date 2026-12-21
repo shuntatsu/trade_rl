@@ -161,3 +161,63 @@ def test_base_filtered_history_validates_each_side_on_both_scans(
         _visible_pr_history(reader, (_BRANCH,))
     assert len(reader.calls) == 2 * scan
     assert reader.calls[-1]["base"] == _BRANCH
+
+
+class _TimestampReader(_HistoryReader):
+    def __init__(self, field, first, second, *, scope):
+        bases = ("main", "main") if scope == "head" else (_BRANCH, _BRANCH)
+        super().__init__(*bases, scope=scope)
+        self.field = field
+        self.values = iter((first, second))
+
+    def _request_json(self, method, path, *, query):
+        rows = super()._request_json(method, path, query=query)
+        for row in rows:
+            row[self.field] = next(self.values)
+        return rows
+
+
+@pytest.mark.parametrize("scope", ["head", "base"])
+@pytest.mark.parametrize("scan", [1, 2])
+@pytest.mark.parametrize("field", ["closed_at", "merged_at", "updated_at"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not-a-time",
+        "2026-02-30T00:00:00Z",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01T00:00:00+00:00",
+        "2026-12-01T00:00:00.000Z",
+        "2026-12-01 00:00:00Z",
+        "2026-12-01T00:00:00Z\n",
+        "２０２６-12-01T00:00:00Z",
+        "0000-01-01T00:00:00Z",
+    ],
+)
+def test_history_rejects_noncanonical_pr_timestamp(scope, scan, field, bad):
+    good = "2026-12-01T00:00:00Z"
+    # Both observations can agree on the same malformed value. On the second
+    # scan, reject at ingestion rather than rely on generic drift detection.
+    first = bad if scan == 1 else good
+    reader = _TimestampReader(field, first, bad, scope=scope)
+    with pytest.raises(ValueError, match=rf"PR {field}.*UTC seconds"):
+        _visible_pr_history(reader, (_BRANCH,))
+    assert len(reader.calls) == 2 * scan - (scope == "head")
+
+
+@pytest.mark.parametrize("scope", ["head", "base"])
+@pytest.mark.parametrize("field", ["closed_at", "merged_at", "updated_at"])
+def test_history_preserves_canonical_pr_timestamp_bytes(scope, field):
+    value = "2024-02-29T23:59:59Z"
+    reader = _TimestampReader(field, value, value, scope=scope)
+    rows = _visible_pr_history(reader, (_BRANCH,))
+    assert len(rows) == 1 and rows[0][field] == value
+    assert len(reader.calls) == 4
+
+
+@pytest.mark.parametrize("scope", ["head", "base"])
+def test_history_preserves_explicit_unmerged_null(scope):
+    reader = _TimestampReader("merged_at", None, None, scope=scope)
+    rows = _visible_pr_history(reader, (_BRANCH,))
+    assert len(rows) == 1 and rows[0]["merged_at"] is None
+    assert len(reader.calls) == 4

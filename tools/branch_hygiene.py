@@ -83,6 +83,30 @@ def _validate_merge_timestamp(value: object) -> None:
         raise RuntimeError("merged pull request timestamp is malformed") from exc
 
 
+def _closed_pr_repository_names(
+    head: dict[str, Any], base: dict[str, Any]
+) -> tuple[str | None, str]:
+    """Validate repository identities before filtering closed PR scope."""
+    base_repo = base.get("repo")
+    if not isinstance(base_repo, dict):
+        raise RuntimeError("closed pull request base repository is malformed")
+    base_name = base_repo.get("full_name")
+    if not valid_repository_full_name(base_name):
+        raise RuntimeError("closed pull request base repository name is malformed")
+    if "repo" not in head:
+        raise RuntimeError("closed pull request head repository is missing")
+    head_repo = head["repo"]
+    if head_repo is None:
+        # Explicit null represents a deleted source repository.
+        return None, base_name
+    if not isinstance(head_repo, dict):
+        raise RuntimeError("closed pull request head repository is malformed")
+    head_name = head_repo.get("full_name")
+    if not valid_repository_full_name(head_name):
+        raise RuntimeError("closed pull request head repository name is malformed")
+    return head_name, base_name
+
+
 class _WorkflowRosterChanged(RuntimeError):
     """A paginated workflow-status roster was inconsistent during observation."""
 
@@ -348,27 +372,20 @@ class GitHubApi:
             base = item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
                 raise RuntimeError("merged PR head/base is malformed")
-            base_repo = base.get("repo")
-            if not isinstance(base_repo, dict):
-                raise RuntimeError("merged PR base repository is missing")
-            if base_repo.get("full_name") != self._repository or (
-                not include_nested and base.get("ref") != "main"
-            ):
+            head_repository, base_repository = _closed_pr_repository_names(head, base)
+            if base_repository != self._repository:
                 continue
-            head_repo = head.get("repo")
-            if head_repo is None:
-                # Deleted heads cannot match a currently existing source ref.
+            if not _valid_branch_name(base.get("ref")):
+                raise RuntimeError("merged PR base ref is malformed")
+            if not include_nested and base.get("ref") != "main":
                 continue
-            if not isinstance(head_repo, dict):
-                raise RuntimeError("merged PR head repository is malformed")
-            if head_repo.get("full_name") != self._repository:
+            if head_repository != self._repository:
                 continue
             name, sha = head.get("ref"), head.get("sha")
             if (
                 not isinstance(name, str)
-                or not name
-                or not isinstance(sha, str)
-                or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                or not _valid_branch_name(name)
+                or not _is_nonzero_oid(sha)
             ):
                 raise RuntimeError("merged PR source ref is malformed")
             result.append(MergedPullRequestSource(name, sha))
@@ -409,23 +426,22 @@ class GitHubApi:
             head, base = item.get("head"), item.get("base")
             if not isinstance(head, dict) or not isinstance(base, dict):
                 raise RuntimeError("closed pull request refs are malformed")
-            head_repo, base_repo = head.get("repo"), base.get("repo")
-            if head_repo is None:
-                continue
-            if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
-                raise RuntimeError("closed pull request repository is malformed")
+            head_repository, base_repository = _closed_pr_repository_names(head, base)
+            base_name = base.get("ref")
+            if base_repository == self._repository and not _valid_branch_name(
+                base_name
+            ):
+                raise RuntimeError("closed local PR base ref is malformed")
             if (
-                head_repo.get("full_name") != self._repository
-                or base_repo.get("full_name") != self._repository
+                head_repository != self._repository
+                or base_repository != self._repository
             ):
                 continue
-            name, sha, base_name = head.get("ref"), head.get("sha"), base.get("ref")
+            name, sha = head.get("ref"), head.get("sha")
             if (
                 not isinstance(name, str)
-                or not name
+                or not _valid_branch_name(name)
                 or not _is_nonzero_oid(sha)
-                or not isinstance(base_name, str)
-                or not base_name
             ):
                 raise RuntimeError("closed local PR source ref is malformed")
             if merged_at is not None and base_name == "main":

@@ -2083,3 +2083,83 @@ def test_live_adapter_refuses_crosswired_repository_metadata(
         assert report["cleanup_authorized"] is False
         assert report["task_registry_complete"] is False
         assert report["task_projection_trusted"] is False
+
+
+@pytest.mark.parametrize("include_closed", [False, True])
+@pytest.mark.parametrize("bad_read", [1, 2, 3])
+@pytest.mark.parametrize("marker", [None, False, 7, "pr", [], {"url": "fixture"}])
+def test_issue_roster_pr_marker_requires_object_on_each_wire_read(
+    monkeypatch: pytest.MonkeyPatch,
+    include_closed: bool,
+    bad_read: int,
+    marker: object,
+) -> None:
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    reads = 0
+    comment_reads = 0
+    issue = {
+        "number": 810,
+        "id": 101,
+        "node_id": "I_TEST_810",
+        "repository_url": f"https://api.github.com/repos/{api.repository}",
+        "state": "closed" if include_closed else "open",
+        "comments": 0,
+        "updated_at": "2026-11-04T00:00:00Z",
+    }
+
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            nonlocal reads, comment_reads
+            assert request.get_method() == "GET"
+            url = urllib.parse.urlsplit(request.full_url)
+            suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
+            if not suffix:
+                result = {"full_name": api.repository, "default_branch": "main"}
+            elif suffix == "branches":
+                result = [
+                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False}
+                ]
+            elif suffix == "pulls":
+                result = []
+            elif suffix == "issues":
+                reads += 1
+                assert urllib.parse.parse_qs(url.query)["state"] == [
+                    "all" if include_closed else "open"
+                ]
+                result = [
+                    issue,
+                    {
+                        "number": 999,
+                        "pull_request": marker if reads == bad_read else {},
+                    },
+                ]
+            elif suffix == "issues/810/comments":
+                comment_reads += 1
+                result = []
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    if type(marker) is dict:
+        report = build_inventory(api, include_closed_issues=include_closed)
+        assert reads == 3 and comment_reads == 2
+        assert report["open_issue_count"] == int(not include_closed)
+        if include_closed:
+            assert report["closed_issue_count"] == 1
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False
+        assert report["task_projection_trusted"] is False
+    else:
+        with pytest.raises(
+            ValueError,
+            match="^Issue pull_request marker must be a native object with native string keys$",
+        ):
+            build_inventory(api, include_closed_issues=include_closed)
+        assert reads == bad_read
+        assert comment_reads == bad_read - 1

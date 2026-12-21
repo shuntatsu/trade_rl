@@ -48,6 +48,14 @@ def _scalar_text(value: Any) -> TypeGuard[str]:
     )
 
 
+def _is_pull_request_issue(issue: dict[str, Any]) -> bool:
+    """Exclude PR projections only when the REST marker is a native object."""
+    if "pull_request" not in issue:
+        return False
+    _mapping(issue["pull_request"], "Issue pull_request marker")
+    return True
+
+
 def _issue_identity(
     value: Any, repository: str, *, include_closed_issues: bool = False
 ) -> tuple[int, int, str, str, int, str]:
@@ -566,7 +574,7 @@ def build_inventory(
     roster = issue_roster()
     for item in roster:
         issue = _mapping(item, "open Issue")
-        if "pull_request" in issue:
+        if _is_pull_request_issue(issue):
             continue
         issue_identity = _issue_identity(
             issue, repository, include_closed_issues=include_closed_issues
@@ -651,7 +659,7 @@ def build_inventory(
                 issue, repository, include_closed_issues=include_closed_issues
             )
             for issue in (_mapping(item, "Issue") for item in issue_roster())
-            if "pull_request" not in issue
+            if not _is_pull_request_issue(issue)
         ]
         if len(rows) != len(set(row[0] for row in rows)):
             raise RuntimeError("duplicate open Issue number during readback")

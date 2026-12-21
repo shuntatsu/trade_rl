@@ -163,6 +163,13 @@ def test_base_filtered_history_validates_each_side_on_both_scans(
     assert reader.calls[-1]["base"] == _BRANCH
 
 
+_MISSING_TIMESTAMP = object()
+
+
+class _ForeignTimestamp(str):
+    pass
+
+
 class _TimestampReader(_HistoryReader):
     def __init__(self, field, first, second, *, scope):
         bases = ("main", "main") if scope == "head" else (_BRANCH, _BRANCH)
@@ -173,7 +180,11 @@ class _TimestampReader(_HistoryReader):
     def _request_json(self, method, path, *, query):
         rows = super()._request_json(method, path, query=query)
         for row in rows:
-            row[self.field] = next(self.values)
+            value = next(self.values)
+            if value is _MISSING_TIMESTAMP:
+                del row[self.field]
+            else:
+                row[self.field] = value
         return rows
 
 
@@ -192,12 +203,19 @@ class _TimestampReader(_HistoryReader):
         "2026-12-01T00:00:00Z\n",
         "２０２６-12-01T00:00:00Z",
         "0000-01-01T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-31T23:59:60Z",
+        "",
+        1,
+        False,
+        _ForeignTimestamp("2026-12-01T00:00:00Z"),
     ],
 )
 def test_history_rejects_noncanonical_pr_timestamp(scope, scan, field, bad):
     good = "2026-12-01T00:00:00Z"
-    # Both observations can agree on the same malformed value. On the second
-    # scan, reject at ingestion rather than rely on generic drift detection.
+    # A malformed first observation must fail even when the second agrees.
+    # A malformed second observation must fail at ingestion, not generic drift.
     first = bad if scan == 1 else good
     reader = _TimestampReader(field, first, bad, scope=scope)
     with pytest.raises(ValueError, match=rf"PR {field}.*UTC seconds"):
@@ -212,6 +230,7 @@ def test_history_preserves_canonical_pr_timestamp_bytes(scope, field):
     reader = _TimestampReader(field, value, value, scope=scope)
     rows = _visible_pr_history(reader, (_BRANCH,))
     assert len(rows) == 1 and rows[0][field] == value
+    assert type(rows[0][field]) is str
     assert len(reader.calls) == 4
 
 
@@ -221,3 +240,25 @@ def test_history_preserves_explicit_unmerged_null(scope):
     rows = _visible_pr_history(reader, (_BRANCH,))
     assert len(rows) == 1 and rows[0]["merged_at"] is None
     assert len(reader.calls) == 4
+
+
+@pytest.mark.parametrize("scope", ["head", "base"])
+@pytest.mark.parametrize("scan", [1, 2])
+@pytest.mark.parametrize("field", ["closed_at", "updated_at"])
+@pytest.mark.parametrize("bad", [None, _MISSING_TIMESTAMP], ids=["null", "missing"])
+def test_history_rejects_null_or_missing_required_timestamp(scope, scan, field, bad):
+    first = bad if scan == 1 else "2026-12-01T00:00:00Z"
+    reader = _TimestampReader(field, first, bad, scope=scope)
+    with pytest.raises(ValueError, match=rf"PR {field}.*UTC seconds"):
+        _visible_pr_history(reader, (_BRANCH,))
+    assert len(reader.calls) == 2 * scan - (scope == "head")
+
+
+@pytest.mark.parametrize("scope", ["head", "base"])
+@pytest.mark.parametrize("scan", [1, 2])
+def test_history_rejects_missing_merged_at(scope, scan):
+    first = _MISSING_TIMESTAMP if scan == 1 else None
+    reader = _TimestampReader("merged_at", first, _MISSING_TIMESTAMP, scope=scope)
+    with pytest.raises(ValueError, match="historical PR merged_at missing"):
+        _visible_pr_history(reader, (_BRANCH,))
+    assert len(reader.calls) == 2 * scan - (scope == "head")

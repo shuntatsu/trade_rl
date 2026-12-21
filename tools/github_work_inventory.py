@@ -566,7 +566,7 @@ def build_inventory(
     closed_issues = 0
     task_projections: list[dict[str, Any]] = []
 
-    def issue_roster() -> list[Any]:
+    def issue_roster() -> tuple[list[Any], set[int]]:
         rows = _native_rows(
             api.all_issues() if include_closed_issues else api.open_issues(),
             "all visible Issue roster"
@@ -588,14 +588,14 @@ def build_inventory(
             if marker and number in marker_numbers:
                 raise RuntimeError("duplicate PR marker number in Issue roster")
             (marker_numbers if marker else issue_numbers).add(number)
-        return rows
+        return rows, marker_numbers
 
     issue_identities: dict[int, tuple[int, int, str, str, int, str]] = {}
     issue_comments: dict[int, tuple[tuple[int, int, str, str], ...]] = {}
     seen_issue_ids: set[int] = set()
     seen_issue_node_ids: set[str] = set()
     seen_comment_ids: set[int] = set()
-    roster = issue_roster()
+    roster, expected_marker_numbers = issue_roster()
     for item in roster:
         issue = _mapping(item, "open Issue")
         if _is_pull_request_issue(issue):
@@ -679,28 +679,30 @@ def build_inventory(
     check_pull_roster()
     expected_issues = sorted(issue_identities.values())
 
-    def reread_issue_identities() -> list[tuple[int, int, str, str, int, str]]:
+    def check_issue_roster() -> None:
+        roster, marker_numbers = issue_roster()
         rows = [
             _issue_identity(
                 issue, repository, include_closed_issues=include_closed_issues
             )
-            for issue in (_mapping(item, "Issue") for item in issue_roster())
+            for issue in (_mapping(item, "Issue") for item in roster)
             if not _is_pull_request_issue(issue)
         ]
         if len(rows) != len(set(row[0] for row in rows)):
             raise RuntimeError("duplicate open Issue number during readback")
-        return sorted(rows)
+        if sorted(rows) != expected_issues:
+            raise RuntimeError("open Issue roster or metadata changed during inventory")
+        if marker_numbers != expected_marker_numbers:
+            raise RuntimeError("PR marker roster changed during inventory")
 
-    if reread_issue_identities() != expected_issues:
-        raise RuntimeError("open Issue roster or metadata changed during inventory")
+    check_issue_roster()
     second_comments = read_comments()
     for issue_number, first in sorted(issue_comments.items()):
         if first != second_comments[issue_number]:
             raise RuntimeError(
                 f"Issue #{issue_number} comments changed during inventory"
             )
-    if reread_issue_identities() != expected_issues:
-        raise RuntimeError("open Issue roster or metadata changed during inventory")
+    check_issue_roster()
     if tuple(sorted(_branch_snapshot(api.branches()), key=lambda b: b.name)) != tuple(
         sorted(branches, key=lambda b: b.name)
     ):

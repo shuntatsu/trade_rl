@@ -2231,3 +2231,83 @@ def test_inventory_scope_flags_reject_nonbool_before_transport(
     ):
         build_inventory(api, **{option: invalid})  # type: ignore[arg-type]
     assert calls == []
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("collision", [False, True])
+def test_issue_inventory_rejects_open_pr_number_as_issue(
+    monkeypatch: pytest.MonkeyPatch, scope: str, collision: bool
+) -> None:
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    comments: list[str] = []
+    repo_url = f"https://api.github.com/repos/{api.repository}"
+    issue = {
+        "number": 810,
+        "id": 101,
+        "node_id": "I_TEST_810",
+        "repository_url": repo_url,
+        "state": "open",
+        "comments": 0,
+        "updated_at": "2026-11-04T00:00:00Z",
+    }
+    pr = {
+        "number": 999,
+        "state": "open",
+        "head": {
+            "ref": "feature/fork",
+            "sha": "b" * 40,
+            "repo": {"full_name": "owner/fork"},
+        },
+        "base": {
+            "ref": "main",
+            "sha": "a" * 40,
+            "repo": {"full_name": api.repository},
+        },
+    }
+    pr_issue = {**issue, "number": 999, "id": 102, "node_id": "PR_TEST_999"}
+    if not collision:
+        pr_issue["pull_request"] = {"url": f"{repo_url}/pulls/999"}
+
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            assert request.get_method() == "GET"
+            url = urllib.parse.urlsplit(request.full_url)
+            suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
+            if not suffix:
+                result = {"full_name": api.repository, "default_branch": "main"}
+            elif suffix == "branches":
+                result = [
+                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False}
+                ]
+            elif suffix == "pulls":
+                result = [pr]
+            elif suffix == "issues":
+                result = [issue, pr_issue]
+            elif suffix.endswith("/comments"):
+                comments.append(suffix)
+                result = []
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    options = {
+        "include_closed_issues": scope != "open",
+        "bulk_comments": scope == "bulk",
+    }
+    if collision:
+        with pytest.raises(RuntimeError, match="Issue number conflicts with open PR"):
+            build_inventory(api, **options)
+        assert comments == []
+    else:
+        report = build_inventory(api, **options)
+        assert report["open_issue_count"] == report["open_pr_count"] == 1
+        assert comments == ["issues/810/comments"] * 2
+        assert report["cleanup_authorized"] is False
+        assert report["task_projection_trusted"] is False
+        assert report["task_registry_complete"] is False

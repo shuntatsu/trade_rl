@@ -588,6 +588,8 @@ def build_inventory(
             issue, repository, include_closed_issues=include_closed_issues
         )
         issue_number = issue_identity[0]
+        if issue_number in seen_pr_numbers:
+            raise RuntimeError(f"Issue number conflicts with open PR: #{issue_number}")
         if issue_number in issue_identities:
             raise RuntimeError(f"duplicate open Issue number: {issue_number}")
         if (

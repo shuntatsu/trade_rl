@@ -14,7 +14,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence, TypeGuard
+from typing import Any, Iterable, NoReturn, Sequence, TypeGuard
 
 from tools.github_workflow_ref_guard import (
     _valid_branch_name,
@@ -111,6 +111,20 @@ class _WorkflowRosterChanged(RuntimeError):
     """A paginated workflow-status roster was inconsistent during observation."""
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous object members at every JSON nesting level."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object member")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> NoReturn:
+    raise ValueError("non-standard JSON constant")
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never forward a GitHub API credential to a redirected destination."""
 
@@ -191,7 +205,18 @@ class GitHubApi:
             ) from None
         if not payload:
             return None
-        return json.loads(payload.decode("utf-8"))
+        try:
+            return json.loads(
+                payload.decode("utf-8"),
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (ValueError, RecursionError):
+            # Never interpret a duplicate key as last-write-wins or expose
+            # untrusted payload bytes in error diagnostics.
+            raise RuntimeError(
+                f"GitHub API {method} {suffix} response JSON is malformed"
+            ) from None
 
     def _list_pages(self, suffix: str, *, state: str | None = None) -> list[Any]:
         items: list[Any] = []

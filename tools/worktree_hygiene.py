@@ -9,7 +9,7 @@ The tool never forces a removal, never deletes remote branches and never
 touches the stash.  Missing worktree registrations and their detached HEAD
 metadata are kept; the tool never runs repository-wide worktree pruning.
 Local branches are deleted only with
-``--delete-local-branches`` and only via ``git branch -d``.
+``--delete-local-branches`` and only via ``git branch -d`` after re-reading the planned branch tip.
 
 Failure behaviour: any uncertainty *before* removal starts (``gh`` failure,
 unreadable ``origin/main``, git errors) exits 2 and nothing is removed.  A
@@ -748,9 +748,20 @@ def leftover_probes(
     return sorted(found)
 
 
-def _delete_branch(repo_root: Path, branch: str) -> str:
+def _delete_branch(repo_root: Path, branch: str, expected_head: str | None) -> str:
     if branch in PROTECTED_BRANCHES:
         return f"skipped: protected branch {branch}"
+    if expected_head is None or not _SHA.fullmatch(expected_head):
+        return f"skipped: unknown planned tip for {branch}"
+    try:
+        tip = _git(repo_root, "rev-parse", "--verify", f"refs/heads/{branch}")
+    except WorktreeHygieneError:
+        return f"skipped: cannot read current tip of {branch}"
+    if tip.returncode != 0 or not _SHA.fullmatch(tip.stdout.strip()):
+        return f"skipped: cannot read current tip of {branch}"
+    if tip.stdout.strip() != expected_head:
+        return f"skipped: tip changed for {branch}"
+    # Preserve native merged/checked-out safeguards; this is not an atomic CAS.
     process = _git(repo_root, "branch", "-d", "--", branch)
     if process.returncode == 0:
         return f"deleted {branch}"
@@ -784,7 +795,7 @@ def _remove_one(
         )
     branch_result = None
     if delete_local_branches and worktree.branch is not None:
-        branch_result = _delete_branch(repo_root, worktree.branch)
+        branch_result = _delete_branch(repo_root, worktree.branch, worktree.head)
     return ApplyResult(worktree.path, "removed", "removed", "", branch_result)
 
 

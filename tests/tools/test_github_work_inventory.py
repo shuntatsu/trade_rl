@@ -2231,3 +2231,271 @@ def test_inventory_scope_flags_reject_nonbool_before_transport(
     ):
         build_inventory(api, **{option: invalid})  # type: ignore[arg-type]
     assert calls == []
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("collision", [False, True])
+def test_issue_inventory_rejects_open_pr_number_as_issue(
+    monkeypatch: pytest.MonkeyPatch, scope: str, collision: bool
+) -> None:
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    comments: list[str] = []
+    repo_url = f"https://api.github.com/repos/{api.repository}"
+    issue = {
+        "number": 810,
+        "id": 101,
+        "node_id": "I_TEST_810",
+        "repository_url": repo_url,
+        "state": "open",
+        "comments": 0,
+        "updated_at": "2026-11-04T00:00:00Z",
+    }
+    pr = {
+        "number": 999,
+        "state": "open",
+        "head": {
+            "ref": "feature/fork",
+            "sha": "b" * 40,
+            "repo": {"full_name": "owner/fork"},
+        },
+        "base": {
+            "ref": "main",
+            "sha": "a" * 40,
+            "repo": {"full_name": api.repository},
+        },
+    }
+    pr_issue = {**issue, "number": 999, "id": 102, "node_id": "PR_TEST_999"}
+    if not collision:
+        pr_issue["pull_request"] = {"url": f"{repo_url}/pulls/999"}
+
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            assert request.get_method() == "GET"
+            url = urllib.parse.urlsplit(request.full_url)
+            suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
+            if not suffix:
+                result = {"full_name": api.repository, "default_branch": "main"}
+            elif suffix == "branches":
+                result = [
+                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False}
+                ]
+            elif suffix == "pulls":
+                result = [pr]
+            elif suffix == "issues":
+                result = [issue, pr_issue]
+            elif suffix.endswith("/comments"):
+                comments.append(suffix)
+                result = []
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    options = {
+        "include_closed_issues": scope != "open",
+        "bulk_comments": scope == "bulk",
+    }
+    if collision:
+        with pytest.raises(RuntimeError, match="Issue number conflicts with open PR"):
+            build_inventory(api, **options)
+        assert comments == []
+    else:
+        report = build_inventory(api, **options)
+        assert report["open_issue_count"] == report["open_pr_count"] == 1
+        assert comments == ["issues/810/comments"] * 2
+        assert report["cleanup_authorized"] is False
+        assert report["task_projection_trusted"] is False
+        assert report["task_registry_complete"] is False
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("collision_at", [None, 1, 2, 3])
+def test_issue_pr_collision_on_real_comment_routes(
+    monkeypatch: pytest.MonkeyPatch, scope: str, collision_at: int | None
+) -> None:
+    import io
+    import json
+    import urllib.parse
+    import urllib.request
+    from dataclasses import replace
+
+    api = GitHubWorkApi(repository="shuntatsu/trade_rl", token="fixture-only")
+    repo_url = f"https://api.github.com/repos/{api.repository}"
+    comment_requests: list[str] = []
+    issue_reads = 0
+    all_visible = scope != "open"
+
+    def issue_row(
+        number: int, *, state: str = "open", count: int = 0
+    ) -> dict[str, object]:
+        return {
+            "number": number,
+            "id": 10000 + number,
+            "node_id": f"I_TEST_{number}",
+            "repository_url": repo_url,
+            "state": state,
+            "comments": count,
+            "updated_at": "2026-11-04T00:00:00Z",
+        }
+
+    ordinary = [issue_row(810, count=1)]
+    if all_visible:
+        ordinary.append(issue_row(811, state="closed", count=1))
+    if scope == "bulk":
+        # Force the actual repository-wide route, not the small-roster fallback.
+        ordinary.extend(issue_row(number) for number in range(820, 852))
+    pr_row = {
+        **issue_row(999, count=1),
+        "pull_request": {"url": f"{repo_url}/pulls/999"},
+    }
+    conflicting_issue = issue_row(
+        999, state="closed" if all_visible else "open", count=1
+    )
+    pr = {
+        "number": 999,
+        "state": "open",
+        "head": {
+            "ref": "feature/fork",
+            "sha": "b" * 40,
+            "repo": {"full_name": "owner/fork"},
+        },
+        "base": {"ref": "main", "sha": "a" * 40, "repo": {"full_name": api.repository}},
+    }
+    issue_status = replace(
+        _closed_projection(),
+        task_id="T810-01",
+        lease_branch=lease_branch_name("T810-01", 2, "agent-a"),
+    )
+    pr_status = replace(
+        _closed_projection(),
+        task_id="T999-01",
+        lease_branch=lease_branch_name("T999-01", 2, "agent-a"),
+    )
+    by_number = {
+        810: [
+            _ordinary_comment(
+                comment_id=901,
+                issue_number=810,
+                body=render_status_comment(issue_status),
+            )
+        ],
+        811: [_ordinary_comment(comment_id=902, issue_number=811)],
+        # A valid Task payload on a PR must never be treated as an Issue projection.
+        999: [
+            _ordinary_comment(
+                comment_id=903, issue_number=999, body=render_status_comment(pr_status)
+            )
+        ],
+    }
+
+    class Wire:
+        def open(self, request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+            nonlocal issue_reads
+            assert request.get_method() == "GET"
+            url = urllib.parse.urlsplit(request.full_url)
+            suffix = url.path.removeprefix(f"/repos/{api.repository}").lstrip("/")
+            query = urllib.parse.parse_qs(url.query)
+            if not suffix:
+                result = {"full_name": api.repository, "default_branch": "main"}
+            elif suffix == "branches":
+                result = [
+                    {"name": "main", "commit": {"sha": "a" * 40}, "protected": False},
+                    {
+                        "name": issue_status.lease_branch,
+                        "commit": {"sha": "f" * 40},
+                        "protected": False,
+                    },
+                    {
+                        "name": pr_status.lease_branch,
+                        "commit": {"sha": "f" * 40},
+                        "protected": False,
+                    },
+                ]
+            elif suffix == "pulls":
+                assert query == {"state": ["open"], "per_page": ["100"], "page": ["1"]}
+                result = [pr]
+            elif suffix == "issues":
+                issue_reads += 1
+                expected = {
+                    "state": ["all" if all_visible else "open"],
+                    "per_page": ["100"],
+                    "page": ["1"],
+                }
+                if all_visible:
+                    expected.update(sort=["created"], direction=["asc"])
+                assert query == expected
+                result = [
+                    *ordinary,
+                    conflicting_issue if issue_reads == collision_at else pr_row,
+                ]
+            elif suffix == "issues/comments":
+                assert scope == "bulk"
+                assert query == {
+                    "sort": ["created"],
+                    "direction": ["asc"],
+                    "per_page": ["100"],
+                    "page": ["1"],
+                }
+                comment_requests.append(suffix)
+                result = [comment for rows in by_number.values() for comment in rows]
+            elif suffix.startswith("issues/") and suffix.endswith("/comments"):
+                assert query == {"per_page": ["100"], "page": ["1"]}
+                comment_requests.append(suffix)
+                result = by_number.get(int(suffix.split("/")[1]), [])
+            else:
+                pytest.fail(f"unexpected synthetic HTTP request: {suffix}")
+            return io.BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: Wire())
+    options = {"include_closed_issues": all_visible, "bulk_comments": scope == "bulk"}
+    expected_comments = (
+        ["issues/comments"]
+        if scope == "bulk"
+        else ["issues/810/comments", "issues/811/comments"]
+        if all_visible
+        else ["issues/810/comments"]
+    )
+    if collision_at == 1:
+        with pytest.raises(
+            RuntimeError, match="Issue number conflicts with open PR: #999"
+        ):
+            build_inventory(api, **options)
+        assert issue_reads == 1
+        assert comment_requests == []
+    elif collision_at is not None:
+        with pytest.raises(
+            RuntimeError, match="open Issue roster or metadata changed during inventory"
+        ):
+            build_inventory(api, **options)
+        assert issue_reads == collision_at
+        assert comment_requests == expected_comments * (collision_at - 1)
+    else:
+        report = build_inventory(api, **options)
+        assert issue_reads == 3
+        assert comment_requests == expected_comments * 2
+        assert report["open_issue_count"] == 1 + (32 if scope == "bulk" else 0)
+        assert report["open_pr_count"] == 1
+        assert report["task_projection_count"] == 1
+        reasons = {row["name"]: row["reason"] for row in report["branches"]}
+        assert reasons[issue_status.lease_branch] == "unverified_task_comment"
+        assert reasons[pr_status.lease_branch] == "unclassified"
+        if all_visible:
+            assert report["closed_issue_count"] == 1
+            assert report["task_projections"] == [
+                {
+                    "issue_number": 810,
+                    "issue_node_id": "I_TEST_810",
+                    "issue_state": "open",
+                    "comment_id": 901,
+                    "publisher_user_id": 77,
+                    "status": issue_status.canonical_payload(),
+                }
+            ]
+        assert report["cleanup_authorized"] is False
+        assert report["task_projection_trusted"] is False
+        assert report["task_registry_complete"] is False

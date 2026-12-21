@@ -2315,7 +2315,10 @@ def test_issue_inventory_rejects_open_pr_number_as_issue(
 
 @pytest.mark.parametrize("scope", ["open", "all", "bulk"])
 @pytest.mark.parametrize("collision_at", [None, 1, 2, 3])
-@pytest.mark.parametrize("collision_kind", ["open_pr", "mixed", "duplicate_marker"])
+@pytest.mark.parametrize(
+    "collision_kind",
+    ["open_pr", "mixed", "duplicate_marker", "marker_disappears", "marker_appears"],
+)
 def test_issue_pr_collision_on_real_comment_routes(
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
@@ -2335,6 +2338,7 @@ def test_issue_pr_collision_on_real_comment_routes(
     all_visible = scope != "open"
     mixed_roster = collision_kind != "open_pr"
     duplicate_marker = collision_kind == "duplicate_marker"
+    marker_drift = collision_kind in ("marker_disappears", "marker_appears")
 
     def issue_row(
         number: int, *, state: str = "open", count: int = 0
@@ -2441,6 +2445,15 @@ def test_issue_pr_collision_on_real_comment_routes(
                 if issue_reads == collision_at:
                     if duplicate_marker:
                         result.append(dict(pr_row))
+                    elif collision_kind == "marker_disappears":
+                        result.pop()
+                    elif collision_kind == "marker_appears":
+                        result.append(
+                            {
+                                **issue_row(998),
+                                "pull_request": {"url": f"{repo_url}/pulls/998"},
+                            }
+                        )
                     elif mixed_roster:
                         result.append(conflicting_issue)
                     else:
@@ -2472,7 +2485,28 @@ def test_issue_pr_collision_on_real_comment_routes(
         if all_visible
         else ["issues/810/comments"]
     )
-    if collision_at == 1:
+    if marker_drift and collision_at is not None:
+        # An initial missing marker with a returned PR comment is already
+        # rejected on the bulk route as unknown. Otherwise the next roster
+        # observation must detect the changed marker set.
+        first_bulk_missing = (
+            scope == "bulk"
+            and collision_kind == "marker_disappears"
+            and collision_at == 1
+        )
+        with pytest.raises(
+            ValueError if first_bulk_missing else RuntimeError,
+            match=(
+                "repository comment belongs to unknown Issue/PR"
+                if first_bulk_missing
+                else "PR marker roster changed during inventory"
+            ),
+        ):
+            build_inventory(api, **options)
+        expected_read = 1 if first_bulk_missing else max(2, collision_at)
+        assert issue_reads == expected_read
+        assert comment_requests == expected_comments * max(1, expected_read - 1)
+    elif collision_at == 1:
         with pytest.raises(
             RuntimeError,
             match=(
@@ -2615,3 +2649,44 @@ def test_combined_roster_rejects_duplicate_pr_marker(scope: str, bad_read: int) 
         )
     assert api.reads == bad_read
     assert api.comment_requests == [810] * (bad_read - 1)
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("replace_marker", [False, True])
+def test_marker_set_readback_is_order_independent_but_not_count_only(
+    scope: str, replace_marker: bool
+) -> None:
+    class MarkerReadback(FakeAllIssueApi):
+        reads = 0
+
+        def open_issues(self) -> list[dict[str, object]]:
+            self.reads += 1
+            rows = super().open_issues()
+            markers = [
+                {"number": 998, "pull_request": {}, "comments": 0},
+                {"number": 999, "pull_request": {}, "comments": 0},
+            ]
+            if self.reads == 2:
+                markers.reverse()
+                if replace_marker:
+                    markers[0] = {"number": 997, "pull_request": {}, "comments": 0}
+            return [*rows, *markers]
+
+    api = MarkerReadback()
+    options = {
+        "include_closed_issues": scope != "open",
+        "bulk_comments": scope == "bulk",
+    }
+    if replace_marker:
+        with pytest.raises(
+            RuntimeError, match="PR marker roster changed during inventory"
+        ):
+            build_inventory(api, **options)  # type: ignore[arg-type]
+        assert api.reads == 2
+    else:
+        report = build_inventory(api, **options)  # type: ignore[arg-type]
+        assert api.reads == 3
+        assert report["open_issue_count"] == 1
+        assert report["task_projection_count"] == 0
+        assert report["cleanup_authorized"] is False
+        assert report["task_registry_complete"] is False

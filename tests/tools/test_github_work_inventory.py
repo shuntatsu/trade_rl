@@ -2315,8 +2315,12 @@ def test_issue_inventory_rejects_open_pr_number_as_issue(
 
 @pytest.mark.parametrize("scope", ["open", "all", "bulk"])
 @pytest.mark.parametrize("collision_at", [None, 1, 2, 3])
+@pytest.mark.parametrize("mixed_roster", [False, True])
 def test_issue_pr_collision_on_real_comment_routes(
-    monkeypatch: pytest.MonkeyPatch, scope: str, collision_at: int | None
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    collision_at: int | None,
+    mixed_roster: bool,
 ) -> None:
     import io
     import json
@@ -2350,7 +2354,9 @@ def test_issue_pr_collision_on_real_comment_routes(
         # Force the actual repository-wide route, not the small-roster fallback.
         ordinary.extend(issue_row(number) for number in range(820, 852))
     pr_row = {
-        **issue_row(999, count=1),
+        **issue_row(
+            999, count=1, state="closed" if mixed_roster and all_visible else "open"
+        ),
         "pull_request": {"url": f"{repo_url}/pulls/999"},
     }
     conflicting_issue = issue_row(
@@ -2418,7 +2424,7 @@ def test_issue_pr_collision_on_real_comment_routes(
                 ]
             elif suffix == "pulls":
                 assert query == {"state": ["open"], "per_page": ["100"], "page": ["1"]}
-                result = [pr]
+                result = [] if mixed_roster else [pr]
             elif suffix == "issues":
                 issue_reads += 1
                 expected = {
@@ -2429,10 +2435,12 @@ def test_issue_pr_collision_on_real_comment_routes(
                 if all_visible:
                     expected.update(sort=["created"], direction=["asc"])
                 assert query == expected
-                result = [
-                    *ordinary,
-                    conflicting_issue if issue_reads == collision_at else pr_row,
-                ]
+                result = [*ordinary, pr_row]
+                if issue_reads == collision_at:
+                    if mixed_roster:
+                        result.append(conflicting_issue)
+                    else:
+                        result[-1] = conflicting_issue
             elif suffix == "issues/comments":
                 assert scope == "bulk"
                 assert query == {
@@ -2462,14 +2470,24 @@ def test_issue_pr_collision_on_real_comment_routes(
     )
     if collision_at == 1:
         with pytest.raises(
-            RuntimeError, match="Issue number conflicts with open PR: #999"
+            RuntimeError,
+            match=(
+                "Issue/PR number collision in Issue roster"
+                if mixed_roster
+                else "Issue number conflicts with open PR: #999"
+            ),
         ):
             build_inventory(api, **options)
         assert issue_reads == 1
         assert comment_requests == []
     elif collision_at is not None:
         with pytest.raises(
-            RuntimeError, match="open Issue roster or metadata changed during inventory"
+            RuntimeError,
+            match=(
+                "Issue/PR number collision in Issue roster"
+                if mixed_roster
+                else "open Issue roster or metadata changed during inventory"
+            ),
         ):
             build_inventory(api, **options)
         assert issue_reads == collision_at
@@ -2479,7 +2497,7 @@ def test_issue_pr_collision_on_real_comment_routes(
         assert issue_reads == 3
         assert comment_requests == expected_comments * 2
         assert report["open_issue_count"] == 1 + (32 if scope == "bulk" else 0)
-        assert report["open_pr_count"] == 1
+        assert report["open_pr_count"] == int(not mixed_roster)
         assert report["task_projection_count"] == 1
         reasons = {row["name"]: row["reason"] for row in report["branches"]}
         assert reasons[issue_status.lease_branch] == "unverified_task_comment"
@@ -2499,3 +2517,56 @@ def test_issue_pr_collision_on_real_comment_routes(
         assert report["cleanup_authorized"] is False
         assert report["task_projection_trusted"] is False
         assert report["task_registry_complete"] is False
+
+
+@pytest.mark.parametrize("scope", ["open", "all", "bulk"])
+@pytest.mark.parametrize("bad_read", [1, 2, 3])
+@pytest.mark.parametrize("marker_first", [False, True])
+def test_combined_issue_roster_rejects_mixed_number_collision(
+    scope: str, bad_read: int, marker_first: bool
+) -> None:
+    class MixedRoster(FakeAllIssueApi):
+        reads = 0
+        comment_requests: list[int]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.comment_requests = []
+
+        def open_issues(self) -> list[dict[str, object]]:
+            self.reads += 1
+            rows = super().open_issues()
+            marker = {
+                "number": 999 if self.reads != bad_read else 810,
+                "pull_request": {},
+                "state": "open" if scope == "open" else "closed",
+                "comments": 0,
+            }
+            return [marker, *rows] if marker_first else [*rows, marker]
+
+        def issue_comments(self, issue_number: int) -> list[dict[str, object]]:
+            self.comment_requests.append(issue_number)
+            return super().issue_comments(issue_number)
+
+    api = MixedRoster()
+    with pytest.raises(RuntimeError, match="Issue/PR number collision in Issue roster"):
+        build_inventory(
+            api,  # type: ignore[arg-type]
+            include_closed_issues=scope != "open",
+            bulk_comments=scope == "bulk",
+        )
+    assert api.reads == bad_read
+    assert api.comment_requests == [810] * (bad_read - 1)
+
+
+@pytest.mark.parametrize("number", [None, True, 0, -1, "999"])
+def test_combined_issue_roster_rejects_invalid_marker_number(number: object) -> None:
+    class BadMarker(FakeWorkApi):
+        def open_issues(self) -> list[dict[str, object]]:
+            return [*super().open_issues(), {"number": number, "pull_request": {}}]
+
+        def issue_comments(self, issue_number: int) -> list[dict[str, object]]:
+            pytest.fail("invalid marker number must be refused before comments")
+
+    with pytest.raises(ValueError, match="Issue number must be a positive integer"):
+        build_inventory(BadMarker())  # type: ignore[arg-type]

@@ -567,12 +567,26 @@ def build_inventory(
     task_projections: list[dict[str, Any]] = []
 
     def issue_roster() -> list[Any]:
-        return _native_rows(
+        rows = _native_rows(
             api.all_issues() if include_closed_issues else api.open_issues(),
             "all visible Issue roster"
             if include_closed_issues
             else "open Issue roster",
         )
+        # Issue and PR rows share a number namespace, including closed PRs.
+        # Check before filtering markers or fetching any Issue comments.
+        issue_numbers: set[int] = set()
+        marker_numbers: set[int] = set()
+        for raw in rows:
+            row = _mapping(raw, "Issue")
+            marker = _is_pull_request_issue(row)
+            number = _number(row.get("number"), "Issue number")
+            if (marker and number in issue_numbers) or (
+                not marker and number in marker_numbers
+            ):
+                raise RuntimeError("Issue/PR number collision in Issue roster")
+            (marker_numbers if marker else issue_numbers).add(number)
+        return rows
 
     issue_identities: dict[int, tuple[int, int, str, str, int, str]] = {}
     issue_comments: dict[int, tuple[tuple[int, int, str, str], ...]] = {}

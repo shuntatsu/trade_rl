@@ -608,6 +608,7 @@ def test_refreshed_repair_scaled_inventory_conditional_capacity(
     extra_prs = [
         {
             "pull_request": {},
+            "repository_url": wire.issue["repository_url"],
             "state": "closed",
             "number": 20000 + i,
             "comments": 1 + int(i < 716),

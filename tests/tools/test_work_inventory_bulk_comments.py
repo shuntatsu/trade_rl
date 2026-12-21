@@ -24,7 +24,14 @@ class BulkWire(FakeAllIssueApi):
             811: [{"body": render_status_comment(status)}],
             812: [{"body": "other"}],
         }
-        self.pr_rows = [{"number": 900, "pull_request": {}, "comments": 1}]
+        self.pr_rows = [
+            {
+                "number": 900,
+                "pull_request": {},
+                "comments": 1,
+                "repository_url": f"https://api.github.com/repos/{self.repository}",
+            }
+        ]
         self.pr_comment = dict(
             id=1, issue_url=f"https://api.github.com/repos/{self.repository}/issues/900"
         )

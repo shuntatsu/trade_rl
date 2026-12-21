@@ -56,6 +56,19 @@ def _is_pull_request_issue(issue: dict[str, Any]) -> bool:
     return True
 
 
+def _require_issue_repository_identity(
+    row: dict[str, Any], repository: str, label: str
+) -> None:
+    repository_url = row.get("repository_url")
+    if (
+        type(repository_url) is not str
+        or not repository_url.isascii()
+        or repository_url.casefold()
+        != f"https://api.github.com/repos/{repository}".casefold()
+    ):
+        raise ValueError(f"{label} repository identity differs")
+
+
 def _issue_identity(
     value: Any, repository: str, *, include_closed_issues: bool = False
 ) -> tuple[int, int, str, str, int, str]:
@@ -65,14 +78,7 @@ def _issue_identity(
     number = _number(issue.get("number"), "Issue number")
     issue_id = _number(issue.get("id"), "Issue id")
     node_id = issue.get("node_id")
-    repository_url = issue.get("repository_url")
-    if (
-        type(repository_url) is not str
-        or not repository_url.isascii()
-        or repository_url.casefold()
-        != f"https://api.github.com/repos/{repository}".casefold()
-    ):
-        raise ValueError("open Issue repository identity differs")
+    _require_issue_repository_identity(issue, repository, "open Issue")
     state = issue.get("state")
     count = issue.get("comments")
     updated_at = issue.get("updated_at")
@@ -581,6 +587,8 @@ def build_inventory(
             row = _mapping(raw, "Issue")
             marker = _is_pull_request_issue(row)
             number = _number(row.get("number"), "Issue number")
+            if marker:
+                _require_issue_repository_identity(row, repository, "PR marker")
             if (marker and number in issue_numbers) or (
                 not marker and number in marker_numbers
             ):
